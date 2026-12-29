@@ -15,6 +15,7 @@ mod recovery;
 
 const ROUTING_WINDOW: Duration = Duration::from_secs(60);
 const RENT: Duration = Duration::from_secs(30);
+const ACCOUNTING_BACKOFF: Duration = Duration::from_secs(5);
 const PHASE: Duration = Duration::from_secs(60);
 const BUFFER_BYTES: usize = 32 * 1024 * 1024;
 const BUFFER_CHUNKS: usize = 32 * 1024;
@@ -75,6 +76,7 @@ struct Member {
     ip: String,
     login: String,
     last_seen: Instant,
+    registration_retry: Option<Instant>,
     connection: Option<Connection>,
     health: Health,
 }
@@ -137,6 +139,10 @@ impl Health {
     fn protected(&self, now: Instant) -> bool {
         self.quota.as_ref().is_some_and(|quota| quota.until > now)
             || self.retry_until.is_some_and(|until| until > now)
+    }
+
+    fn defer_retry(&mut self, until: Instant) {
+        self.retry_until = Some(self.retry_until.map_or(until, |prior| prior.max(until)));
     }
 
     fn quota_wait(&self, now: Instant) -> Option<u64> {
@@ -203,6 +209,7 @@ impl Member {
 
     fn ready(&self, now: Instant) -> bool {
         self.online(now)
+            && self.registration_retry.is_none()
             && self.advert.ready
             && !self.advert.limited
             && !self.refreshing()
@@ -218,7 +225,10 @@ impl Member {
         self.eligible.get(model).copied()
     }
 
-    fn update_advert(&mut self, mut advert: Advert, now: Instant) {
+    fn update_advert(&mut self, mut advert: Advert, now: Instant, pool: &Pool) {
+        if self.registration_retry.is_some_and(|until| until <= now) {
+            self.registration_retry = pool.register_usage(advert.id, &self.ip, &self.login);
+        }
         if self.advert.limited && !advert.limited && self.health.reason == Some(Fault::Limited) {
             self.health.reason = self.health.recovery.as_ref().map(|c| c.fault);
         }
@@ -404,11 +414,7 @@ impl Slot<'_> {
             return;
         };
         let until = wait_until(now, seconds, 60);
-        node.health.retry_until = Some(
-            node.health
-                .retry_until
-                .map_or(until, |prior| prior.max(until)),
-        );
+        node.health.defer_retry(until);
         tracing::info!(event = "codeagent_recovery_retry_after", node = %self.id, model = self.model,
             round = node.health.round, wait_seconds = node.health.left(now), "保留上游指定等待");
     }
@@ -525,6 +531,18 @@ impl Pool {
         previous.clone_from(&catalog.versions);
     }
 
+    // 调度锁内登记，避免旧连接的补写覆盖迁移后的节点信息。
+    fn register_usage(&self, id: Uuid, ip: &str, login: &str) -> Option<Instant> {
+        if self.ledger.register(id, ip, login).is_ok() {
+            tracing::info!(event = "codeagent_node_accounted", node = %id, ip, login, "节点用量登记成功");
+            None
+        } else {
+            tracing::warn!(event = "codeagent_node_registration_deferred", node = %id, ip, login,
+                retry_seconds = ACCOUNTING_BACKOFF.as_secs(), "节点用量登记失败，暂停调度并等待补登记");
+            Some(self.clock.now() + ACCOUNTING_BACKOFF)
+        }
+    }
+
     pub(super) fn register(
         &self,
         generation: Uuid,
@@ -558,6 +576,7 @@ impl Pool {
             }
         }
         // 注册声明只用于上线，不能授予调度资格；冷却跟随 UUID 而不是 IP。
+        let registration_retry = self.register_usage(advert.id, ip, login);
         advert.models = Vec::new();
         if let Some(node) = state.nodes.get_mut(&advert.id) {
             node.health.reconnect();
@@ -567,9 +586,8 @@ impl Pool {
             node.connection = Some(Connection::new(generation, endpoint));
             node.eligible.clear();
             node.advert = advert;
-            Self::persist(&self.ledger.register(node.advert.id, ip, login));
+            node.registration_retry = registration_retry;
         } else {
-            Self::persist(&self.ledger.register(advert.id, ip, login));
             let mut health = state.displaced.remove(&advert.id).unwrap_or_default();
             health.reconnect();
             state.nodes.insert(
@@ -580,6 +598,7 @@ impl Pool {
                     ip: ip.to_owned(),
                     login: login.to_owned(),
                     last_seen: now,
+                    registration_retry,
                     connection: Some(Connection::new(generation, endpoint)),
                     health,
                 },
@@ -602,7 +621,7 @@ impl Pool {
         {
             return false;
         }
-        node.update_advert(advert, now);
+        node.update_advert(advert, now, self);
         true
     }
 
@@ -651,7 +670,7 @@ impl Pool {
                 }
             }
         }
-        node.update_advert(report.advert, now);
+        node.update_advert(report.advert, now, self);
         true
     }
 
@@ -757,6 +776,8 @@ impl Pool {
                     "离线"
                 } else if legacy {
                     "待升级"
+                } else if node.registration_retry.is_some() {
+                    "等待用量登记"
                 } else if node.advert.limited {
                     "今日已达限"
                 } else if node.refreshing() {
@@ -782,6 +803,8 @@ impl Pool {
                     "节点连接已断开"
                 } else if legacy {
                     "旧版共享节点，升级并验证模型后才能接单"
+                } else if node.registration_retry.is_some() {
+                    "中心用量登记失败，等待重试"
                 } else if node.advert.limited {
                     Fault::Limited.message()
                 } else if node.health.quota_wait(now).is_some() {
@@ -1375,6 +1398,7 @@ fn no_candidate(state: &State, model: &str, now: Instant) -> Fault {
     };
     if matching.peek().is_none()
         && first.online(now)
+        && first.registration_retry.is_none()
         && first.advert.ready
         && !first.advert.limited
         && !first.refreshing()
@@ -1393,7 +1417,7 @@ fn no_candidate(state: &State, model: &str, now: Instant) -> Fault {
     let mut wait = None;
     for node in std::iter::once(first).chain(matching) {
         // 在线节点明确达限时，已有在途请求仍可继续；满载不会掩盖额度结论。
-        if !node.online(now) {
+        if !node.online(now) || node.registration_retry.is_some() {
             return Fault::Busy;
         }
         if node.advert.limited {

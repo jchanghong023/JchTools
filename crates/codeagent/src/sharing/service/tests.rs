@@ -72,6 +72,23 @@ fn until<T>(mut read: impl FnMut() -> Option<T>) -> T {
 }
 
 #[test]
+fn periodic_maintenance_repairs_local_usage_without_another_call() {
+    let root = tempfile::tempdir().unwrap();
+    let roles = make_roles(root.path(), Config::default(), MemoryNetwork::default());
+    let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_charge BEFORE INSERT ON local_day
+         BEGIN SELECT RAISE(ABORT, '拒绝结算'); END;",
+    ).unwrap();
+    let charge = crate::sharing::Totals { input: 2, output: 3, total: 5 };
+    let date = 20_260_101;
+    assert!(roles.rt.ledger.local(Uuid::new_v4(), date, Some(charge)).is_err());
+    db.execute_batch("DROP TRIGGER reject_charge").unwrap();
+    roles.report();
+    assert_eq!(roles.rt.ledger.today(date).unwrap(), (5, false));
+}
+
+#[test]
 fn center_requires_a_working_listener_and_advertises_local_node_after_recovery() {
     let root = tempfile::tempdir().unwrap();
     let c = settings::open(root.path()).unwrap();
@@ -300,6 +317,45 @@ fn run_reports_settings_and_rejects_stale_probe_requests_before_using_credential
     intake.phase(Phase::Stop);
     drop(service);
     assert!(intake.idle());
+}
+
+#[test]
+fn exit_recovers_usage_received_during_drain_even_if_only_retry_storage_returns() {
+    for database_recovers in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let roles = make_roles(root.path(), Config::default(), MemoryNetwork::default());
+        let rt = roles.rt.clone();
+        let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_total BEFORE INSERT ON local_day
+             BEGIN SELECT RAISE(ABORT, '暂停结算'); END;",
+        ).unwrap();
+        let journal = root.path().join("sharing-local-retry.json");
+        std::fs::create_dir(&journal).unwrap();
+        let work = rt.node.intake.start(Task::Node).unwrap();
+        rt.node.intake.phase(Phase::Stop);
+        let shutdown = thread::spawn(move || drop(roles));
+        until(|| rt.stopped.load(Ordering::Acquire).then_some(()));
+
+        let usage = crate::sharing::Totals { input: 3, output: 4, total: 7 };
+        let date = 20_260_101;
+        assert!(rt.ledger.local(Uuid::new_v4(), date, Some(usage)).is_err());
+        std::fs::remove_dir(&journal).unwrap();
+        if database_recovers {
+            db.execute_batch("DROP TRIGGER reject_total").unwrap();
+        }
+        drop(work);
+        shutdown.join().unwrap();
+        drop(rt);
+
+        let reopened = Ledger::open(root.path()).unwrap();
+        if !database_recovers {
+            assert!(reopened.local_write_failed(date));
+            db.execute_batch("DROP TRIGGER reject_total").unwrap();
+            reopened.retry_local(date);
+        }
+        assert_eq!(reopened.today(date).unwrap(), (7, false));
+    }
 }
 
 #[test]

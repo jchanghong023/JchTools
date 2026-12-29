@@ -347,12 +347,12 @@ impl Node {
     }
 
     fn check_limit(&self, state: &State, today: i32) -> Result<(), Fault> {
-        let Some(limit) = state.config.daily_limit else {
-            return Ok(());
-        };
         if self.ledger.local_write_failed(today) {
             return Err(Fault::Offline);
         }
+        let Some(limit) = state.config.daily_limit else {
+            return Ok(());
+        };
         let (used, _) = self.ledger.today(today).map_err(|_| Fault::Offline)?;
         if used >= limit {
             return Err(Fault::Limited);

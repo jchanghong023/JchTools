@@ -479,7 +479,9 @@ impl<N: Network> Roles<N> {
         } else {
             (String::new(), Vec::new())
         };
-        let (today, incomplete) = self.rt.ledger.today(day()).unwrap_or((0, true));
+        let date = day();
+        self.rt.ledger.retry_local(date);
+        let (today, incomplete) = self.rt.ledger.today(date).unwrap_or((0, true));
         let status = self.node_status();
         Monitor {
             center: self.center.is_some(),
@@ -525,6 +527,8 @@ impl<N: Network> Drop for Roles<N> {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        // 最后一次周期报告之后，排空中的调用仍可能产生用量。只补本机账，不重放请求。
+        self.rt.ledger.retry_local(day());
     }
 }
 fn run(

@@ -212,11 +212,182 @@ fn accepted_upload_at_deadline_receives_json_timeout_without_dispatch() {
 #[test]
 fn finished_non_stream_response_uses_deadline_at_final_headers() {
     let (mut client, mut server) = MemStream::pair();
-    respond_chat(&mut server, &json!({"choices":[]}), Instant::now()).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut output = ChatWriter::new(&mut server, &stop, Instant::now(), Instant::now);
+    respond_chat(&mut output, &json!({"choices":[]})).unwrap();
     drop(server);
     let mut raw = String::new();
     client.read_to_string(&mut raw).unwrap();
     assert_eq!(response(&raw, "504")["error"]["code"], "deadline_exceeded");
+}
+
+struct SlowClient<'a> {
+    now: &'a std::cell::Cell<Instant>,
+    sent: Vec<u8>,
+    timeouts: std::cell::RefCell<Vec<Duration>>,
+    timeout_at: Option<usize>,
+}
+
+impl<'a> SlowClient<'a> {
+    fn new(now: &'a std::cell::Cell<Instant>) -> Self {
+        Self { now, sent: Vec::new(), timeouts: std::cell::RefCell::default(), timeout_at: None }
+    }
+}
+
+impl Write for SlowClient<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.timeout_at == Some(self.sent.len()) {
+            // Winsock 超时时无法得知实际发送量；让后续任意一次重发都能被观察到。
+            self.timeout_at = None;
+            self.now.set(self.now.get() + *self.timeouts.borrow().last().unwrap());
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let count = data.len().min(3);
+        self.sent.extend_from_slice(&data[..count]);
+        self.now.set(self.now.get() + Duration::from_millis(10));
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for SlowClient<'_> {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+impl ConnStream for SlowClient<'_> {
+    fn prepare(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn shutdown_both(&mut self) {}
+    fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.timeouts.borrow_mut().push(timeout.unwrap());
+        Ok(())
+    }
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn clone_stream(&self) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+#[test]
+fn socket_timeout_never_replays_or_appends_a_second_response() {
+    let stop = AtomicBool::new(false);
+    for budget in [Duration::from_millis(50), Duration::from_secs(30)] {
+        for prefix in [0, 3] {
+            let now = std::cell::Cell::new(Instant::now());
+            let mut client = SlowClient::new(&now);
+            client.timeout_at = Some(prefix);
+            let mut output = ChatWriter::new(&mut client, &stop, now.get() + budget, || now.get());
+            let result = respond_chat(&mut output, &json!({"choices":[]}));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(client.sent, &b"HTTP"[..prefix]);
+            assert_eq!(client.timeouts.borrow()[0], budget.min(PROBE));
+        }
+    }
+}
+
+#[test]
+fn stream_socket_timeout_cannot_duplicate_an_event_or_finish_marker() {
+    let now = std::cell::Cell::new(Instant::now());
+    let stop = AtomicBool::new(false);
+    for finish in [false, true] {
+        let mut client = SlowClient::new(&now);
+        let mut output = ChatWriter::new(&mut client, &stop, now.get() + Duration::from_secs(30), || now.get());
+        output.event(&json!("first")).unwrap();
+        let first = output.stream.sent.clone();
+        output.stream.timeout_at = Some(first.len());
+        let result = if finish {
+            output.finish_stream(Ok(()), Uuid::nil())
+        } else {
+            output.event(&json!("second"))
+        };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(client.sent, first);
+    }
+}
+
+#[test]
+fn partial_chat_writes_use_only_remaining_time_and_never_append_another_status() {
+    let now = std::cell::Cell::new(Instant::now());
+    let stop = AtomicBool::new(false);
+    for streaming in [false, true] {
+        let mut client = SlowClient::new(&now);
+        let deadline = now.get() + Duration::from_millis(20);
+        let mut output = ChatWriter::new(&mut client, &stop, deadline, || now.get());
+        let result = if streaming {
+            output.event(&json!({"choices":[]}))
+        } else {
+            respond_chat(&mut output, &json!({"choices":[]}))
+        };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(output.committed);
+        assert_eq!(client.sent, b"HTTP/1");
+        assert_eq!(*client.timeouts.borrow(), [Duration::from_millis(20), Duration::from_millis(10)]);
+    }
+}
+
+#[test]
+fn partial_json_body_stops_without_appending_a_timeout_response() {
+    let now = std::cell::Cell::new(Instant::now());
+    let stop = AtomicBool::new(false);
+    let mut client = SlowClient::new(&now);
+    let deadline = now.get() + Duration::from_secs(1);
+    let mut output = ChatWriter::new(&mut client, &stop, deadline, || now.get());
+    let result = respond_chat(&mut output, &json!({"content":"x".repeat(512)}));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let raw = std::str::from_utf8(&client.sent).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK"));
+    assert!(body.starts_with("{\"content\":\"xxx"));
+    assert!(!body.contains("HTTP/"));
+    assert_eq!(now.get(), deadline);
+}
+
+#[test]
+fn committed_events_and_terminal_frames_share_the_original_deadline() {
+    let now = std::cell::Cell::new(Instant::now());
+    let stop = AtomicBool::new(false);
+    for terminal in [None, Some(Ok(())), Some(Err(Fault::UpstreamNotFound))] {
+        let mut client = SlowClient::new(&now);
+        let deadline = now.get() + Duration::from_secs(5);
+        let mut output = ChatWriter::new(&mut client, &stop, deadline, || now.get());
+        output.event(&json!("hello")).unwrap();
+        now.set(deadline - Duration::from_millis(10));
+        let result = match terminal {
+            None => output.event(&json!("more")),
+            Some(result) => output.finish_stream(result, Uuid::nil()),
+        };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(client.sent.ends_with(b"data: \"hello\"\n\ndat"));
+    }
+}
+
+#[test]
+fn chat_short_writes_complete_within_budget_and_stop_before_next_frame() {
+    let now = std::cell::Cell::new(Instant::now());
+    let stop = AtomicBool::new(false);
+    let mut client = SlowClient::new(&now);
+    let deadline = now.get() + Duration::from_secs(30);
+    let mut output = ChatWriter::new(&mut client, &stop, deadline, || now.get());
+    let body = json!({"choices":[]});
+    respond_chat(&mut output, &body).unwrap();
+    stop.store(true, Ordering::Release);
+    assert!(output.write_all(b"data: [DONE]\n\n").is_err());
+    assert_eq!(response(std::str::from_utf8(&client.sent).unwrap(), "200"), body);
+    assert!(client.timeouts.borrow().iter().all(|timeout| *timeout <= PROBE));
 }
 
 #[test]

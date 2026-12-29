@@ -577,6 +577,90 @@ fn cs17_transient_local_failure_recovers_today_completeness() {
 }
 
 #[test]
+fn cs17_replays_original_totals_after_restart_without_double_charging() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    ledger.local(A, JAN, None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_charge BEFORE UPDATE OF total ON local_day
+         BEGIN SELECT RAISE(ABORT, '拒绝结算'); END;",
+    ).unwrap();
+    assert!(ledger.local(A, JAN, Some(amount(2, 5, 7))).is_err());
+    assert!(ledger.local(B, JAN, Some(amount(3, 4, 7))).is_err());
+    // 晚到的登记不能覆盖已收到的最终用量。
+    ledger.local(A, JAN, None).unwrap();
+    drop(ledger);
+
+    let ledger = Ledger::open(root.path()).unwrap();
+    assert!(ledger.local_write_failed(JAN));
+    assert!(!ledger.local_write_failed(FEB));
+    ledger.retry_local(JAN);
+    assert!(ledger.local_write_failed(JAN));
+    db.execute_batch("DROP TRIGGER reject_charge").unwrap();
+    ledger.local(A, JAN, Some(amount(2, 5, 7))).unwrap();
+    assert!(ledger.local_write_failed(JAN));
+    ledger.retry_local(FEB);
+    assert_eq!(ledger.today(JAN).unwrap(), (14, false));
+    assert_eq!(ledger.today(FEB).unwrap(), (0, false));
+    drop(ledger);
+
+    let ledger = Ledger::open(root.path()).unwrap();
+    ledger.retry_local(FEB);
+    assert_eq!(ledger.today(JAN).unwrap(), (14, false));
+    assert!(!ledger.local_write_failed(JAN));
+}
+
+#[test]
+fn cs17_replay_isolates_failed_charge_and_commits_other_days_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_all BEFORE INSERT ON local_day
+         BEGIN SELECT RAISE(ABORT, '全部暂停'); END;",
+    ).unwrap();
+    let third = Uuid::new_v4();
+    for (id, day, total) in [(A, JAN, 7), (B, FEB, 11), (third, JAN, 5)] {
+        assert!(ledger.local(id, day, Some(amount(1, total - 1, total))).is_err());
+    }
+    db.execute_batch(
+        "DROP TRIGGER reject_all;
+         CREATE TRIGGER reject_one BEFORE INSERT ON local_day WHEN NEW.total = 7
+         BEGIN SELECT RAISE(ABORT, '仅一条无法入账'); END;",
+    ).unwrap();
+    ledger.retry_local(FEB);
+    assert_eq!(ledger.today(JAN).unwrap(), (5, true));
+    assert_eq!(ledger.today(FEB).unwrap(), (11, false));
+    drop(ledger);
+
+    let ledger = Ledger::open(root.path()).unwrap();
+    assert!(ledger.local_write_failed(JAN));
+    assert!(!ledger.local_write_failed(FEB));
+    db.execute_batch("DROP TRIGGER reject_one").unwrap();
+    ledger.retry_local(FEB);
+    assert_eq!(ledger.today(JAN).unwrap(), (12, false));
+    assert_eq!(ledger.today(FEB).unwrap(), (11, false));
+}
+
+#[test]
+fn cs17_out_of_range_charge_cannot_block_a_valid_charge() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    assert!(ledger.local(A, JAN, Some(amount(1, u64::MAX - 1, u64::MAX))).is_err());
+    db.execute_batch(
+        "CREATE TRIGGER reject_total BEFORE INSERT ON local_day
+         BEGIN SELECT RAISE(ABORT, '暂时无法入账'); END;",
+    ).unwrap();
+    assert!(ledger.local(B, FEB, Some(amount(1, 2, 3))).is_err());
+    db.execute_batch("DROP TRIGGER reject_total").unwrap();
+    ledger.retry_local(FEB);
+    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
+    assert_eq!(ledger.today(FEB).unwrap(), (3, false));
+}
+
+#[test]
 fn cs17_unrecorded_local_failure_keeps_only_its_day_incomplete() {
     let root = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(root.path()).unwrap();

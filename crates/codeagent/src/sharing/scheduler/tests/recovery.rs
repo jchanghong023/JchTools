@@ -101,6 +101,32 @@ fn failing_node() -> (Fixture, Uuid, Arc<AtomicU64>) {
     (f, generation, calls)
 }
 
+#[test]
+fn reconnected_node_waits_for_registration_before_recovery() {
+    let (f, old, _) = failing_node();
+    f.pool.disconnect(A, old);
+    let db = rusqlite::Connection::open(f._root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_node BEFORE INSERT ON nodes BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+    )
+    .unwrap();
+    let current = f.register(
+        advert(A, 2),
+        |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            probe_ok(&job, MODEL, emit, 3);
+            Ok(())
+        },
+    );
+    let stop = stop_flag();
+    advance_with(&f, current, &advert(A, 2), 10);
+    assert_eq!(recover(&f.pool, &stop), 0);
+    db.execute_batch("DROP TRIGGER reject_node").unwrap();
+    advance_with(&f, current, &advert(A, 2), 10);
+    assert_eq!(f.pool.available(MODEL), 0);
+    assert_eq!(recover(&f.pool, &stop), 1);
+    assert_eq!(f.pool.available(MODEL), 1);
+}
+
 // CS-07：临时故障在冷却到期后由中心主动探测；业务请求不再充当试探，
 // 有效非空回答恢复全部并发，探测保留节点用量但不计入客户请求或性能样本。
 #[test]

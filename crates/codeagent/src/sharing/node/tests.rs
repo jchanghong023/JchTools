@@ -1600,6 +1600,45 @@ fn cs17_gateway_start_rechecks_quota_and_pins_the_send_day_for_jobs_and_probes()
 }
 
 #[test]
+fn cs17_failed_usage_blocks_unlimited_jobs_and_probes_until_automatic_replay() {
+    for initial in [None, Some(100)] {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+        let cfg = config(initial);
+        let node = Arc::new(Node::new(
+            Uuid::new_v4(), ledger.clone(), cfg.clone(), Intake::default(),
+        ));
+        let fake = Fake::new();
+        let generation = Uuid::new_v4();
+        node.catalog(catalog(&[&cfg.model, "B"]));
+        node.manual_with(&cfg.model, &fake).unwrap();
+        let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_total BEFORE UPDATE OF total ON local_attempts
+             BEGIN SELECT RAISE(ABORT, '拒绝结算'); END;",
+        ).unwrap();
+        let request = job(&cfg, TODAY, false);
+        assert_eq!(run(&node, generation, &request, &fake, &|| false), Ok(None));
+        node.update(config(None));
+        assert!(!node.report_with(generation, &fake).advert.ready);
+        assert_eq!(
+            run(&node, generation, &job(&cfg, TODAY, false), &fake, &|| false),
+            Err(Fault::Offline)
+        );
+        assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+        ledger.retry_local(TODAY);
+        assert_eq!(ledger.today(TODAY).unwrap(), (0, true));
+        db.execute_batch("DROP TRIGGER reject_total").unwrap();
+        ledger.retry_local(TODAY);
+        assert_eq!(ledger.today(TODAY).unwrap(), (10, false));
+        assert!(node.report_with(generation, &fake).advert.ready);
+        assert!(node.prepare_probe(Instant::now(), &fake).is_some());
+        node.update(config(Some(10)));
+        assert!(node.report_with(generation, &fake).advert.limited);
+    }
+}
+
+#[test]
 fn cs17_only_outstanding_failed_writes_pause_quota_admission() {
     let root = tempfile::tempdir().unwrap();
     let ledger = Arc::new(Ledger::open(root.path()).unwrap());

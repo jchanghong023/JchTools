@@ -141,12 +141,7 @@ impl Pool {
             true
         };
         let mut output = Output::new(&body, &mut collect);
-        let result = match self.attempt_with_refresh(&slot, &input, &mut output) {
-            Ok(()) if text => Ok(()),
-            Ok(()) => Err(Fault::Broken),
-            Err(AttemptFault::Node(fault)) => Err(fault),
-            Err(AttemptFault::Accounting) => return,
-        };
+        let attempt = self.attempt_with_refresh(&slot, &input, &mut output);
         let end = self.clock.now();
         let mut state = self.lock();
         let Some(node) = slot.member(&mut state) else {
@@ -161,6 +156,18 @@ impl Pool {
             tracing::info!(event = "codeagent_recovery_discarded", node = %id, model, round, %request, "连接、资格或故障轮次已变化，丢弃试探结果");
             return;
         }
+        let result = match attempt {
+            Ok(()) if text => Ok(()),
+            Ok(()) => Err(Fault::Broken),
+            Err(AttemptFault::Node(fault)) => Err(fault),
+            Err(AttemptFault::Accounting) => {
+                // 中心建账失败不计入节点故障轮次，也不能被全池加速提前重试。
+                node.health.defer_retry(end + ACCOUNTING_BACKOFF);
+                tracing::warn!(event = "codeagent_recovery_accounting_deferred", node = %id,
+                    model, round, %request, wait_seconds = node.health.left(end), "恢复试探建账失败，延后重试");
+                return;
+            }
+        };
         node.health.probe_timeouts = match result {
             Err(Fault::Timeout | Fault::Deadline) => probe_timeouts.saturating_add(1),
             _ => 0,
@@ -187,6 +194,8 @@ pub(super) fn log_unavailable(state: &State, model: &str, now: Instant) {
     for node in state.nodes.values() {
         let reason = if !node.online(now) {
             "离线"
+        } else if node.registration_retry.is_some() {
+            "等待用量登记"
         } else if node.advert.limited {
             "达限"
         } else if node.grant(model).is_none() {

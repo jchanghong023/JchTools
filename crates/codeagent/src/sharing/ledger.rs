@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::{Metric, RangeData, Sample, Snapshot, Totals, UsageRow};
 
+mod local;
 mod migration;
 
 #[cfg(test)]
@@ -50,8 +51,7 @@ pub(super) struct Ledger {
     since: String,
     /// 尚未被成功写入覆盖的共享写入目标（尝试或节点），仅用于提示统计可能不完整。
     center_failed: Mutex<HashSet<Uuid>>,
-    /// 本机共享写入失败的目标及所属日期，同一尝试成功记录后清除。
-    local_failed: Mutex<HashMap<Uuid, i32>>,
+    local_failed: Mutex<local::Backlog>,
 }
 
 struct NodeLabel {
@@ -80,12 +80,14 @@ impl Ledger {
         decrypt: &dyn Fn(&[u8]) -> Result<String, crate::codeagent::CheckResult>,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(root).map_err(|_| "无法创建共享用量目录".to_owned())?;
-        Self::initialize(root, decrypt).map_err(|error| report("打开", error))
+        let backlog = local::Backlog::load(root)?;
+        Self::initialize(root, decrypt, backlog).map_err(|error| report("打开", error))
     }
 
     fn initialize(
         root: &Path,
         decrypt: &dyn Fn(&[u8]) -> Result<String, crate::codeagent::CheckResult>,
+        backlog: local::Backlog,
     ) -> Stored<Self> {
         let mut db = Connection::open(root.join("sharing-usage.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(2))?;
@@ -116,7 +118,7 @@ impl Ledger {
             metrics: Mutex::new(None),
             since,
             center_failed: Mutex::new(HashSet::new()),
-            local_failed: Mutex::new(HashMap::new()),
+            local_failed: Mutex::new(backlog),
         })
     }
 
@@ -369,53 +371,6 @@ impl Ledger {
         })
     }
 
-    pub(super) fn local(
-        &self,
-        attempt: Uuid,
-        day: i32,
-        tokens: Option<Totals>,
-    ) -> Result<(), String> {
-        self.local_write(attempt, day, tokens.is_some(), |db| {
-            let tx = db.transaction()?;
-            if let Some(tokens) = tokens {
-                let pending_day = tx
-                    .query_row(
-                        "UPDATE local_attempts SET total = ?2 WHERE id = ?1 AND total IS NULL RETURNING day",
-                        params![bytes(&attempt), tokens.total],
-                        |row| row.get::<_, i32>(0),
-                    )
-                    .optional()?;
-                if let Some(pending_day) = pending_day {
-                    tx.execute(
-                        "UPDATE local_day SET total = total + ?2, missing = missing - 1 WHERE day = ?1",
-                        params![pending_day, tokens.total],
-                    )?;
-                    tx.commit()?;
-                    return Ok(());
-                }
-            }
-            let changed = tx.execute(
-                "INSERT INTO local_attempts VALUES (?1, ?2, ?3) ON CONFLICT(id) DO NOTHING",
-                params![bytes(&attempt), day, tokens.map(|t| t.total)],
-            )?;
-            if changed != 0 {
-                tx.execute(
-                    "INSERT INTO local_day VALUES (?1, ?2, ?3) ON CONFLICT(day) DO UPDATE SET
-                      total = total + excluded.total, missing = missing + excluded.missing",
-                    params![day, tokens.map_or(0, |t| t.total), tokens.is_none()],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        })
-    }
-
-    pub(super) fn local_write_failed(&self, day: i32) -> bool {
-        shared(&self.local_failed)
-            .values()
-            .any(|failed| *failed == day)
-    }
-
     pub(super) fn today(&self, day: i32) -> Result<(u64, bool), String> {
         let failed = self.local_write_failed(day);
         self.run("读取本机共享用量", |db| {
@@ -464,27 +419,6 @@ impl Ledger {
         result
     }
 
-    /// 本机写入：失败标记按日保留，直到同一尝试成功记录；未补录的真实丢样仍按日提示。
-    fn local_write(
-        &self,
-        key: Uuid,
-        day: i32,
-        settled: bool,
-        f: impl FnOnce(&mut Connection) -> Stored<()>,
-    ) -> Result<(), String> {
-        let result = self.run("结算本机共享用量", f);
-        let mut failed = shared(&self.local_failed);
-        if result.is_err() {
-            failed.insert(key, day);
-            tracing::warn!(event = "codeagent_local_usage_failed", attempt = %key, day, settled,
-                "本机用量保存失败，有每日限额时暂停当日共享");
-        } else if settled && failed.remove(&key).is_some() {
-            let outstanding = failed.values().any(|other| *other == day);
-            tracing::info!(event = "codeagent_local_usage_recovered", attempt = %key, day, outstanding,
-                "本机用量补记成功，按当日剩余额度和未补记记录决定是否恢复共享");
-        }
-        result
-    }
 }
 
 fn shared<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

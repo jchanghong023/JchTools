@@ -5,7 +5,7 @@ use super::{
 };
 use crate::service_exit::Task;
 use serde_json::{json, Value};
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -460,6 +460,88 @@ fn finish_rejection<S: ConnStream>(
     Ok(())
 }
 
+// 只在实际写出首字节后提交。短写、流帧和刷新都共用请求截止时间。
+struct ChatWriter<'a, S, F> {
+    stream: &'a mut S,
+    stop: &'a AtomicBool,
+    deadline: Instant,
+    now: F,
+    timeout: Option<Duration>,
+    committed: bool,
+    expired_before_write: bool,
+}
+
+impl<'a, S: ConnStream, F: Fn() -> Instant> ChatWriter<'a, S, F> {
+    fn new(stream: &'a mut S, stop: &'a AtomicBool, deadline: Instant, now: F) -> Self {
+        Self {
+            stream, stop, deadline, now, timeout: None,
+            committed: false, expired_before_write: false,
+        }
+    }
+
+    fn prepare_write(&mut self) -> io::Result<()> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let left = self.deadline.saturating_duration_since((self.now)());
+        if left.is_zero() {
+            // 只有在首次发送前就耗尽预算，才能安全地另发 504。
+            self.expired_before_write = !self.committed;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let timeout = Some(left.min(PROBE));
+        if self.timeout != timeout {
+            self.stream.set_write_timeout(timeout)?;
+            self.timeout = timeout;
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, value: &Value) -> io::Result<()> {
+        if !self.committed {
+            self.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
+        }
+        write!(self, "data: {value}\n\n")?;
+        self.flush()
+    }
+
+    fn finish_stream(&mut self, result: Result<(), Fault>, request: Uuid) -> io::Result<()> {
+        match result {
+            Ok(()) => {
+                self.write_all(b"data: [DONE]\n\n")?;
+                tracing::info!(event = "sharing_http_stream_completed", request_id = %request, "共享流结束标记已写入");
+            }
+            Err(fault) => {
+                if matches!(fault, Fault::UnknownModel | Fault::UpstreamNotFound) {
+                    self.event(&error_object(fault.status(), fault.message(), fault_code(fault)))?;
+                }
+                tracing::warn!(event = "sharing_http_stream_interrupted", request_id = %request, "共享流中断，未发送结束标记");
+            }
+        }
+        Ok(())
+    }
+
+    fn deadline_response(&mut self) -> io::Result<()> {
+        self.stream.set_write_timeout(Some(PROBE))?;
+        failure(self.stream, Fault::Deadline)
+    }
+}
+
+impl<S: ConnStream, F: Fn() -> Instant> Write for ChatWriter<'_, S, F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.prepare_write()?;
+        // Winsock 阻塞发送超时后无法确定已发送的字节数，必须结束连接，不重发。
+        let n = self.stream.write(bytes)?;
+        self.committed |= n > 0;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.prepare_write()?;
+        self.stream.flush()
+    }
+}
+
 fn chat<S: ConnStream>(
     stream: &mut S,
     rt: &Runtime,
@@ -473,9 +555,10 @@ fn chat<S: ConnStream>(
     let streaming = body["stream"] == true;
     let include = body["stream_options"]["include_usage"] == true;
     let mut aggregate = gateway::Aggregator::default();
-    let mut committed = false;
     let mut invalid = false;
     let mut peer = stream.clone_stream()?;
+    let mut output = ChatWriter::new(stream, stop, deadline, Instant::now);
+    let mut write_error = None;
     peer.set_read_timeout(Some(Duration::from_millis(1)))?;
     let last = std::cell::Cell::new(Instant::now());
     let cancelled = || {
@@ -502,21 +585,19 @@ fn chat<S: ConnStream>(
             let Some(value) = gateway::stream_chunk(chunk, request, model, include) else {
                 return true;
             };
-            if !committed {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                committed = true;
-                if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").is_err() {
-                    return false;
-                }
-            }
-            write!(stream, "data: {value}\n\n")
-                .and_then(|()| stream.flush())
-                .is_ok()
+            write_error = output.event(&value).err();
+            write_error.is_none()
         },
         &cancelled,
     );
+    let committed = output.committed;
+    if let Some(error) = write_error {
+        tracing::warn!(event = "sharing_http_response_failed", request_id = %request, committed, error_type = ?error.kind(), "共享流写入失败，停止转发");
+        if output.expired_before_write {
+            return output.deadline_response();
+        }
+        return Err(error);
+    }
     if let Err(fault) = result {
         if fault != Fault::Cancelled {
             tracing::error!(
@@ -531,45 +612,34 @@ fn chat<S: ConnStream>(
         }
     }
     if committed {
-        match result {
-            Ok(()) => {
-                stream.write_all(b"data: [DONE]\n\n")?;
-                tracing::info!(event = "sharing_http_stream_completed", request_id = %request, "共享流结束标记已写入");
-            }
-            Err(fault) => {
-                if matches!(fault, Fault::UnknownModel | Fault::UpstreamNotFound) {
-                    let error = error_object(fault.status(), fault.message(), fault_code(fault));
-                    write!(stream, "data: {error}\n\n")?;
-                    stream.flush()?;
-                }
-                tracing::warn!(event = "sharing_http_stream_interrupted", request_id = %request, "共享流中断，未发送结束标记");
-            }
-        }
-        return Ok(());
+        return output.finish_stream(result, request);
     }
     if Instant::now() >= deadline {
-        return failure(stream, Fault::Deadline);
+        return output.deadline_response();
     }
     if invalid {
-        return failure(stream, Fault::Broken);
+        return failure(output.stream, Fault::Broken);
     }
     match result {
-        Err(e) => failure(stream, e),
-        Ok(()) if streaming => failure(stream, Fault::Broken),
+        Err(e) => failure(output.stream, e),
+        Ok(()) if streaming => failure(output.stream, Fault::Broken),
         Ok(()) => match aggregate.finish(request, model) {
-            Ok(response) => respond_chat(stream, &response, deadline),
-            Err(e) => failure(stream, e),
+            Ok(response) => respond_chat(&mut output, &response),
+            Err(e) => failure(output.stream, e),
         },
     }
 }
 
-fn respond_chat<S: ConnStream>(stream: &mut S, response: &Value, deadline: Instant) -> io::Result<()> {
+fn respond_chat<S: ConnStream>(
+    output: &mut ChatWriter<'_, S, impl Fn() -> Instant>,
+    response: &Value,
+) -> io::Result<()> {
     let body = serde_json::to_vec(response)?;
-    if Instant::now() >= deadline {
-        failure(stream, Fault::Deadline)
-    } else {
-        respond_serialized(stream, 200, None, &body)
+    let result = respond_serialized(output, 200, None, &body);
+    if result.is_err() && output.expired_before_write {
+        return output.deadline_response();
     }
+    result
 }
 fn failure<S: ConnStream>(stream: &mut S, fault: Fault) -> io::Result<()> {
     if let Fault::TooLarge(super::InputLimit::Tokens { max, current }) = fault {
@@ -638,7 +708,7 @@ fn respond<S: ConnStream>(
     respond_serialized(stream, status, retry, &body)
 }
 
-fn respond_serialized<S: ConnStream>(
+fn respond_serialized<S: Write>(
     stream: &mut S,
     status: u16,
     retry: Option<u64>,

@@ -1508,6 +1508,52 @@ fn midnight_queue_and_late_usage_keep_the_actual_start_month() {
 }
 
 #[test]
+fn pending_registration_keeps_ip_but_routes_only_to_accounted_nodes() {
+    for heartbeat in [false, true] {
+        let f = Fixture::new();
+        let answer = |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            assert!(emit(chunk("answer")));
+            finish(emit, None);
+            Ok(())
+        };
+        let other = f.register(advert(B, 1), answer);
+        let db = rusqlite::Connection::open(f._root.path().join("sharing-usage.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_node BEFORE INSERT ON nodes BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+        let generation = f.register(advert(A, 1), answer);
+        assert!(f.pool.current(A, generation));
+        assert!(!f.pool.register(
+            Uuid::new_v4(),
+            advert(C, 1),
+            "192.0.2.1",
+            "",
+            Arc::new(Script(answer)),
+        ));
+        assert_eq!(f.pool.available(MODEL), 1);
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+        f.pool.disconnect(B, other);
+        db.execute_batch("DROP TRIGGER reject_node").unwrap();
+        assert!(f.pool.heartbeat(generation, advert(A, 1)));
+        assert_eq!(f.pool.available(MODEL), 0);
+        f.clock.seconds.store(10, Relaxed);
+        assert!(!f.pool.heartbeat(Uuid::new_v4(), advert(A, 1)));
+        assert_eq!(f.pool.available(MODEL), 0);
+        if heartbeat {
+            assert!(f.pool.heartbeat(generation, advert(A, 1)));
+        } else {
+            assert!(f.pool.report(
+                generation,
+                qualified(advert(A, 1), 1, &[(MODEL, MODEL_VERSION, 1)]),
+            ));
+        }
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    }
+}
+
+#[test]
 fn failed_attempt_admission_never_releases_node_to_call_upstream() {
     for recovery in [false, true] {
         let f = Fixture::new();
@@ -1543,13 +1589,19 @@ fn failed_attempt_admission_never_releases_node_to_call_upstream() {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let intake = crate::service_exit::Intake::default();
         let recover = || {
-            for handle in f.pool.recover_due(&stop, &intake) {
+            let handles = f.pool.recover_due(&stop, &intake);
+            let count = handles.len();
+            for handle in handles {
                 handle.join().unwrap();
             }
+            count
         };
         if recovery {
-            recover();
+            assert_eq!(recover(), 1);
             assert_eq!(f.pool.available(MODEL), 0);
+            assert_eq!(recover(), 0);
+            f.clock.seconds.fetch_add(1, Relaxed);
+            assert_eq!(recover(), 0);
         } else {
             assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Offline));
             assert_eq!(f.pool.available(MODEL), 1);
@@ -1564,7 +1616,8 @@ fn failed_attempt_admission_never_releases_node_to_call_upstream() {
                 .incomplete
         );
         if recovery {
-            recover();
+            f.clock.seconds.fetch_add(f.pool.cooldown(A), Relaxed);
+            assert_eq!(recover(), 1);
             assert_eq!(f.pool.available(MODEL), 1);
         } else {
             assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
