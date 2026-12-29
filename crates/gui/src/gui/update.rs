@@ -157,14 +157,6 @@ fn manual_check() -> Result<Observation, String> {
     Ok(app_update::check())
 }
 
-pub(super) fn start_snap_background<T>(start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    #[cfg(windows)]
-    if jchtools_foundation::app_exit::exiting()? {
-        return Err("正在退出或维护，暂不启动后台".into());
-    }
-    start()
-}
-
 fn request_install(
     ui: &AppWindow,
     version: &str,

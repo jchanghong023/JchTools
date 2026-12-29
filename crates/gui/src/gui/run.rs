@@ -1,4 +1,6 @@
 //! GUI 运行入口的装配主体：initial_state 与 run_gui（自 gui.rs 拆分）。
+#[cfg(windows)]
+use super::background::ForegroundBackground;
 use jchtools_foundation::tool_catalog::tools;
 use super::{
     center_window, control, mpsc, reset_tool_list,
@@ -815,6 +817,7 @@ fn prepare_startup_pages(
     wire_md_git(ui, state, out);
     wire_markdown_converter(ui, state, out);
     wire_snap_ocr(ui, state);
+    super::background::wire_login(ui, state);
     wire_settings(ui, state, out);
     wire_codeagent(ui, state);
     theme
@@ -882,8 +885,13 @@ pub(super) fn run_gui(
     let (snap_commands, snap_output) = super::allocate_snap_receiver(&state)
         .ok_or_else(|| anyhow::anyhow!("截图连接已经准备"))?;
     #[cfg(windows)]
-    let background = ForegroundBackground::new(state.borrow().snap_commands.as_ref()
-        .ok_or_else(|| anyhow::anyhow!("截图命令通道未准备"))?.clone());
+    let background = {
+        let snap = state.borrow().snap_commands.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("截图命令通道未准备"))?.clone();
+        ForegroundBackground::new(move |result| {
+            let _ = snap.send(super::SnapCommand::Observe(result));
+        })
+    };
     #[cfg(windows)]
     let first_frame_background = background.clone();
     let first_frame_theme = Rc::downgrade(&theme);
@@ -1090,170 +1098,9 @@ fn drive_event_loop(
     loop_result
 }
 
-#[cfg(windows)]
-#[derive(PartialEq, Eq)]
-enum FrameActivation {
-    Pending,
-    Requested,
-    Shown,
-}
-
-#[cfg(windows)]
-impl FrameActivation {
-    fn request(&mut self) -> bool {
-        if *self == Self::Shown {
-            return true;
-        }
-        *self = Self::Requested;
-        false
-    }
-
-    fn show(&mut self, normal: bool) -> bool {
-        std::mem::replace(self, Self::Shown) == Self::Requested || normal
-    }
-}
-
-#[cfg(windows)]
-type HandoffResult = Arc<std::sync::Mutex<Option<Result<(), String>>>>;
-
-#[cfg(windows)]
-#[derive(Clone)]
-struct ForegroundBackground {
-    frame: Arc<std::sync::Mutex<FrameActivation>>,
-    worker: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
-    handoff: HandoffResult,
-    snap: mpsc::Sender<super::SnapCommand>,
-}
-
-#[cfg(windows)]
-impl ForegroundBackground {
-    fn new(snap: mpsc::Sender<super::SnapCommand>) -> Self {
-        Self {
-            frame: Arc::new(std::sync::Mutex::new(FrameActivation::Pending)),
-            worker: Arc::default(),
-            handoff: Arc::default(),
-            snap,
-        }
-    }
-
-    fn first_frame(&self, normal: bool) -> bool {
-        let activate = self.frame.lock().is_ok_and(|mut frame| frame.show(normal));
-        if activate {
-            self.start(resume_and_activate);
-        }
-        activate
-    }
-
-    fn normal_open(&self) {
-        if self.frame.lock().is_ok_and(|mut frame| frame.request()) {
-            self.start(resume_and_activate);
-        }
-    }
-
-    fn start(&self, activate: impl FnOnce() -> Result<(), String> + Send + 'static) {
-        let Ok(mut worker) = self.worker.lock() else { return };
-        if worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
-            return;
-        }
-        let handoff = self.handoff.clone();
-        let snap = self.snap.clone();
-        let spawned = std::thread::Builder::new().name("background-activation".into())
-            .spawn(move || {
-                let result = activate().inspect_err(|error| {
-                    tracing::warn!(reason = %jchtools_foundation::logging::safe_error(error), "正常前台激活未完成");
-                });
-                if let Ok(mut handoff) = handoff.lock() {
-                    *handoff = Some(result.clone());
-                }
-                let _ = snap.send(super::SnapCommand::Observe(result));
-            });
-        match spawned {
-            Ok(thread) => *worker = Some(thread),
-            Err(error) => {
-                tracing::warn!(%error, "无法向统一后台提交前台激活");
-                if let Ok(mut handoff) = self.handoff.lock() {
-                    *handoff = Some(Err(error.to_string()));
-                }
-            }
-        }
-    }
-
-    fn finish(&self) {
-        let worker = self.worker.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(worker) = worker {
-            let _ = worker.join();
-        }
-    }
-
-    fn wait_for_migration(
-        &self,
-        cancel: &std::sync::atomic::AtomicBool,
-        progress: &mut dyn FnMut(String),
-    ) -> Result<(), String> {
-        use jchtools_foundation::{app_exit::ControlEndpoint, background_runtime};
-        use std::sync::atomic::Ordering;
-        let mut last_progress = None;
-        while !cancel.load(Ordering::Acquire) {
-            let activated = self.handoff.lock().map_err(|_| "后台交接状态不可读")?.clone();
-            if let Some(result) = activated {
-                result?;
-                let reply = ControlEndpoint::Background.request_with_timeout(
-                    background_runtime::RUNTIME_MIGRATION_REQUEST, Duration::from_secs(3),
-                )?;
-                let status: background_runtime::RuntimeMigration =
-                    serde_json::from_str(&reply).map_err(|_| "后台迁移状态不可读")?;
-                if let Some(message) = status.progress.filter(|message| last_progress.as_ref() != Some(message)) {
-                    progress(message.clone());
-                    last_progress = Some(message);
-                }
-                if status.finished {
-                    return status.error.map_or(Ok(()), Err);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        Err("窗口已停止读取迁移状态".into())
-    }
-}
-
-#[cfg(windows)]
-fn resume_and_activate() -> Result<(), String> {
-    jchtools_xberg::xberg_runtime::resume_background()?;
-    super::activate_background()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(windows)]
-    #[test]
-    fn forwarded_normal_open_waits_for_the_first_frame_even_on_an_about_start() {
-        let mut ordinary = FrameActivation::Pending;
-        assert!(!ordinary.request());
-        assert!(!ordinary.request());
-        assert!(ordinary.show(false));
-        assert!(ordinary.request());
-
-        let mut notification = FrameActivation::Pending;
-        assert!(!notification.show(false));
-        assert!(notification.request());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn startup_handoff_finishes_before_process_can_exit_after_closing_the_window() {
-        let (snap, observed) = mpsc::channel();
-        let background = ForegroundBackground::new(snap);
-        let (handoff, attempted) = mpsc::channel();
-        background.start(move || {
-            handoff.send(()).unwrap();
-            Ok(())
-        });
-        background.finish();
-        attempted.try_recv().unwrap();
-        assert!(matches!(observed.try_recv(), Ok(super::super::SnapCommand::Observe(Ok(())))));
-    }
 
     #[test]
     fn failed_native_window_creation_never_loads_account_settings_and_new_sessions_start_pending() {

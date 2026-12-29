@@ -127,17 +127,17 @@ function New-WindowsPayload {
     )
     $configuration = if ($DebugBuild) {'Debug'} else {'Release'}
     $cargoBuild = @('build','--locked','--target',$Target)
-    if (-not $DebugBuild) {$cargoBuild += '--release'}
-    # 只有 Release 安装包使用原生界面；本地组装与 Debug 快照均使用解释器。
-    $nativeUi = -not $DebugBuild -and ($Official -or $Toolchain.iscc)
-    if ($nativeUi) {$cargoBuild += '--no-default-features'}
+    # 完整 Release 载荷统一使用原生界面，与是否编译安装器无关。
+    $nativeUi = -not $DebugBuild
+    $uiMode = if ($nativeUi) {'native'} else {'live'}
+    if ($nativeUi) {$cargoBuild += @('--release', '--no-default-features')}
     $offlineArgs = @()
     if ($Offline) {$offlineArgs += '--offline'; $cargoBuild += $offlineArgs}
     $folder = Join-Path $Workspace 'payload'
     $backgroundName = 'JchTools.Background.exe'
     $utf8 = New-Object Text.UTF8Encoding($false)
     New-Item -ItemType Directory -Path $folder | Out-Null
-    Write-Host "构建配置：$configuration；perf-tracing：$([bool]$DebugBuild)"
+    Write-Host "构建配置：$configuration；界面模式：$uiMode；perf-tracing：$([bool]$DebugBuild)"
 
     & $Step 'assets'
     if (-not $Offline) {& (Join-Path $PSScriptRoot 'fetch-7zip.ps1')}
@@ -346,7 +346,7 @@ function New-WindowsPayload {
     $purpose = if ($Official) {'official-input'} elseif ($Toolchain.iscc) {'non-release-installer-input'} else {'development'}
     $info = [ordered]@{
         created=$now.ToString('o'); version=$version; build_stamp_utc=$stamp; configuration=$configuration
-        perf_tracing=[bool]$DebugBuild; target=$Target; purpose=$purpose; rustc=$Toolchain.rustc; toolchain=$Toolchain; xberg=$xberg
+        ui_mode=$uiMode; perf_tracing=[bool]$DebugBuild; target=$Target; purpose=$purpose; rustc=$Toolchain.rustc; toolchain=$Toolchain; xberg=$xberg
         installer='NOT VERIFIED'; windows_ui_manual='NOT VERIFIED'; multi_tb_benchmark='NOT VERIFIED'
     }
     [IO.File]::WriteAllText((Join-Path $folder 'BUILD-INFO.json'), ($info | ConvertTo-Json -Depth 8), $utf8)

@@ -128,7 +128,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.34"
+version = "0.3.35"
 edition = "2021"
 rust-version = "1.98.1"
 license = "MIT"
@@ -189,7 +189,7 @@ cookie_store = { version = "0.22.1", default-features = false, features = ["pres
 uuid = { version = "1.16", features = ["v4", "serde"] }
 walkdir = "3.1"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
-slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 rfd = "0.18"
 open = "5.3"
 tracing = "0.1"

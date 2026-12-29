@@ -11,7 +11,7 @@ New-Item -ItemType Directory -Path $workspace | Out-Null
 $previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
 Push-Location -LiteralPath $root
 try {
-    # 默认开发构建启用埋点；-Debug:$false 可使用同一组装准备 Release 调试目录。
+    # 默认 Debug 支持动态预览并启用埋点；-Debug:$false 使用与 Release 安装包相同的原生界面，不编译安装器。
     $debugBuild = -not $PSBoundParameters.ContainsKey('Debug') -or [bool]$PSBoundParameters['Debug']
     if ($Offline) {$env:RUSTUP_AUTO_INSTALL = '0'}
     $toolchain = Get-WindowsBuildTools

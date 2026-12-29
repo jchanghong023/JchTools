@@ -9,13 +9,11 @@ struct Options {
 };
 
 enum class Outcome { closed, cancelled, completed, diskFull };
-enum class Retry { none, temporary, destination, log };
 
 struct Result {
     Outcome outcome = Outcome::closed;
-    std::wstring executable, volume, failedPath;
+    std::wstring executable, volume;
     bool canLaunch = false;
-    Retry retry = Retry::none;
 };
 
 std::wstring localDirectory();
@@ -26,4 +24,4 @@ void logFact(const Options& options, const std::wstring& fact);
 void publishReceipt(const Options& options, Outcome outcome);
 Result runWorker(HINSTANCE instance, const Options& options);
 void launchInstalled(const Options& options, const std::wstring& executable);
-void launchBackground(const Options& options, const std::wstring& executable);
+bool launchBackground(const Options& options, const std::wstring& executable);

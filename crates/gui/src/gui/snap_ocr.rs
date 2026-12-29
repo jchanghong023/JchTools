@@ -1,16 +1,12 @@
 //! 截图 OCR 页：就绪/初始化流程、命名管道请求与热键映射接线（自 gui.rs 拆分）。
 use super::settings::AssetChecks;
-#[cfg(windows)]
-use super::BufReader;
 use super::{
     ensure_snap_supervisor, snap_ocr_assets, snap_send_command, wake_event_loop, AppWindow, Arc,
-    ComponentHandle, Duration, Instant, Ordering, PageKey, Path, Rc, RefCell, Result, SnapCommand,
+    ComponentHandle, Duration, Instant, Ordering, Path, Rc, RefCell, Result, SnapCommand,
     SnapMessage, State,
 };
-#[cfg(all(test, not(windows)))]
-use std::io::BufReader;
 #[cfg(any(windows, test))]
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::atomic::AtomicBool;
 
 /// 已安装资产只在工作线程校验；打开工具页不会联网。
@@ -201,61 +197,19 @@ pub(super) fn missing_snap_probe_pipe(command: &str, stage: &str, error_code: Op
     command == "ping" && stage == "connect" && error_code == Some(ERROR_FILE_NOT_FOUND)
 }
 
-/// 每条请求打开独立管道连接；服务重启时无需保存失效句柄。
+/// 后台控制请求的有界读取，避免服务挂起时界面一直等待。
 #[cfg(windows)]
-pub(super) fn snap_pipe_request(request: &serde_json::Value) -> Result<serde_json::Value, String> {
-    snap_service_exchange(request)?.0
-}
-
-/// 只有未创建管道可启动宿主；对端异常或归属不明时保留其原状态。
-pub(super) fn snap_service_probe(
-    request: &serde_json::Value,
-) -> Result<Option<serde_json::Value>, String> {
-    #[cfg(windows)]
-    {
-        let (result, connect_error) = snap_service_exchange(request)?;
-        if missing_snap_probe_pipe("ping", "connect", connect_error) {
-            return Ok(None);
-        }
-        result.map(Some)
-    }
-    #[cfg(not(windows))]
-    {
-        snap_pipe_request(request).map(Some)
-    }
-}
-
-#[cfg(windows)]
-fn snap_service_exchange(request: &serde_json::Value) -> Result<PipeResult, String> {
-    use jchtools_foundation::app_exit::ControlEndpoint;
-    Ok(snap_pipe_exchange(
-        &snap_ocr_assets::pipe_name()?,
-        request,
-        SNAP_PIPE_READ_TIMEOUT,
-        |pid| {
-            if ControlEndpoint::Background.owns_pid(pid) {
-                Ok(())
-            } else {
-                Err("无法确认当前安装与会话的后台；若旧版仍在运行，请先退出旧版或完成安装维护".into())
-            }
-        },
-    ))
-}
-
-/// 截图服务读响应的 deadline（C-1）：监督线程是全部管道命令的唯一串行执行者，
-/// 服务挂起时一次永久阻塞会让界面按钮永久禁用且无恢复路径（O-11/O-30）。
-/// 心跳/控制类命令正常都在毫秒级返回；10 秒已远超正常窗口，仅用于兜底挂起。
-#[cfg(windows)]
-const SNAP_PIPE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const SNAP_PIPE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(any(windows, test))]
 const SNAP_PIPE_CONNECT_WINDOW: Duration = Duration::from_secs(2);
 
 #[cfg(any(windows, test))]
-type PipeResult = (Result<serde_json::Value, String>, Option<i32>);
+pub(super) type PipeResult = (Result<serde_json::Value, String>, Option<i32>);
 
+/// 每条请求打开独立管道连接；服务重启时无需保存失效句柄。
 #[cfg(windows)]
-fn snap_pipe_exchange(
+pub(super) fn snap_pipe_exchange(
     pipe: &str,
     request: &serde_json::Value,
     read_timeout: Duration,
@@ -411,6 +365,7 @@ fn snap_pipe_exchange_with<P: SnapPipe>(
                     | "retry-load"
                     | "attach-main-exe"
                     | "save-settings"
+                    | "save-autostart"
                     | "save-copy-settings"
                     | "check-updates"
             )
@@ -724,11 +679,6 @@ fn cancel_pipe_io(stream: &std::fs::File) {
     }
 }
 
-#[cfg(not(windows))]
-pub(super) fn snap_pipe_request(_request: &serde_json::Value) -> Result<serde_json::Value, String> {
-    Err("截图服务仅支持 Windows".into())
-}
-
 /// 热键录制时 Shift+数字行/标点在 US 布局下的反向映射表（E-4）：带 Shift 的按键
 /// 事件文本是布局映射后的符号（如 Shift+7 → "&"），录制必须还原回基础键。
 /// 本表必须与 apps/background 侧录制逻辑的同一映射逐对保持一致
@@ -888,18 +838,6 @@ pub(super) fn format_copy_kb(bytes: usize) -> String {
     }
 }
 
-fn snap_settings_request(
-    screen: PageKey,
-    hotkey_draft: &str,
-    autostart_draft: bool,
-) -> serde_json::Value {
-    if screen == PageKey::Settings {
-        serde_json::json!({"command": "save-autostart", "autostart": autostart_draft})
-    } else {
-        serde_json::json!({"command": "save-settings", "hotkey": hotkey_draft})
-    }
-}
-
 fn snap_copy_settings_request(
     hotkey_draft: &str,
     size_kb: &str,
@@ -967,13 +905,41 @@ fn apply_recorded_hotkey(
     ui.set_snap_error("".into());
 }
 
-fn prepare_snap_settings(ui: &AppWindow) -> serde_json::Value {
-    ui.set_snap_request_pending(true);
-    snap_settings_request(
-        ui.get_active_page(),
-        ui.get_snap_hotkey_draft().as_str(),
-        ui.get_snap_autostart_draft(),
-    )
+pub(super) enum SnapPreferenceChange<'a> {
+    Login(bool),
+    Hotkey(&'a str),
+}
+
+pub(super) fn submit_preference_save(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    change: SnapPreferenceChange<'_>,
+) {
+    if !settings_save_allowed(ui, state) {
+        return;
+    }
+    use jchtools_ui::SnapPreferenceSave;
+    let (command, saving) = match change {
+        SnapPreferenceChange::Login(enabled) => (SnapCommand::SaveLogin(enabled), SnapPreferenceSave::Login),
+        SnapPreferenceChange::Hotkey(hotkey) => (
+            SnapCommand::Request(serde_json::json!({"command": "save-settings", "hotkey": hotkey})),
+            SnapPreferenceSave::Hotkey,
+        ),
+    };
+    if snap_send_command(state, command) {
+        ui.set_snap_preference_save(saving);
+        ui.set_snap_request_pending(true);
+    } else {
+        ui.set_snap_error("后台连接已断开，未提交设置保存请求".into());
+    }
+}
+
+fn settings_save_allowed(ui: &AppWindow, state: &RefCell<State>) -> bool {
+    ui.get_snap_preference_save() == jchtools_ui::SnapPreferenceSave::Idle
+        && !ui.get_snap_copy_saving()
+        && !state.borrow().close_after
+        && !super::exit_paused()
+        && !super::exit_stopping()
 }
 
 fn prepare_snap_copy_settings(ui: &AppWindow) -> Option<serde_json::Value> {
@@ -1035,9 +1001,10 @@ fn wire_snap_ocr_with(
     let state_save = state.clone();
     ui.on_snap_save_settings(move || {
         if let Some(ui) = weak.upgrade() {
-            snap_send_command(
+            submit_preference_save(
+                &ui,
                 &state_save,
-                SnapCommand::Request(prepare_snap_settings(&ui)),
+                SnapPreferenceChange::Hotkey(ui.get_snap_hotkey_draft().as_str()),
             );
         }
     });
@@ -1045,14 +1012,14 @@ fn wire_snap_ocr_with(
     let state_copy_save = state.clone();
     ui.on_snap_save_copy_settings(move || {
         let Some(ui) = weak.upgrade() else { return };
-        if let Some(request) = prepare_snap_copy_settings(&ui) {
-            snap_send_command(&state_copy_save, SnapCommand::Request(request));
-        }
-    });
-    let weak = ui.as_weak();
-    ui.on_snap_draft_autostart(move |enabled| {
-        if let Some(ui) = weak.upgrade() {
-            ui.set_snap_autostart_draft(enabled);
+        if settings_save_allowed(&ui, &state_copy_save) {
+            if let Some(request) = prepare_snap_copy_settings(&ui) {
+                if !snap_send_command(&state_copy_save, SnapCommand::Request(request)) {
+                    ui.set_snap_copy_saving(false);
+                    ui.set_snap_request_pending(false);
+                    ui.set_snap_copy_settings_error("后台连接已断开，未提交图片复制设置".into());
+                }
+            }
         }
     });
     let weak = ui.as_weak();
@@ -1322,16 +1289,14 @@ mod tests {
     }
 
     #[test]
-    fn saving_settings_never_commits_the_other_pages_stale_draft() {
+    fn saving_the_hotkey_uses_its_own_draft_even_when_settings_are_active() {
         let fixture = SnapFixture::new();
         let ui = &fixture.ui;
         ui.set_snap_hotkey("Alt+C".into());
         ui.set_snap_hotkey_draft("Ctrl+C".into());
-        ui.set_snap_autostart(false);
-        ui.invoke_snap_draft_autostart(true);
-        assert!(!ui.get_snap_autostart());
+        ui.set_snap_autostart_draft(true);
 
-        ui.set_active_page(PageKey::SnapOcr);
+        ui.set_active_page(super::super::PageKey::Settings);
         ui.invoke_snap_save_settings();
         assert!(ui.get_snap_request_pending());
         assert_eq!(fixture.request(), json!({
@@ -1339,17 +1304,61 @@ mod tests {
         }));
         fixture.apply(SnapMessage::Service(
             Ok(json!({"ok": false, "error": "热键已被占用"})),
-            SnapRequestKind::Requested,
+            SnapRequestKind::HotkeySave,
         ));
         assert!(!ui.get_snap_request_pending());
         assert_eq!(ui.get_snap_hotkey(), "Alt+C");
         assert_eq!(ui.get_snap_hotkey_draft(), "Ctrl+C");
+        assert!(!ui.get_snap_autostart());
+    }
 
-        ui.set_active_page(PageKey::Settings);
+    #[test]
+    fn hotkey_save_waits_for_its_acknowledgement_and_the_late_tray_commit() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        ui.set_snap_hotkey("Alt+C".into());
+        ui.set_snap_hotkey_draft("Ctrl+C".into());
         ui.invoke_snap_save_settings();
-        assert_eq!(fixture.request(), json!({
-            "command": "save-autostart", "autostart": true,
-        }));
+        let command = SnapCommand::Request(fixture.request());
+        let (ack, kind) = super::super::run_snap_command(
+            command,
+            || panic!("保存热键不会启动后台"),
+            |_| Ok(json!({"ok": true, "settings_pending": true, "hotkey": "Alt+C"})),
+            || Ok(()),
+        );
+
+        for kind in [SnapRequestKind::Background, SnapRequestKind::Requested] {
+            fixture.apply(SnapMessage::Service(
+                Ok(json!({"ok": true, "settings_pending": false, "hotkey": "Alt+C"})),
+                kind,
+            ));
+            assert!(ui.get_snap_request_pending(), "旧请求不能完成新的保存");
+            assert_eq!(ui.get_snap_hotkey(), "Alt+C");
+        }
+        fixture.apply(SnapMessage::Service(ack, kind));
+        assert!(ui.get_snap_request_pending(), "受理还不等于托盘已注册");
+        assert_eq!(ui.get_snap_hotkey(), "Alt+C");
+        fixture.state.borrow_mut().close_after = true;
+        let can_close = || super::super::ui_state::take_close_after_if_idle(ui, &fixture.state);
+        assert!(!can_close());
+
+        fixture.apply(SnapMessage::Service(
+            Ok(json!({"ok": true, "settings_pending": false, "hotkey": "Ctrl+C"})),
+            SnapRequestKind::Background,
+        ));
+        assert!(!ui.get_snap_request_pending());
+        assert_eq!(ui.get_snap_hotkey(), "Ctrl+C");
+        assert!(can_close());
+    }
+
+    #[test]
+    fn unavailable_save_channel_does_not_leave_screenshot_settings_waiting() {
+        let fixture = SnapFixture::new();
+        drop(fixture.requests);
+        fixture.ui.invoke_snap_save_settings();
+        assert!(!fixture.ui.get_snap_request_pending());
+        assert!(fixture.ui.get_snap_error().contains("未提交设置保存请求"));
+        assert_eq!(fixture.ui.get_snap_preference_save(), jchtools_ui::SnapPreferenceSave::Idle);
     }
 
     #[test]

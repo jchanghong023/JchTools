@@ -3,6 +3,7 @@
 
 mod autostart;
 mod clipboard;
+mod host_control;
 mod inference;
 mod power;
 mod protocol;

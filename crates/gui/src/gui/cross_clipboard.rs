@@ -752,10 +752,14 @@ impl<R: Runtime> ClipboardController<R> {
         let generation = self.receiver_generation.get();
         let existing = self.last_remote.borrow().entries.clone();
         let io = self.runtime.io();
-        self.background(
+        let weak = Rc::downgrade(self);
+        // 只观察统一后台接收状态，不是前台收件或需要退出等待的工作。
+        self.runtime.background(
             move || receive_logs(&existing, |command| io.request_receiver(command)),
-            move |this, ui, result| {
+            move |result| {
+                let Some(this) = weak.upgrade() else { return };
                 this.receiving.set(false);
+                let Some(ui) = this.runtime.ui() else { return };
                 if generation != this.receiver_generation.get() {
                     this.poll_receiver();
                     return;

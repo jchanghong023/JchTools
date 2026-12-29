@@ -1,5 +1,8 @@
 #[cfg(any(feature = "live", feature = "live-background"))]
 mod dev_bindings;
+#[cfg(all(feature = "gui", not(feature = "live")))]
+#[path = "../../build_support/slint_config.rs"]
+mod slint_config;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -17,9 +20,8 @@ fn main() {
         embed(root);
         #[cfg(all(feature = "gui", not(feature = "live")))]
         {
-            let config = slint_build::CompilerConfiguration::new()
-                .with_style("fluent".into())
-                .with_edition((1, 19))
+            println!("cargo:rerun-if-changed=../../build_support/slint_config.rs");
+            let config = slint_config::compiler_configuration()
                 .with_debug_info(cfg!(feature = "mcp-debug-info"));
             slint_build::compile_with_config(root.join("ui/app.slint"), config)
                 .unwrap_or_else(|error| panic!("Slint UI 编译失败：{error}"));

@@ -37,6 +37,7 @@ from scripts.release_cnb import (
     read_index,
     release_file,
 )
+from scripts.release_evidence import confirm_delivery
 from scripts.release_record import (
     CNB_LOCAL_ORIGIN,
     INSTALLER_PREFIX,
@@ -446,8 +447,10 @@ class CnbRelease:
             downloads = {"installer": f"{self.repo.base}/{release_file(record.version)}"}
             if sender is not None:
                 downloads["jchsend"] = f"{self.repo.base}/{sender_file(record.version)}"
-            self.journal.event("CNB 正式发布", "上传及索引已确认，未回下载 EXE", version=record.version,
-                               size=record.expected.size, sha256=record.expected.sha256, index=index_url, downloads=downloads)
+            result = "上传及索引已确认，未回下载 EXE"
+            self.journal.event("CNB 正式发布", result, version=record.version, size=record.expected.size,
+                               sha256=record.expected.sha256, index=index_url, downloads=downloads)
+            confirm_delivery(self.journal, record, "cnb", result, index_url)
         else:
             self.journal.event("隔离联调", "CNB 上传与索引已确认；未操作正式指向", group=self.repo.verify_group)
 

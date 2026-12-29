@@ -7,6 +7,8 @@ use super::{
 use jchtools_foundation::tool_catalog::tools;
 use std::sync::mpsc;
 
+pub(super) mod jobs;
+
 fn idle_directory_is_dir(path: &Path) -> bool {
     path.is_dir()
 }
@@ -255,26 +257,25 @@ pub(super) fn apply_theme(ui: &impl PumpView, state: &State) {
     });
 }
 
-/// 「GUI 有活动」的统一判定；关窗守卫和各任务的终态共用同一份活动范围。
+/// 设置入口保留自身的并发限制，活动事实与关窗/退出同源。
 pub(super) fn gui_activity_in_flight(ui: &impl PumpView) -> bool {
-    ui.get_busy()
-        || ui.get_convert_initializing()
-        || ui.get_convert_preparing()
-        || ui.get_convert_runtime_saving()
-        || ui.get_snap_initializing()
-        || ui.get_update_install_pending()
-        || ui.get_visual_transfer_active()
+    jobs::settings_busy(ui)
 }
 
 /// 确认关窗后，只由最后一个收尾的前台操作消费关闭请求。
 pub(super) fn take_close_after_if_idle(ui: &impl PumpView, state: &RefCell<State>) -> bool {
-    if ui.managed_close() || gui_activity_in_flight(ui) {
+    if ui.managed_close() {
         return false;
     }
     let mut state = state.borrow_mut();
-    state.pending_selection == 0
-        && state.plan_recompute_inflight == 0
-        && std::mem::take(&mut state.close_after)
+    if !state.close_after
+        || jobs::capture(Some(ui), &state, jobs::Observers::default())
+            .any(|job| job.affects(jobs::Scope::Window))
+    {
+        return false;
+    }
+    state.close_after = false;
+    true
 }
 
 /// Event::Failed 收尾：任务库仍在时重载摘要与计划页，避免界面停留在失败前的旧数据。

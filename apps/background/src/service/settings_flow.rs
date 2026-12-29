@@ -1,11 +1,9 @@
-//! `Service` 的设置保存流程：独立的开机启动开关，以及热键事务和迟到回执。
+//! 截图配置保存：热键事务、图片大小和迟到回执。
 
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::autostart::{autostart_update_required, AutostartValue};
-use super::runtime::{autostart_value, set_autostart};
 use super::settings::{save_launcher, Settings};
 use super::tray;
 use super::{ActivityPhase, Command, ModelState, PendingCopyHotkey, PendingHotkey, Service, Work};
@@ -19,8 +17,6 @@ trait SettingsEffects {
         persist: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> tray::HotkeyReceipt;
     fn copy_hotkey_registered(&self, tray: &tray::TrayHandle) -> bool;
-    fn autostart(&mut self) -> Result<AutostartValue, String>;
-    fn set_autostart(&mut self, enabled: bool) -> Result<(), String>;
 }
 
 struct SystemSettings;
@@ -38,14 +34,6 @@ impl SettingsEffects for SystemSettings {
 
     fn copy_hotkey_registered(&self, tray: &tray::TrayHandle) -> bool {
         tray.registered_hotkeys().1
-    }
-
-    fn autostart(&mut self) -> Result<AutostartValue, String> {
-        autostart_value()
-    }
-
-    fn set_autostart(&mut self, enabled: bool) -> Result<(), String> {
-        set_autostart(enabled)
     }
 }
 
@@ -141,32 +129,6 @@ impl Service {
             let _entered = span.enter();
             await_receipt(kind, &receiver, Duration::from_secs(30), &commands);
         });
-    }
-
-    pub(super) fn save_autostart(&mut self, enabled: bool) -> Result<(), String> {
-        let result = self.save_autostart_with(enabled, &mut SystemSettings);
-        self.refresh_settings();
-        result
-    }
-
-    fn save_autostart_with(
-        &self,
-        enabled: bool,
-        system: &mut impl SettingsEffects,
-    ) -> Result<(), String> {
-        self.require_intake()?;
-        if autostart_update_required(system.autostart()?, enabled) {
-            system.set_autostart(enabled).inspect_err(|_| {
-                tracing::error!(
-                    component = "snap_ocr_service",
-                    event = "ocr_settings_save_failed",
-                    stage = "autostart",
-                    "截图开机启动设置更新失败"
-                );
-            })
-        } else {
-            Ok(())
-        }
     }
 
     pub(super) fn save_settings(&mut self, hotkey: &str) -> Result<(), String> {
@@ -367,6 +329,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::service::autostart::AutostartValue;
     use crate::service::{service_fixture, Settings};
     use std::collections::VecDeque;
     use std::fs;
@@ -377,9 +340,6 @@ mod tests {
         copy_active: String,
         pending_persist: Option<tray::HotkeyPersistence>,
         copy_registered: bool,
-        autostart: Result<AutostartValue, String>,
-        set_result: Result<(), String>,
-        writes: Vec<bool>,
     }
 
     impl Desktop {
@@ -390,9 +350,6 @@ mod tests {
                 copy_active: "Ctrl+Alt+C".into(),
                 pending_persist: None,
                 copy_registered: true,
-                autostart: Ok(AutostartValue::Absent),
-                set_result: Ok(()),
-                writes: Vec::new(),
             }
         }
     }
@@ -429,19 +386,10 @@ mod tests {
         fn copy_hotkey_registered(&self, _: &tray::TrayHandle) -> bool {
             self.copy_registered
         }
-
-        fn autostart(&mut self) -> Result<AutostartValue, String> {
-            self.autostart.clone()
-        }
-
-        fn set_autostart(&mut self, enabled: bool) -> Result<(), String> {
-            self.writes.push(enabled);
-            self.set_result.clone()
-        }
     }
 
     #[test]
-    fn screenshot_hotkey_save_ignores_autostart_and_preserves_disk_on_conflict(
+    fn screenshot_hotkey_save_preserves_disk_on_conflict(
     ) -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let (mut service, _, _) = service_fixture(dir.path());
@@ -451,7 +399,6 @@ mod tests {
             tray::HotkeyReceipt::Done(Err("热键占用".into())),
             tray::HotkeyReceipt::Done(Ok(())),
         ]);
-        desktop.autostart = Err("无法读取当前用户开机启动项".into());
 
         assert_eq!(
             service.save_settings_with(new_hotkey, &mut desktop),
@@ -460,7 +407,6 @@ mod tests {
         assert_eq!(Settings::load(dir.path()).hotkey, "Ctrl+Alt+O");
 
         service.save_settings_with(new_hotkey, &mut desktop).unwrap();
-        assert!(desktop.writes.is_empty());
         assert_eq!(desktop.active, new_hotkey);
         assert_eq!(service.settings.hotkey, new_hotkey);
         assert_eq!(Settings::load(dir.path()).hotkey, new_hotkey);
@@ -468,22 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_can_be_disabled_without_accessing_damaged_screenshot_settings() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (service, _, _) = service_fixture(dir.path());
-        let path = dir.path().join("settings.json");
-        fs::write(&path, b"{")?;
-        fs::create_dir(dir.path().join("settings.json.new"))?;
-        let mut desktop = Desktop::new([]);
-        desktop.autostart = Ok(AutostartValue::Current);
-        service.save_autostart_with(false, &mut desktop).unwrap();
-        assert_eq!(desktop.writes, [false]);
-        assert_eq!(fs::read(path)?, b"{");
-        Ok(())
-    }
-
-    #[test]
-    fn ocr_settings_wait_for_new_hotkey_ack_before_writing_autostart_or_disk() -> std::io::Result<()>
+    fn ocr_settings_wait_for_new_hotkey_ack_before_writing_to_disk() -> std::io::Result<()>
     {
         let dir = tempfile::tempdir()?;
         let (mut service, _, commands) = service_fixture(dir.path());
@@ -493,7 +424,6 @@ mod tests {
         service
             .save_settings_with("Ctrl+Shift+F9", &mut desktop)
             .unwrap();
-        assert!(desktop.writes.is_empty());
         assert_eq!(Settings::load(dir.path()).hotkey, "Ctrl+Alt+O");
         assert!(service
             .save_copy_settings("Ctrl+Shift+F10", 500)
@@ -524,23 +454,6 @@ mod tests {
         let saved = Settings::load(dir.path());
         assert_eq!(saved.copy_hotkey, "Ctrl+Alt+C");
         assert_ne!(saved.max_image_bytes, 900);
-        Ok(())
-    }
-
-    /// O-14 / O-15：已保存的 OCR 热键未变化但当前未注册（启动时被其他
-    /// 程序占用）时，保存开机启动不得被重试注册的冲突拖累成整单失败。
-    #[test]
-    fn unchanged_unregistered_ocr_hotkey_still_saves_autostart() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (mut service, _, _) = service_fixture(dir.path());
-        service.settings.save(dir.path()).unwrap();
-        let saved_hotkey = service.settings.hotkey.clone();
-        let mut desktop = Desktop::new([tray::HotkeyReceipt::Done(Err("快捷键冲突".into()))]);
-        service.save_autostart_with(true, &mut desktop).unwrap();
-        assert_eq!(desktop.writes, [true]);
-        assert_eq!(service.settings.hotkey, saved_hotkey);
-        assert_eq!(Settings::load(dir.path()).hotkey, saved_hotkey);
-        assert!(service.pending_hotkey.is_none());
         Ok(())
     }
 
@@ -666,29 +579,6 @@ mod tests {
         assert_eq!(service.settings.hotkey, old_hotkey);
         assert_eq!(Settings::load(dir.path()).hotkey, old_hotkey);
         assert!(service.settings.warning.as_deref().unwrap().contains("无法保存"));
-        Ok(())
-    }
-
-    #[test]
-    fn startup_update_failure_leaves_shortcuts_and_disk_unchanged() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (mut service, _, _) = service_fixture(dir.path());
-        service.settings.save(dir.path()).unwrap();
-        let old_hotkey = service.settings.hotkey.clone();
-        let mut desktop = Desktop::new([]);
-        desktop.set_result = Err("系统禁止自动启动".into());
-
-        let (result, events) = super::super::record_test_logs(|| {
-            service.save_autostart_with(true, &mut desktop)
-        });
-        assert_eq!(result, Err("系统禁止自动启动".into()));
-        assert!(events.iter().any(|event| {
-            event.get("event").is_some_and(|name| name == "ocr_settings_save_failed")
-                && event.get("stage").is_some_and(|stage| stage == "autostart")
-        }));
-        assert_eq!(desktop.active, old_hotkey);
-        assert_eq!(service.settings.hotkey, old_hotkey);
-        assert_eq!(Settings::load(dir.path()).hotkey, old_hotkey);
         Ok(())
     }
 

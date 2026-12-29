@@ -10,6 +10,7 @@ use super::super::{
     codeagent::set_codeagent_observing, ui_pump_events_plan::recompute_plan_async,
     ui_state::spawn_idle_directory_probe,
 };
+use jchtools_ui::SnapPreferenceSave;
 
 // 同一份属性声明生成 Slint 转发与内存替身；业务方法不接触窗口生命周期。
 macro_rules! pump_properties {
@@ -20,6 +21,16 @@ macro_rules! pump_properties {
             fn quit(&self);
             fn stopping(&self) -> bool;
             fn managed_close(&self) -> bool;
+            fn meeting_pending(&self) -> bool;
+            fn meeting_saving(&self) -> bool;
+            fn model_trial_stopping(&self) -> Option<bool>;
+            fn accounts_reading(&self) -> bool;
+            fn accounts_saving(&self) -> bool;
+            fn sharing_operation(&self) -> bool;
+            fn scheduled_operation(&self) -> bool;
+            fn welink_operation(&self) -> bool;
+            fn red_clipboard_operation(&self) -> bool;
+            fn file_server_saving(&self) -> bool;
             fn credential_page_visible(&self) -> bool;
             fn pump_codeagent(&self, state: &Rc<RefCell<State>>);
             fn observe_codeagent(&self, state: &Rc<RefCell<State>>, observing: bool);
@@ -49,6 +60,27 @@ macro_rules! pump_properties {
             fn managed_close(&self) -> bool {
                 #[cfg(windows)]
                 { super::super::app_exit::has_window_coordinator() }
+                #[cfg(not(windows))]
+                { false }
+            }
+            fn meeting_pending(&self) -> bool { self.global::<jchtools_ui::Meeting<'_>>().get_pending() }
+            fn meeting_saving(&self) -> bool { self.global::<jchtools_ui::Meeting<'_>>().get_saving() }
+            fn model_trial_stopping(&self) -> Option<bool> {
+                let sharing = self.global::<jchtools_ui::CodeAgentSharing<'_>>();
+                sharing.get_trial_active().then(|| sharing.get_trial_stopping())
+            }
+            fn accounts_reading(&self) -> bool { self.global::<jchtools_ui::CodeAgentSharing<'_>>().get_accounts_busy() }
+            fn accounts_saving(&self) -> bool { self.global::<jchtools_ui::CodeAgentSharing<'_>>().get_accounts_saving() }
+            fn sharing_operation(&self) -> bool {
+                let sharing = self.global::<jchtools_ui::CodeAgentSharing<'_>>();
+                sharing.get_busy() || sharing.get_center_test_busy() || sharing.get_local_test_busy()
+            }
+            fn scheduled_operation(&self) -> bool { self.get_scheduled_pending() || self.get_exceed_busy() }
+            fn welink_operation(&self) -> bool { !self.get_welink_operation().is_empty() }
+            fn red_clipboard_operation(&self) -> bool { !self.get_red_clipboard_operation().is_empty() }
+            fn file_server_saving(&self) -> bool {
+                #[cfg(windows)]
+                { self.get_file_server_view().pending }
                 #[cfg(not(windows))]
                 { false }
             }
@@ -96,6 +128,7 @@ macro_rules! pump_properties {
             pub(super) effects: RefCell<Vec<Effect>>,
             pub(super) stopping: std::cell::Cell<bool>,
             pub(super) credential_visible: std::cell::Cell<bool>,
+            pub(super) file_server_saving: std::cell::Cell<bool>,
             pub(super) sharing_deadline: std::cell::Cell<Option<Instant>>,
         }
 
@@ -106,6 +139,16 @@ macro_rules! pump_properties {
             fn quit(&self) { self.record(Effect::Quit); }
             fn stopping(&self) -> bool { self.stopping.get() }
             fn managed_close(&self) -> bool { false }
+            fn meeting_pending(&self) -> bool { false }
+            fn meeting_saving(&self) -> bool { false }
+            fn model_trial_stopping(&self) -> Option<bool> { None }
+            fn accounts_reading(&self) -> bool { false }
+            fn accounts_saving(&self) -> bool { false }
+            fn sharing_operation(&self) -> bool { false }
+            fn scheduled_operation(&self) -> bool { false }
+            fn welink_operation(&self) -> bool { false }
+            fn red_clipboard_operation(&self) -> bool { false }
+            fn file_server_saving(&self) -> bool { self.file_server_saving.get() }
             fn credential_page_visible(&self) -> bool {
                 self.get_active_page() == PageKey::CodeAgent && self.credential_visible.get()
             }
@@ -241,6 +284,7 @@ pump_properties! {
     snap_max_image_kb_draft: (SharedString) get_snap_max_image_kb_draft set_snap_max_image_kb_draft;
     snap_model: (SharedString) _ set_snap_model;
     snap_progress: (SharedString) _ set_snap_progress;
+    snap_preference_save: (SnapPreferenceSave) get_snap_preference_save set_snap_preference_save;
     snap_ready: (bool) _ set_snap_ready;
     snap_recording: (bool) get_snap_recording _;
     snap_request_pending: (bool) _ set_snap_request_pending;
@@ -254,6 +298,11 @@ pump_properties! {
     tool_search: (SharedString) _ set_tool_search;
     tools: (ModelRc<ToolRow>) _ set_tools;
     update_install_pending: (bool) get_update_install_pending _;
+    update_check_pending: (bool) get_update_check_pending _;
+    codeagent_pending: (bool) get_codeagent_pending _;
+    system_pressure_pending: (bool) get_system_pressure_pending _;
+    proxy_testing: (bool) get_proxy_testing _;
+    proxy_writing: (bool) get_proxy_writing _;
     visual_transfer_active: (bool) get_visual_transfer_active _;
 }
 

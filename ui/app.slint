@@ -67,6 +67,8 @@ component MessageBar inherits Panel {
     }
 }
 
+export enum SnapPreferenceSave { idle, login, hotkey, confirming-hotkey }
+
 export component AppWindow inherits StyledWindow {
     title: "秒启工具箱";
     icon: @image-url("../resources/app-icon.png");
@@ -228,6 +230,7 @@ export component AppWindow inherits StyledWindow {
     in-out property <bool> snap-copy-recording: false;
     in-out property <bool> snap-copy-available: false;
     in-out property <bool> snap-copy-saving: false;
+    in-out property <SnapPreferenceSave> snap-preference-save: SnapPreferenceSave.idle;
     in-out property <bool> snap-copy-confirming: false;
     in-out property <string> snap-copy-settings-error;
     in-out property <bool> snap-autostart: false;
@@ -390,6 +393,7 @@ export component AppWindow inherits StyledWindow {
     callback snap-connect();
     callback snap-record-key(string, bool, bool, bool, bool);
     callback snap-save-settings();
+    callback background-save-login();
     callback snap-save-copy-settings();
     callback snap-draft-autostart(bool);
     callback snap-retry-load();
@@ -841,7 +845,7 @@ if root.active-page == PageKey.git: GitPage {
                     snap-draft-autostart(a) => root.snap-draft-autostart(a);
                     snap-initialize => root.snap-initialize();
                     snap-retry-load => root.snap-retry-load();
-                    snap-save-settings => root.snap-save-settings();
+                    background-save-login => root.background-save-login();
                     welink-key: root.welink-key;
                     welink-key-locked: root.welink-view.key-locked;
                     welink-enabled: root.effective-confirm-kind == 0;

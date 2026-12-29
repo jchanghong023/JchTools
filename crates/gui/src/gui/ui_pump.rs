@@ -6,6 +6,8 @@ use super::{
     PageKey, PathBuf, Rc, RefCell, RuntimeMode, SnapMessage, SnapRequestKind, State, Summary, VecModel,
     FAIL_REFRESH_MIN,
 };
+use super::ui_state::jobs;
+use jchtools_ui::SnapPreferenceSave;
 use slint::{Timer, TimerMode};
 
 mod view;
@@ -15,6 +17,40 @@ pub(super) use view::PumpView;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn window_drain_waits_for_plan_commit_even_when_its_reply_is_late() {
+    use super::{run::initial_state, Event};
+    use view::Effect;
+
+    let (out, receiver) = control::event_channel();
+    let mut state = initial_state();
+    let task = PathBuf::from("本次计划");
+    state.task = Some(task.clone());
+    state.close_after = true;
+    state.pending_selection = 1;
+    let state = Rc::new(RefCell::new(state));
+    let ui = MemoryView::default();
+    let pump = UiPump::new(receiver, state.clone(), EventSender::new(out));
+
+    pump.out.channel.try_send(Event::SelectionSaved(task.clone(), Some((1, false)), None)).unwrap();
+    pump.run_with_clock(&ui, Instant::now);
+    assert!(!ui.effects.borrow().contains(&Effect::Quit));
+    assert!(state.borrow().close_after);
+
+    ui.file_server_saving.set(true);
+    pump.out.channel.try_send(Event::PlanRecomputed(task, Ok(0))).unwrap();
+    pump.run_with_clock(&ui, Instant::now);
+    assert!(!ui.effects.borrow().contains(&Effect::Quit));
+    assert!(state.borrow().close_after);
+
+    ui.file_server_saving.set(false);
+    pump.run_with_clock(&ui, Instant::now);
+    pump.run_with_clock(&ui, Instant::now);
+    assert_eq!(ui.effects.borrow().iter().filter(|effect| **effect == Effect::Quit).count(), 1);
+    assert!(!state.borrow().close_after);
+}
 
 /// 回包和界面状态变化立即唤醒；只有引擎裸通道和共享进度需要在任务运行时每拍读取。
 pub(super) struct UiPump {
@@ -158,7 +194,7 @@ impl UiPump {
         }
 
         self.run_with_clock(ui, &now);
-        match (ui.get_busy(), progress_running()) {
+        match (jobs::runtime(Some(ui), Some(&self.state.borrow())).is_some(), progress_running()) {
             (true, false) => update_timer(TimerChange::StartProgress(RUN_REFRESH)),
             (false, true) => update_timer(TimerChange::StopProgress),
             _ => {}
@@ -179,17 +215,11 @@ impl UiPump {
         let closing = self.state.borrow().close_after;
         let terminal = self.drain(ui);
         // 所有工具终态及初始化/保存收尾共用空闲补查边界；仍忙时保留意图。
-        // 刻意收窄：只等旧工具任务与转 Markdown 三阶段结束才补查就绪，
-        // 不含 snap_initializing（截图初始化不阻塞转 Markdown 就绪）；
-        // 这里不是关窗守卫，不需要等待所有前台任务。
-        if !ui.get_busy()
-            && !ui.get_convert_initializing()
-            && !ui.get_convert_preparing()
-            && !ui.get_convert_runtime_saving()
-            && !closing
-            && !self.state.borrow().close_after
-            && self.state.borrow().convert_readiness_missed
-        {
+        let refresh_readiness = !closing && !ui.stopping() && {
+            let state = self.state.borrow();
+            !state.close_after && state.convert_readiness_missed && !jobs::markdown_busy(ui, &state, false)
+        };
+        if refresh_readiness {
             self.state.borrow_mut().convert_readiness_missed = false;
             ui.check_markdown(&self.state, &self.out);
         }
@@ -219,6 +249,10 @@ impl UiPump {
         apply_idle_directory_messages(ui, &self.state.borrow());
         self.refresh_fail_list(ui, now);
         self.refresh_runtime(ui);
+        // 保存与依赖重算等事件没有专属退出动作；排空回执后按同一组在途事实收尾。
+        if self.close_after_if_idle(ui) {
+            ui.quit();
+        }
     }
     fn active_log_visible(&self, ui: &impl PumpView) -> bool {
         let runtime = self.state.borrow().runtime;
@@ -303,7 +337,25 @@ impl UiPump {
                     let copy_confirmation = saving
                         && kind == SnapRequestKind::Background
                         && ui.get_snap_copy_confirming();
-                    if requested && !saving {
+                    let preference = ui.get_snap_preference_save();
+                    let login_reply = preference == SnapPreferenceSave::Login && kind == SnapRequestKind::LoginSave;
+                    let hotkey_reply = matches!(
+                        (preference, kind),
+                        (SnapPreferenceSave::Hotkey, SnapRequestKind::HotkeySave)
+                            | (SnapPreferenceSave::ConfirmingHotkey, SnapRequestKind::Background),
+                    );
+                    if login_reply || hotkey_reply {
+                        // 热键可能还在等托盘注册与落盘；只有保存回执接受后，心跳才可确认终态。
+                        let pending = hotkey_reply && result.as_ref().is_ok_and(|value| {
+                            value["ok"] == true && value["settings_pending"] == true
+                        });
+                        ui.set_snap_preference_save(if pending {
+                            SnapPreferenceSave::ConfirmingHotkey
+                        } else {
+                            SnapPreferenceSave::Idle
+                        });
+                        ui.set_snap_request_pending(pending);
+                    } else if requested && !saving && preference == SnapPreferenceSave::Idle {
                         ui.set_snap_request_pending(false);
                     }
                     match result {
@@ -326,7 +378,13 @@ impl UiPump {
                                 ui.set_snap_error("".into());
                             } else {
                                 ui.set_snap_service_status("后台服务未连接，请查看设置页".into());
-                                ui.set_snap_error(error.into());
+                                ui.set_snap_error(if hotkey_reply {
+                                    format!("截图识别热键保存结果未确认：{error}").into()
+                                } else if login_reply {
+                                    format!("登录启动设置保存结果未确认：{error}").into()
+                                } else {
+                                    error.into()
+                                });
                             }
                         }
                         Ok(value) if value["ok"] != true => {
@@ -631,15 +689,11 @@ impl UiPump {
                 ui.set_convert_status("检查已取消，可稍后重试".into());
             } else if ok {
                 if let Some(options) = options {
-                    let closing = self.state.borrow().close_after || ui.stopping();
-                    // 刻意收窄：预检已接受，convert_preparing 已清 false；这里不查
-                    // convert_preparing/snap_initializing；这里也不需要等待所有前台任务。
-                    if closing
-                        || ui.get_confirm_kind() == 4
-                        || ui.get_busy()
-                        || ui.get_convert_initializing()
-                        || ui.get_convert_runtime_saving()
-                    {
+                    let (closing, busy) = {
+                        let state = self.state.borrow();
+                        (state.close_after || ui.stopping(), jobs::markdown_busy(ui, &state, true))
+                    };
+                    if closing || ui.get_confirm_kind() == 4 || busy {
                         self.state.borrow_mut().convert_cancel = None;
                         ui.set_convert_status(
                             if closing {

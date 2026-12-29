@@ -147,13 +147,17 @@ jobs:
           GitHub 已公开并核对正式原件。
 
           原件与记录：[$env:SOURCE_RUN / formal-release-$env:SOURCE_RUN-$env:SOURCE_ATTEMPT](https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:SOURCE_RUN)
+
+          交付日志工件包含独立的 delivery-evidence.json。工作流不运行 UT 或静态检查；下载日志后可在本机按原件提交离线关联报告。
           "@ >> $env:GITHUB_STEP_SUMMARY
-      - name: Preserve GitHub delivery journal
+      - name: Preserve GitHub delivery journal and evidence summary
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: github-delivery-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.DELIVERY_WORK }}/**/delivery.jsonl
+          path: |
+            ${{ env.DELIVERY_WORK }}/**/delivery.jsonl
+            ${{ env.DELIVERY_WORK }}/publish/delivery-evidence.json
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 90

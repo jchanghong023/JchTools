@@ -257,6 +257,24 @@ fn storage_errors_do_not_confuse_access_or_check_failures_with_disk_full() {
 }
 
 #[test]
+fn isolation_failure_reports_the_target_without_publishing_an_active_path() {
+    let stage = r"D:\app\JchTools-update-18001";
+    for win32 in [39, 112] {
+        assert_eq!(
+            isolation_result(Err(io::Error::from_raw_os_error(win32)), stage),
+            b"destination_disk_full"
+        );
+    }
+    for win32 in [2, 5, 32] {
+        assert_eq!(
+            isolation_result(Err(io::Error::from_raw_os_error(win32)), stage),
+            b"destination_unavailable"
+        );
+    }
+    assert_eq!(isolation_result(Ok(()), stage), stage.as_bytes());
+}
+
+#[test]
 fn committed_backup_leftovers_are_cleaned_before_the_next_deploy() {
     let fixture = Fixture::new();
     let backup = fixture.root.join("JchTools-deployment-9");

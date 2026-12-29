@@ -4,9 +4,13 @@ const
   LeasePrefix = '/JchUpdateLease=';
   SourcePrefix = '/JchUpdateSource=';
   InstallSourcePrefix = '/JchInstallSource=';
+  FactsPrefix = '/JchInstallFacts=';
 var
-  PublicSource, WorkerDir, ShortLocation, OriginalRoot: String;
-  Installed, RootReady, DeployDiskFull, StrictRoot: Boolean;
+  PublicSource, WorkerDir, OriginalRoot, FailureFact: String;
+  Installed, RootReady, OriginalRootProvided, PackageReady: Boolean;
+
+function MakeDirectory(Name: String; Security: Integer): Boolean;
+  external 'CreateDirectoryW@kernel32.dll stdcall';
 
 procedure StartAttempt;
 begin
@@ -28,7 +32,7 @@ end;
 function InitializeSetup: Boolean;
 var
   I: Integer;
-  Arg, Parent, Receipt: String;
+  Arg, Parent, Receipt, Facts: String;
 begin
   StartAttempt;
   Result := False;
@@ -40,10 +44,22 @@ begin
     else if Pos(ParentPrefix, Arg) = 1 then Parent := Copy(Arg, Length(ParentPrefix) + 1, Length(Arg))
     else if Pos(LeasePrefix, Arg) = 1 then HandoffDir := Copy(Arg, Length(LeasePrefix) + 1, Length(Arg))
     else if Pos(SourcePrefix, Arg) = 1 then PublicSource := Copy(Arg, Length(SourcePrefix) + 1, Length(Arg))
-    else if Pos(InstallSourcePrefix, Arg) = 1 then OriginalRoot := Copy(Arg, Length(InstallSourcePrefix) + 1, Length(Arg))
-    else if SameText(Arg, '/JchInstallStrictRoot') then StrictRoot := True
+    else if Pos(InstallSourcePrefix, Arg) = 1 then
+    begin
+      OriginalRootProvided := True;
+      OriginalRoot := Copy(Arg, Length(InstallSourcePrefix) + 1, Length(Arg));
+    end
+    else if Pos(FactsPrefix, Arg) = 1 then Facts := Copy(Arg, Length(FactsPrefix) + 1, Length(Arg))
     else if SameText(Arg, '/FORCECLOSEAPPLICATIONS') or SameText(Arg, '/CLOSEAPPLICATIONS') or
       SameText(Arg, '/RESTARTAPPLICATIONS') or (Pos('/LOADINF=', Uppercase(Arg)) = 1) then Exit;
+  end;
+  if Facts <> '' then
+  begin
+    Facts := RequirePath(Facts);
+    if not SameInstallPath(ExtractFileDir(Facts), WorkerDir) then Exit;
+    CheckPathAncestors(Facts);
+    if not DirExists(Facts) then Exit;
+    WorkerDir := AddBackslash(Facts);
   end;
   if HexAttempt(Receipt) then
   begin
@@ -56,46 +72,68 @@ begin
   Result := True;
 end;
 
-function SpaceShort(const Path: String; Required: Int64): Boolean;
-var
-  FreeBytes, TotalBytes: Int64;
+procedure RecordRootError(const Path: String; Reason: Integer);
 begin
-  Result := GetSpaceOnDisk64(Path, FreeBytes, TotalBytes) and (FreeBytes < Required);
-  if Result then
+  Log(Format('安装位置不可写：位置=%s Windows=%d：%s', [Path, Reason, SysErrorMessage(Reason)]));
+  if (Reason = 112) or (Reason = 39) then FailureFact := 'destination_disk_full';
+end;
+
+function PrepareDirectory(const Path: String): Boolean;
+var
+  Attributes: Cardinal;
+  Reason: Integer;
+  Parent: String;
+begin
+  Attributes := PayloadAttributes(Path);
+  if Attributes <> $FFFFFFFF then
   begin
-    ShortLocation := Path;
-    Log(Format('空间不足：位置=%s 可用=%d 需要=%d', [Path, FreeBytes, Required]));
+    Result := (Attributes and $410) = $10;
+    Exit;
+  end;
+  Reason := DLLGetLastError;
+  Result := False;
+  if (Reason <> 2) and (Reason <> 3) then
+  begin
+    // 属性查询失败不是写入失败，不能由它推断空间不足。
+    Log(Format('无法查询安装位置：位置=%s Windows=%d', [Path, Reason]));
+    Exit;
+  end;
+  Parent := ExtractFileDir(Path);
+  if (Parent = '') or SameInstallPath(Path, Parent) then Exit;
+  if not PrepareDirectory(Parent) then Exit;
+  Result := MakeDirectory(Path, 0);
+  if not Result then
+  begin
+    Reason := DLLGetLastError;
+    if Reason = 183 then
+      Result := (PayloadAttributes(Path) and $410) = $10
+    else RecordRootError(Path, Reason);
   end;
 end;
 
-function SelectRoot(const Target: String): Boolean;
+function ProbeRoot(const Target: String): Boolean;
 var
   Probe, TestFile: String;
   Reason, Handle: Integer;
   Written: Cardinal;
+  FreeBytes, TotalBytes: Int64;
   Value: Byte;
 begin
   Result := False;
+  FailureFact := 'destination_unavailable';
   try
     InstallRoot := RequirePath(Target);
     if SameInstallPath(InstallRoot, ExtractFileDrive(InstallRoot) + '\') then Exit;
     CheckPathAncestors(InstallRoot);
-    if not ForceDirectories(InstallRoot) then
-    begin
-      Reason := DLLGetLastError;
-      Log(Format('安装位置不可用：位置=%s Windows=%d：%s', [InstallRoot, Reason, SysErrorMessage(Reason)]));
-      if (Reason = 112) or (Reason = 39) then ShortLocation := InstallRoot;
-      Exit;
-    end;
-    if SpaceShort(InstallRoot, ExpectedBytes) then Exit;
+    if not PrepareDirectory(InstallRoot) then Exit;
     Probe := InstallRoot + '\JchTools-update-' + IntToStr(InstallerPid) + IntToStr(Random(1000000000));
-    if not CreateDir(Probe) then
+    if not MakeDirectory(Probe, 0) then
     begin
       Reason := DLLGetLastError;
-      Log(Format('无法创建暂存目录：位置=%s Windows=%d：%s', [Probe, Reason, SysErrorMessage(Reason)]));
-      if (Reason = 112) or (Reason = 39) then ShortLocation := InstallRoot;
+      RecordRootError(Probe, Reason);
       Exit;
     end;
+    StageDir := Probe;
     TestFile := Probe + '\.write-test';
     Handle := OpenForReplacement(TestFile, $40000000, 0, 0, 1, $04000100, 0);
     Reason := 0;
@@ -109,46 +147,35 @@ begin
     end;
     if Reason <> 0 then
     begin
-      Log(Format('安装位置无法写入文件：%s（Windows %d）', [Probe, Reason]));
-      if (Reason = 112) or (Reason = 39) then ShortLocation := InstallRoot;
-      RemoveDir(Probe);
+      RecordRootError(Probe, Reason);
       Exit;
     end;
-    StageDir := Probe;
-    ShortLocation := '';
+    // 先证实目标可写；未知空间不阻断解包。
+    if GetSpaceOnDisk64(Probe, FreeBytes, TotalBytes) and (FreeBytes < ExpectedBytes) then
+    begin
+      FailureFact := 'destination_disk_full';
+      Log(Format('目标空间不足：位置=%s 可用=%d 需要=%d', [Probe, FreeBytes, ExpectedBytes]));
+      Exit;
+    end;
+    FailureFact := '';
     Result := True;
   except
-    Log('更换安装位置：' + GetExceptionMessage);
+    Log('安装位置未核实：' + GetExceptionMessage);
   end;
 end;
 
 procedure InitializeWizard;
 var
-  Target, Fallback: String;
+  Target: String;
 begin
-  // 在原生空间检查和文件批次之前选择本轮独占的实际解包位置。
+  // 只探查外层为本轮指定的目标；不能从替代目标识别旧版。
   Target := WizardDirValue;
   ActiveDir := Target;
   BuildFilePlan;
-  RootReady := SelectRoot(Target);
-#ifdef ReviewRemediationRoot
-  Fallback := ExpandConstant('{#ReviewRemediationRoot}\alternative');
-#else
-  Fallback := ExpandConstant('{localappdata}\Programs\秒启工具箱');
-#endif
-  if not StrictRoot then
-  begin
-    if not RootReady and not SameInstallPath(Target, Fallback) then RootReady := SelectRoot(Fallback);
-    if not RootReady then RootReady := SelectRoot(Fallback + '-' + IntToStr(InstallerPid));
-#ifndef ReviewRemediationRoot
-    if not RootReady then RootReady := SelectRoot(ExpandConstant('{localappdata}\秒启工具箱-') + IntToStr(InstallerPid));
-    if not RootReady then RootReady := SelectRoot(ExpandConstant('{userappdata}\秒启工具箱-') + IntToStr(InstallerPid));
-    if not RootReady then RootReady := SelectRoot(ExpandConstant('{userpf}\秒启工具箱-') + IntToStr(InstallerPid));
-#endif
-  end;
-  if not RootReady then Exit;
-  WizardForm.DirEdit.Text := InstallRoot;
-  if OriginalRoot = '' then OriginalRoot := Target;
+  RootReady := ProbeRoot(Target);
+  if not RootReady then Abort;
+  if not WriteMarker(WorkerDir + 'deployment-root', InstallRoot) then Abort;
+  if not OriginalRootProvided then OriginalRoot := Target;
   ResolveUpgradeSource(OriginalRoot);
   ReadEntryOrigin(PreviousDir, EntryRoot, EntryDir, EntryUninstaller);
 #ifdef ReviewRemediationRoot
@@ -161,28 +188,11 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Failure, Requested, PreparedRoot, PreparedStage: String;
+  Failure: String;
 begin
   Result := '';
   NeedsRestart := False;
-  if not RootReady then Abort;
-  Requested := WizardDirValue;
-  if not SameInstallPath(Requested, InstallRoot) then
-  begin
-    PreparedRoot := InstallRoot;
-    PreparedStage := StageDir;
-    if SelectRoot(Requested) then RemoveDir(PreparedStage)
-    else
-    begin
-      InstallRoot := PreparedRoot;
-      StageDir := PreparedStage;
-    end;
-    WizardForm.DirEdit.Text := InstallRoot;
-    ResolveUpgradeSource(Requested);
-    ReadEntryOrigin(PreviousDir, EntryRoot, EntryDir, EntryUninstaller);
-    RememberCli;
-  end;
-  WriteMarker(WorkerDir + 'deployment-root', InstallRoot);
+  if not RootReady or not SameInstallPath(WizardDirValue, InstallRoot) then Abort;
   SelectedDesktop := WizardIsTaskSelected('desktopicon');
   SelectedQuickLaunch := WizardIsTaskSelected('quicklaunchicon');
   if not ExistingInstall then
@@ -218,14 +228,11 @@ begin
   try
     CheckPathAncestors(Journal);
     Suffix := ReadMarker(Journal + '\staging');
-    if (Suffix <> '') and (Pos('"', Suffix) = 0) and (Pos(#10, Suffix) = 0) and (Pos(#13, Suffix) = 0) then
-      try
-        if Exec(BundledController, '--installer-transaction ' + AddQuotes(Journal) + ' ' + AddQuotes(Suffix),
-          ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Decision) then
-          Log(Format('旧回退材料判定：尝试=%s 结果=%d', [Attempt, Decision]));
-      except
-        Log('无法判定旧回退材料：' + GetExceptionMessage);
-      end;
+    if (Suffix = '') or (Pos('"', Suffix) <> 0) or (Pos(#10, Suffix) <> 0) or (Pos(#13, Suffix) <> 0) then Exit;
+    if not Exec(BundledController, '--installer-transaction ' + AddQuotes(Journal) + ' ' + AddQuotes(Suffix),
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Decision) then Exit;
+    Log(Format('旧回退材料判定：尝试=%s 结果=%d', [Attempt, Decision]));
+    if (Decision <> 10) and (Decision <> 11) then Exit;
     // 完整新版已经核验；把旧回退材料移开创用原位置，绝不把旧清单套在新版文件上。
     Saved := Journal + '-' + Attempt;
     if RenameFile(Journal, Saved) then Log('旧回退材料保存在：' + Saved)
@@ -242,7 +249,6 @@ var
   Code: Integer;
 begin
   ActiveDir := StageDir;
-  DeployDiskFull := False;
   BuildFilePlan;
   VerifyPackage;
   SameRoot := (PreviousRoot <> '') and SameInstallPath(PreviousRoot, InstallRoot);
@@ -270,11 +276,14 @@ begin
     if Exec(BundledController, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
     begin
       Candidate := ReadMarker(Reply);
-      if (Code = 112) or (Candidate = 'disk_full') then
+      // 临时卷写不下结果时由退出码报告；目标卷事实由控制器写入独占结果文件。
+      if Code = 112 then FailureFact := 'temporary_disk_full'
+      else if Candidate = 'destination_disk_full' then FailureFact := Candidate
+      else if Candidate = 'destination_unavailable' then FailureFact := Candidate;
+      if FailureFact <> '' then
       begin
-        DeployDiskFull := True;
+        Log(Format('整包发布未完成：尝试=%s 模式=%s 事实=%s 结果=%d', [Attempt, Mode, FailureFact, Code]));
         Candidate := '';
-        Log(Format('整包发布报告磁盘空间不足：尝试=%s 模式=%s 结果=%d', [Attempt, Mode, Code]));
       end;
       if SameInstallPath(Candidate, StageDir) or
         ((Mode <> 'isolate') and SameInstallPath(Candidate, Destination)) then
@@ -299,20 +308,38 @@ begin
   if SameRoot then PreservePriorJournal;
   if FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') then
     Log('旧版维护记录仍保留在原处，继续使用已核实的新版目录。');
-  PublishEntries;
-  Installed := FileExists(ActiveDir + '\' + DesktopExe) and
-    ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir);
-#ifndef ReviewRemediationRoot
-  Installed := Installed and ShortcutHasTarget(VerifiedMainLink, ActiveDir + '\' + DesktopExe) and
-    WriteMarker(WorkerDir + 'verified-start-link', VerifiedMainLink);
-#endif
+end;
+
+function PrepareUninstallRegistration: Boolean;
+begin
+  // Inno 在写入卸载登记前调用此检查。发布失败不得先换掉原卸载登记再重试。
+  Result := False;
+  try
+    if not WriteMarker(WorkerDir + 'activation-started', Attempt) then Abort;
+    ActivatePackage;
+    PackageReady := True;
+    Result := True;
+  except
+    Log('本轮未核实新版落位：' + GetExceptionMessage);
+  end;
+  if not Result then
+  begin
+    if FailureFact <> '' then WriteMarker(WorkerDir + 'installed.result', FailureFact);
+    Abort;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep <> ssPostInstall then Exit;
+  if (CurStep <> ssPostInstall) or not PackageReady then Exit;
   try
-    ActivatePackage;
+    PublishEntries;
+    Installed := FileExists(ActiveDir + '\' + DesktopExe) and
+      ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir);
+#ifndef ReviewRemediationRoot
+    Installed := Installed and ShortcutHasTarget(VerifiedMainLink, ActiveDir + '\' + DesktopExe) and
+      WriteMarker(WorkerDir + 'verified-start-link', VerifiedMainLink);
+#endif
   except
     Log('本轮未核实新版入口：' + GetExceptionMessage);
   end;
@@ -327,21 +354,9 @@ end;
 procedure DeinitializeSetup;
 begin
   ReleaseLease;
-  // 只有明确的磁盘空间不足证据才写入空间错误；其他失败不据此推断。
-  if not Installed then
-  begin
-    if DeployDiskFull then
-    begin
-      WriteMarker(WorkerDir + 'disk-volume', ExpandConstant('{tmp}'));
-      WriteMarker(WorkerDir + 'installed.result', 'temporary_disk_full');
-    end
-    else if ShortLocation <> '' then
-    begin
-      WriteMarker(WorkerDir + 'disk-volume', ShortLocation);
-      WriteMarker(WorkerDir + 'installed.result', 'disk_full');
-    end
-    else if not RootReady then WriteMarker(WorkerDir + 'installed.result', 'destination_unwritable');
-  end;
+  // 只报告本轮的事实；是否改用其他位置由外层决定。
+  if not Installed and (FailureFact <> '') then
+    WriteMarker(WorkerDir + 'installed.result', FailureFact);
   if (StageDir <> '') and not SameInstallPath(StageDir, ActiveDir) then RemoveDir(StageDir);
   Log(Format('安装终态：尝试=%s 版本={#Version} 实际目录=%s', [Attempt, ActiveDir]));
 end;

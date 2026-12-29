@@ -28,6 +28,7 @@ export struct BackgroundView {
     login-label: string,
     login-guidance: string,
     login-attention: bool,
+    highlights: [BackgroundRow],
     groups: [BackgroundGroup],
 }
 
@@ -113,7 +114,7 @@ export component SettingsPage inherits ScrollView {
     callback snap-draft-autostart(bool);
     callback snap-initialize();
     callback snap-retry-load();
-    callback snap-save-settings();
+    callback background-save-login();
     in property <WeLinkKeyView> welink-key;
     in property <bool> welink-key-locked;
     in property <bool> welink-enabled;
@@ -166,7 +167,7 @@ export component SettingsPage inherits ScrollView {
                     AppButton {
                         text: "保存启动设置"; primary: root.changed;
                         enabled: root.confirm-kind == 0 && root.can-save-autostart;
-                        clicked => { root.snap-save-settings(); }
+                        clicked => { root.background-save-login(); }
                     }
                 }
                 if root.background-view.login-guidance != "": VerticalLayout {
@@ -255,6 +256,12 @@ export component SettingsPage inherits ScrollView {
                     spacing: Design.space-sm;
                     if root.background-view.guidance != "": Muted {
                         text: root.background-view.guidance; wrap: char-wrap;
+                    }
+                    if root.background-view.highlights.length > 0: VerticalLayout {
+                        spacing: Design.space-xs;
+                        Panel { height: 1px; appearance: PanelStyle.divider; }
+                        GroupTitle { text: "重点"; }
+                        for row in root.background-view.highlights: BackgroundStatusRow { value: row; }
                     }
                     for group in root.background-view.groups: VerticalLayout {
                         spacing: Design.space-xs;

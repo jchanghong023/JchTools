@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.release_cnb import child_environment
+from scripts.release_evidence import confirm_delivery
 from scripts.release_record import (
     INSTALLER_PREFIX,
     RECORD_NAME,
@@ -260,9 +261,11 @@ class GitHub:
             require(latest.get("draft") is False and release_bytes(latest) == expected,
                     "已核对的 GitHub 发布或附件在操作期间发生变化。")
             self.check_identity(latest, record)
-            self.journal.event("GitHub", "已公开并核对", tag=record.tag, release_id=expected[0],
-                               asset_ids=sorted(expected[1]),
-                               url=f"https://github.com/{REPOSITORY}/releases/tag/{record.tag}")
+            result = "已公开并核对"
+            url = f"https://github.com/{REPOSITORY}/releases/tag/{record.tag}"
+            self.journal.event("GitHub", result, tag=record.tag, release_id=expected[0],
+                               asset_ids=sorted(expected[1]), url=url)
+            confirm_delivery(self.journal, record, "github", result, url)
             return
         message = "GitHub 最新正式指向尚未确认；用原运行续办，不要重编。"
         raise RuntimeError(message)

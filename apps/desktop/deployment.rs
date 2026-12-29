@@ -17,6 +17,7 @@ const LEGACY_PREFIX: &str = "秒启工具箱-update-";
 const BACKUP_PREFIX: &str = "JchTools-deployment-";
 const PENDING: &str = "unfinished";
 const CLEANUP: &str = "cleanup";
+
 const DISK_FULL: u8 = 112;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,12 +53,8 @@ pub(super) fn deploy(mut args: impl Iterator<Item = OsString>) -> u8 {
             Ok(()) => 0,
             Err(error) => {
                 tracing::warn!(path = %result.display(), %error, "未能写入部署结果");
-                if disk_full(&error) {
-                    report(&result, b"disk_full");
-                    DISK_FULL
-                } else {
-                    0
-                }
+                // 读不到回报文件时仍能报告确认的临时卷空间不足；目标卷事实通过回报文件传递。
+                if disk_full(&error) { DISK_FULL } else { 0 }
             }
         },
         Err(error) => {
@@ -289,6 +286,19 @@ fn disk_full(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::StorageFull || matches!(error.raw_os_error(), Some(39 | 112))
 }
 
+fn isolation_result<'a>(result: io::Result<()>, stage: &'a str) -> &'a [u8] {
+    match result {
+        Ok(()) => {
+            tracing::info!(path = %stage, "激活完整暂存目录");
+            stage.as_bytes()
+        }
+        Err(error) => {
+            tracing::warn!(path = %stage, %error, "未能记录目标卷的整套换位");
+            if disk_full(&error) { b"destination_disk_full" } else { b"destination_unavailable" }
+        }
+    }
+}
+
 fn new_result(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).share_mode(1).create_new(true).open(path)
 }
@@ -316,15 +326,14 @@ impl Plan {
             self.clean_stage();
             return Ok(());
         }
-        self.record_isolation()?;
-        tracing::info!(path = %stage_output, "激活完整暂存目录");
+        let contents = isolation_result(self.record_isolation(), &stage_output);
         // 原位发布结果可能只写入了一部分。
         if let Err(error) = result_file.rewind().and_then(|()| result_file.set_len(0)) {
             drop(result_file);
             let _ = fs::remove_file(result);
             return Err(error);
         }
-        write_result(result_file, result, stage_output.as_bytes())
+        write_result(result_file, result, contents)
     }
 
     fn try_in_place(&self, active: &Path, mode: Mode, result: &mut File) -> bool {

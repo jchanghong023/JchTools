@@ -12,7 +12,7 @@ categories.workspace = true
 
 [features]
 default = ["gui", "live"]
-gui = ["dep:slint", "dep:slint-build"]
+gui = ["dep:slint", "dep:slint-build", "slint/accessibility"]
 live = ["gui", "interpreter"]
 live-background = ["interpreter"]
 interpreter = ["dep:slint", "dep:slint-interpreter", "dep:i-slint-core", "dep:i-slint-compiler", "dep:spin_on", "dep:tracing"]

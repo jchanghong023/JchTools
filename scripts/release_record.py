@@ -145,6 +145,12 @@ class Record:
     def title(self) -> str:
         return f"秒启工具箱 {self.suffix}"
 
+    def identity(self) -> dict[str, object]:
+        source = ({"release_id": self.release_id} if self.release_id
+                  else {"run_id": self.run_id, "run_attempt": self.run_attempt})
+        return {"version": self.version, "commit": self.commit, "installer": self.installer,
+                "record_sha256": self.seal, "size": self.expected.size, "sha256": self.expected.sha256, **source}
+
     def verify_installer(self, installer: Path) -> None:
         require(installer.name == self.installer, f"原件文件名不符，预期 {self.installer}。")
         require(digest(installer) == self.expected, "原安装包的长度或 SHA-256 与发布记录不符。")
@@ -197,7 +203,6 @@ def validate_cnb_official(data: dict[str, object]) -> tuple[str, str, str]:
     previous_index = text(data.get("cnb_previous_index"))
     require(previous_index == "absent" or SHA256_PATTERN.fullmatch(previous_index), "CNB 前序索引身份无效。")
     commit = validate_formal_build(data)
-    require(mapping(data.get("verification")).get("delivery") == "NOT VERIFIED", "构建记录不能认领发布证据。")
     return commit, release_id, previous_index
 
 
@@ -214,7 +219,7 @@ def validate_formal_build(data: dict[str, object]) -> str:
         require(SHA256_PATTERN.fullmatch(text(xberg.get(key))), f"Xberg {key} 记录不完整。")
     verification = mapping(data.get("verification"))
     require(verification.get("build") == "PASS", "发布记录未确认正式构建完成。")
-    for key in ("ut", "static_check"):
+    for key in ("ut", "static_check", "delivery"):
         require(verification.get(key) == "NOT VERIFIED", f"正式构建不认领 {key} 证据。")
     return commit
 
@@ -231,8 +236,4 @@ class Journal:
         print(line, flush=True)
 
     def identify(self, record: Record) -> None:
-        identity = ({"release_id": record.release_id} if record.release_id
-                    else {"run_id": record.run_id, "run_attempt": record.run_attempt})
-        self.event("原件", "已核对", version=record.version, commit=record.commit,
-                   installer=record.installer, record_sha256=record.seal,
-                   size=record.expected.size, sha256=record.expected.sha256, **identity)
+        self.event("原件", "已核对", **record.identity())

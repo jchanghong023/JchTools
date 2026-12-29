@@ -115,7 +115,7 @@ fn observe(
 
 fn start_resident_host() -> Result<(), String> {
     // 只恢复宿主，不重放首次开窗后触发的定时任务或其他模块。
-    super::activate_background_for(jchtools_foundation::background_runtime::RESIDENT_REQUEST)
+    super::background::start_resident()
 }
 
 fn ensure_maintenance() -> Result<(), String> {

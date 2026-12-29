@@ -589,7 +589,7 @@ impl CommandIo for Scheduler {
     }
     fn ensure_started(&self) -> Result<(), String> {
         #[cfg(windows)]
-        super::activate_background()?;
+        super::background::activate_foreground()?;
         scheduled::ensure_started()
     }
     fn run(&self, id: i64) -> Result<(), String> {

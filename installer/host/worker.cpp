@@ -1,4 +1,5 @@
 #include "host.h"
+#include "failure_policy.h"
 #include "resources.h"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstring>
 #include <cwchar>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <objbase.h>
 #include <shobjidl.h>
@@ -80,6 +82,14 @@ bool diskFull(DWORD error) { return error == ERROR_DISK_FULL || error == ERROR_H
 
 bool samePath(const std::wstring& left, const std::wstring& right) {
     return _wcsicmp(left.c_str(), right.c_str()) == 0;
+}
+
+std::wstring knownDirectory(REFKNOWNFOLDERID folderId) {
+    PWSTR folder = nullptr;
+    if (FAILED(SHGetKnownFolderPath(folderId, KF_FLAG_DONT_VERIFY, nullptr, &folder))) return {};
+    std::wstring result(folder);
+    CoTaskMemFree(folder);
+    return result;
 }
 
 std::wstring systemTemp() {
@@ -270,16 +280,30 @@ struct DialogEvidence {
     bool tempFailure = false;
     bool pathFailure = false;
     bool logFailure = false;
+    bool spaceWarning = false;
     bool hasStatic = false;
     std::wstring text;
 };
 
 bool containsDiskFullError(std::wstring_view message) {
-    return message.find(L"错误 112:") != std::wstring_view::npos ||
-        message.find(L"错误 39:") != std::wstring_view::npos ||
-        message.find(L"错误 112：") != std::wstring_view::npos ||
-        message.find(L"错误 39：") != std::wstring_view::npos ||
-        message.find(L"磁盘空间不足") != std::wstring_view::npos;
+    // 文件路径也会出现在错误正文中，不能把目录名当作 Windows 错误。
+    while (!message.empty()) {
+        const auto end = message.find_first_of(L"\r\n");
+        const auto line = message.substr(0, end);
+        if (line == L"磁盘空间不足。" || line == L"磁盘空间不足" ||
+            line.substr(0, 8) == L"错误 112: " || line.substr(0, 7) == L"错误 39: " ||
+            line.substr(0, 7) == L"错误 112：" || line.substr(0, 6) == L"错误 39：")
+            return true;
+        for (const std::wstring_view operation : {L"CreateFile", L"WriteFile", L"MoveFileEx", L"CreateDirectory",
+             L"FlushFileBuffers", L"SetEndOfFile"}) {
+            if (line.substr(0, operation.size()) != operation) continue;
+            const auto suffix = line.substr(operation.size());
+            if (suffix == L" 失败；错误代码 112。" || suffix == L" 失败；错误代码 39。") return true;
+        }
+        if (end == message.npos) break;
+        message.remove_prefix(end + 1);
+    }
+    return false;
 }
 
 BOOL CALLBACK collectDialogEvidence(HWND child, LPARAM raw) {
@@ -293,37 +317,17 @@ BOOL CALLBACK collectDialogEvidence(HWND child, LPARAM raw) {
     auto& evidence = *reinterpret_cast<DialogEvidence*>(raw);
     evidence.hasStatic = true;
     if (evidence.text.empty()) evidence.text = oneLine(std::wstring(message));
-    constexpr std::wstring_view prefix = L"无法创建临时文件。安装程序已中止。";
-    if (message.substr(0, prefix.size()) == prefix) {
-        evidence.tempFailure = true;
-        const auto tail = message.substr(prefix.size());
-        const auto start = tail.find_first_not_of(L"\r\n");
-        if (start != tail.npos) {
-            const auto error = tail.substr(start);
-            if (error.substr(0, 8) == L"错误 112: " || error.substr(0, 7) == L"错误 39: ") {
-                evidence.diskFull = true;
-                return FALSE;
-            }
-        }
-    }
     if (message.find(L"无法创建临时文件") != std::wstring_view::npos) evidence.tempFailure = true;
+    if (message.find(L"可用空间才能安装") != std::wstring_view::npos &&
+        message.find(L"选定驱动器") != std::wstring_view::npos) evidence.spaceWarning = true;
     for (std::wstring_view phrase : {L"在目标目录创建文件", L"无法创建目录", L"尝试复制下列文件",
-        L"尝试重命名下列目标目录", L"拒绝访问", L"设备未就绪", L"设备不识别此命令"}) {
+        L"尝试重命名下列目标目录", L"尝试替换已存在的文件"}) {
         if (message.find(phrase) != std::wstring_view::npos) evidence.pathFailure = true;
     }
     if (message.find(L"日志文件") != std::wstring_view::npos ||
         message.find(L"log file") != std::wstring_view::npos) evidence.logFailure = true;
-    if (containsDiskFullError(message)) {
-        evidence.diskFull = true;
-        return FALSE;
-    }
+    if (containsDiskFullError(message)) evidence.diskFull = true;
     return TRUE;
-}
-
-bool dialogTitleIndicatesDiskFull(HWND window) {
-    wchar_t title[512]{};
-    if (!GetWindowTextW(window, title, ARRAYSIZE(title))) return false;
-    return containsDiskFullError(title);
 }
 
 // 如 pinned 6.5.4 Shared.Struct.pas 所定义，仅读取引导器实际要解压的程序字节数。
@@ -341,19 +345,23 @@ DWORD loaderBytes(const std::wstring& executable) {
     return size;
 }
 
-Result retryResult(Retry retry, const std::wstring& path, bool exhausted = false) {
-    Result result;
-    result.retry = retry;
-    result.failedPath = path;
-    if (exhausted) {
-        result.outcome = Outcome::diskFull;
-        result.volume = volumeOf(path);
-    }
-    return result;
-}
+enum class WorkerFact { unknown, logUnavailable, temporaryUnavailable, temporaryDiskFull,
+    destinationUnavailable, destinationDiskFull };
 
-Result executeWorker(const Options& options, const std::wstring& directory, const std::wstring& executable,
-    const std::wstring& destination, bool strict, bool withLog, size_t attempt) {
+struct WorkerReport {
+    WorkerFact fact = WorkerFact::unknown;
+    Result installed;
+};
+
+WorkerReport executeWorker(const Options& options, const std::wstring& directory, const std::wstring& executable,
+    const std::wstring& destination, bool withLog, size_t attempt) {
+    const auto facts = directory + L"\\facts-" + std::to_wstring(attempt);
+    // 每轮有独立的回报目录；前一轮未清理的标记不可能成为这一轮的安装证据。
+    if (!CreateDirectoryW(facts.c_str(), nullptr)) {
+        const DWORD error = GetLastError();
+        logFact(options, L"worker_facts_create_failed error=" + std::to_wstring(error) + L" path=" + facts);
+        return {diskFull(error) ? WorkerFact::temporaryDiskFull : WorkerFact::temporaryUnavailable, {}};
+    }
     PrivateDesktop desktop;
     Handle job(CreateJobObjectW(nullptr, nullptr));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION config{};
@@ -369,8 +377,7 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
     if (options.quickLaunch) tasks += tasks.empty() ? L"quicklaunchicon" : L",quicklaunchicon";
     auto command = quoted(executable) + L" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LANG=chinesesimplified /DIR=" + quoted(destination)
         + L" /TASKS=" + quoted(tasks) + L" /JchUpdateSource=" + quoted(options.source)
-        + L" /JchInstallSource=" + quoted(options.directory);
-    if (strict) command += L" /JchInstallStrictRoot";
+        + L" /JchInstallSource=" + quoted(options.directory) + L" /JchInstallFacts=" + quoted(facts);
     if (options.update) command += L" /JchUpdate";
     if (!options.diagnostic.empty()) command += L" /JchUpdateDiagnostic=" + options.diagnostic;
     if (!options.parent.empty()) command += L" /JchUpdateParent=" + quoted(options.parent);
@@ -387,8 +394,11 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, environment.data(),
         directory.c_str(), &startup, &started)) {
         const DWORD error = GetLastError();
-        logFact(options, L"worker_create_failed error=" + std::to_wstring(error));
-        return diskFull(error) ? retryResult(Retry::temporary, directory, true) : Result{};
+        logFact(options, L"worker_create_failed error=" + std::to_wstring(error) + L" path=" + executable);
+        if (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
+            error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            return {WorkerFact::temporaryUnavailable, {}};
+        return {};
     }
     Handle process(started.hProcess), thread(started.hThread);
     if (!AssignProcessToJobObject(job.get(), process.get()) || ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
@@ -404,6 +414,7 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
     Modal seen{};
     ULONGLONG deadline = 0;
     bool terminated = false;
+    WorkerFact modalFact = WorkerFact::unknown;
     for (;;) {
         const DWORD status = WaitForSingleObject(process.get(), 250);
         if (status == WAIT_OBJECT_0) break;
@@ -418,7 +429,7 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
             // 原生引导器或安装引擎可能停在消息框。只检查此轮的私有桌面并收回此轮作业。
             DialogEvidence evidence;
             EnumChildWindows(current.window, collectDialogEvidence, reinterpret_cast<LPARAM>(&evidence));
-            if (dialogTitleIndicatesDiskFull(current.window)) evidence.diskFull = true;
+            const bool spaceWarning = current.title == L"磁盘空间不足" && evidence.spaceWarning;
             const bool ownLoader = current.pid == started.dwProcessId;
             logFact(options, L"worker_modal_timeout pid=" + std::to_wstring(current.pid) +
                 L" class=" + oneLine(current.kind) + L" title=" + oneLine(current.title) +
@@ -428,12 +439,14 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
             TerminateJobObject(job.get(), 0);
             WaitForSingleObject(process.get(), 5000);
             terminated = true;
-            const auto selected = absoluteDirectory(readMarker(directory + L"\\deployment-root"));
-            if (explicitLog && selected.empty() && evidence.logFailure) return retryResult(Retry::log, log);
-            if (evidence.tempFailure || (ownLoader && evidence.diskFull))
-                return retryResult(Retry::temporary, directory, evidence.diskFull);
-            if (!selected.empty() && (evidence.diskFull || evidence.pathFailure))
-                return retryResult(Retry::destination, selected, evidence.diskFull);
+            const bool selected = samePath(readMarker(facts + L"\\deployment-root"), destination);
+            const bool activating = !readMarker(facts + L"\\activation-started").empty();
+            if (explicitLog && !selected && evidence.logFailure)
+                modalFact = WorkerFact::logUnavailable;
+            else if (!activating && evidence.tempFailure && (ownLoader || !evidence.pathFailure))
+                modalFact = evidence.diskFull ? WorkerFact::temporaryDiskFull : WorkerFact::temporaryUnavailable;
+            else if (!activating && selected && (spaceWarning || evidence.pathFailure))
+                modalFact = spaceWarning || evidence.diskFull ? WorkerFact::destinationDiskFull : WorkerFact::destinationUnavailable;
             break;
         }
     }
@@ -444,42 +457,41 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
     } else if (GetExitCodeProcess(process.get(), &exit)) {
         logFact(options, L"worker_exited internal=" + std::to_wstring(exit));
     }
-    const auto fact = readMarker(directory + L"\\installed.result");
-    const auto selected = absoluteDirectory(readMarker(directory + L"\\deployment-root"));
-    if (fact == L"disk_full" || fact == L"temporary_disk_full") {
-        const auto reported = absoluteDirectory(readMarker(directory + L"\\disk-volume"));
-        const bool temporary = fact == L"temporary_disk_full";
-        const auto& actual = temporary ? directory : (!selected.empty() ? selected : destination);
-        auto result = retryResult(temporary ? Retry::temporary : Retry::destination, actual, true);
-        if (!reported.empty()) result.volume = volumeOf(reported);
-        logFact(options, L"worker_disk_full volume=" + result.volume);
-        return result;
-    }
-    if (fact == L"destination_unwritable") return retryResult(Retry::destination, selected.empty() ? destination : selected);
-    Result result;
-    if (verifiedExecutable(fact) && verifiedStartLink(readMarker(directory + L"\\verified-start-link"), fact)) {
-        result.outcome = Outcome::completed;
-        result.executable = fact;
-        result.canLaunch = GetFileAttributesW((directory + L"\\no-launch").c_str()) == INVALID_FILE_ATTRIBUTES &&
+    auto fact = readMarker(facts + L"\\installed.result");
+    if (verifiedExecutable(fact) && verifiedStartLink(readMarker(facts + L"\\verified-start-link"), fact)) {
+        const bool canLaunch = GetFileAttributesW((facts + L"\\no-launch").c_str()) == INVALID_FILE_ATTRIBUTES &&
             GetLastError() == ERROR_FILE_NOT_FOUND;
-        logFact(options, L"worker_verified executable=" + fact + (result.canLaunch ? L" launch=allowed" : L" launch=blocked"));
-    } else {
-        logFact(options, L"worker_no_verified_result marker=" + directory + L"\\installed.result");
-        // Inno 在静默模式下可能不显示文件写入对话框，只留下安装阶段失败代码。
-        if (exit == 4 && !selected.empty() && fact.empty())
-            return retryResult(Retry::destination, selected);
+        logFact(options, L"worker_verified executable=" + fact + (canLaunch ? L" launch=allowed" : L" launch=blocked"));
+        return {WorkerFact::unknown, {Outcome::completed, std::move(fact), {}, canLaunch}};
     }
-    return result;
+    logFact(options, L"worker_no_verified_result marker=" + facts + L"\\installed.result fact=" + oneLine(fact));
+    if (fact == L"temporary_disk_full") return {WorkerFact::temporaryDiskFull, {}};
+    if (fact == L"destination_disk_full") return {WorkerFact::destinationDiskFull, {}};
+    if (fact == L"destination_unavailable") return {WorkerFact::destinationUnavailable, {}};
+    if (modalFact != WorkerFact::unknown) return {modalFact, {}};
+
+    // Inno 静默结束时可能只留下原生安装阶段失败码；它本身不证明空间不足。
+    if ((exit == 4 || exit == 5) && fact.empty() && samePath(readMarker(facts + L"\\deployment-root"), destination) &&
+        readMarker(facts + L"\\activation-started").empty())
+        return {WorkerFact::destinationUnavailable, {}};
+    return {};
 }
+
+struct Candidates {
+    std::vector<std::wstring> paths;
+    install_policy::Failures failures;
+
+    void add(const std::wstring& path) {
+        auto absolute = absoluteDirectory(path);
+        if (absolute.empty()) failures.other = true;
+        else if (std::none_of(paths.begin(), paths.end(),
+            [&](const auto& candidate) { return samePath(candidate, absolute); }))
+            paths.push_back(std::move(absolute));
+    }
+};
 } // namespace
 
-std::wstring localDirectory() {
-    PWSTR folder = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &folder))) return {};
-    std::wstring result(folder);
-    CoTaskMemFree(folder);
-    return result;
-}
+std::wstring localDirectory() { return knownDirectory(FOLDERID_LocalAppData); }
 
 std::wstring parentDirectory(const std::wstring& path) {
     const auto split = path.find_last_of(L'\\');
@@ -569,24 +581,30 @@ Result runWorker(HINSTANCE instance, const Options& options) {
         publishReceipt(options, Outcome::closed);
         return {};
     }
-    const std::wstring candidates[] = {
-        systemTemp(), options.local.empty() ? std::wstring{} : options.local + L"\\Temp",
-        options.local, existingPlainDirectory(options.directory),
-    };
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     struct ComScope { HRESULT status; ~ComScope() { if (SUCCEEDED(status)) CoUninitialize(); } } comScope{com};
-    PWSTR roaming = nullptr;
-    std::wstring otherRoot;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DONT_VERIFY, nullptr, &roaming))) {
-        otherRoot = std::wstring(roaming) + L"\\秒启工具箱";
-        CoTaskMemFree(roaming);
-    }
-    const std::wstring destinations[] = {
-        options.directory, options.local.empty() ? std::wstring{} : options.local + L"\\Programs\\秒启工具箱",
-        options.local.empty() ? std::wstring{} : options.local + L"\\秒启工具箱", otherRoot,
-    };
+
+    Candidates temporary, destinations;
+    temporary.add(systemTemp());
+    destinations.add(options.directory);
+    const auto suffix = L"-" + std::to_wstring(GetCurrentProcessId());
+    const auto roaming = knownDirectory(FOLDERID_RoamingAppData);
+    const auto programs = knownDirectory(FOLDERID_UserProgramFiles);
+    if (!options.local.empty()) {
+        temporary.add(options.local + L"\\Temp");
+        destinations.add(options.local + L"\\Programs\\秒启工具箱");
+        destinations.add(options.local + L"\\Programs\\秒启工具箱" + suffix);
+        destinations.add(options.local + L"\\秒启工具箱" + suffix);
+    } else destinations.failures.other = true;
+    temporary.add(options.local);
+    temporary.add(existingPlainDirectory(options.directory));
+    if (!roaming.empty()) destinations.add(roaming + L"\\秒启工具箱" + suffix);
+    if (!programs.empty()) destinations.add(programs + L"\\秒启工具箱" + suffix);
+    if (!options.local.empty()) destinations.add(options.local + L"\\秒启工具箱");
+    if (!roaming.empty()) destinations.add(roaming + L"\\秒启工具箱");
+    if (roaming.empty() || programs.empty()) destinations.failures.other = true;
     size_t destination = 0, attempt = 0;
-    std::vector<std::wstring> rejected;
+    bool withLog = true;
     const auto name = uniqueName();
     PrivateAccess access;
     if (name.empty() || !access.get()) {
@@ -595,24 +613,23 @@ Result runWorker(HINSTANCE instance, const Options& options) {
         return {};
     }
     SECURITY_ATTRIBUTES attributes{sizeof attributes, access.get(), FALSE};
-    Result spaceFailure;
-    bool hasSpaceFailure = false;
-    for (size_t i = 0; i < ARRAYSIZE(candidates); ++i) {
-        const auto& base = candidates[i];
-        if (base.empty() || std::any_of(candidates, candidates + i,
-            [&](const auto& inspected) { return samePath(inspected, base); })) continue;
-        if (lacksBytes(options, base, size)) {
-            spaceFailure = retryResult(Retry::temporary, base, true);
-            hasSpaceFailure = true;
+    const std::wstring* fullTemporary = nullptr;
+    const std::wstring* fullTarget = nullptr;
+    for (const auto& base : temporary.paths) {
+        if (destination == destinations.paths.size()) break;
+        const auto recordTempFailure = [&](bool diskFull) {
+            temporary.failures.record(diskFull);
+            if (diskFull) fullTemporary = &base;
+        };
+        if (!samePath(existingPlainDirectory(base), base)) {
+            logFact(options, L"worker_temp_not_plain path=" + base);
+            recordTempFailure(false);
             continue;
         }
         const auto dir = base + (base.back() == L'\\' ? L"" : L"\\") + name;
         if (!CreateDirectoryW(dir.c_str(), &attributes)) {
             const DWORD error = GetLastError();
-            if (diskFull(error)) {
-                spaceFailure = retryResult(Retry::temporary, base, true);
-                hasSpaceFailure = true;
-            }
+            recordTempFailure(diskFull(error));
             logFact(options, L"worker_temp_create_failed error=" + std::to_wstring(error) + L" path=" + dir);
             continue;
         }
@@ -621,13 +638,14 @@ Result runWorker(HINSTANCE instance, const Options& options) {
         DWORD error;
         {
             Handle file(CreateFileW(executable.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-            error = file ? writeAll(file.get(), payload, size) : GetLastError();
+            if (!file) error = GetLastError();
+            else if (lacksBytes(options, dir, size)) {
+                recordTempFailure(true);
+                continue;
+            } else error = writeAll(file.get(), payload, size);
         }
         if (error != ERROR_SUCCESS) {
-            if (diskFull(error)) {
-                spaceFailure = retryResult(Retry::temporary, base, true);
-                hasSpaceFailure = true;
-            }
+            recordTempFailure(diskFull(error));
             logFact(options, L"worker_extract_failed error=" + std::to_wstring(error) + L" path=" + executable);
             continue;
         }
@@ -638,50 +656,46 @@ Result runWorker(HINSTANCE instance, const Options& options) {
             return {};
         }
         if (lacksBytes(options, dir, required)) {
-            spaceFailure = retryResult(Retry::temporary, base, true);
-            hasSpaceFailure = true;
+            recordTempFailure(true);
             continue;
         }
-        bool withLog = true;
-        while (destination < ARRAYSIZE(destinations)) {
-            const auto& target = destinations[destination];
-            if (target.empty() || std::any_of(rejected.begin(), rejected.end(),
-                [&](const auto& failed) { return samePath(failed, target); })) {
-                ++destination;
-                continue;
+        while (destination < destinations.paths.size()) {
+            const auto& target = destinations.paths[destination];
+            auto report = executeWorker(options, dir, executable, target, withLog, ++attempt);
+            if (report.fact == WorkerFact::unknown) {
+                publishReceipt(options, report.installed.outcome);
+                return std::move(report.installed);
             }
-            for (const auto* marker : {L"installed.result", L"disk-volume", L"no-launch", L"deployment-root", L"verified-start-link"})
-                DeleteFileW((dir + L"\\" + marker).c_str());
-            const Result result = executeWorker(options, dir, executable, target, destination != 0, withLog, ++attempt);
-            if (result.retry == Retry::none) {
-                publishReceipt(options, result.outcome);
-                return result;
-            }
-            logFact(options, L"worker_retry path=" + result.failedPath +
-                L" stage=" + std::to_wstring(static_cast<unsigned>(result.retry)));
-            if (result.retry == Retry::log) {
+            logFact(options, L"worker_retry target=" + target + L" temp=" + base +
+                L" fact=" + std::to_wstring(static_cast<unsigned>(report.fact)));
+            if (report.fact == WorkerFact::logUnavailable) {
                 withLog = false;
                 continue;
             }
-            if (result.outcome == Outcome::diskFull) {
-                spaceFailure = result;
-                hasSpaceFailure = true;
+            if (report.fact == WorkerFact::temporaryDiskFull || report.fact == WorkerFact::temporaryUnavailable) {
+                recordTempFailure(report.fact == WorkerFact::temporaryDiskFull);
+                break;
             }
-            if (result.retry == Retry::temporary) break;
-            rejected.push_back(target);
-            if (!samePath(target, result.failedPath)) rejected.push_back(result.failedPath);
+            const bool shortage = report.fact == WorkerFact::destinationDiskFull;
+            destinations.failures.record(shortage);
+            if (shortage) fullTarget = &target;
             ++destination;
         }
-        if (destination == ARRAYSIZE(destinations)) break;
     }
-    if (hasSpaceFailure) {
-        logFact(options, L"worker_fallback_exhausted disk_full=1 volume=" + spaceFailure.volume);
-        publishReceipt(options, Outcome::diskFull);
-        return spaceFailure;
+    using install_policy::SpaceSite;
+    const auto shortage = install_policy::necessarySpace(temporary.failures, destinations.failures,
+        destination == destinations.paths.size());
+    Result result;
+    if (shortage != SpaceSite::none) {
+        result.outcome = Outcome::diskFull;
+        result.volume = volumeOf(shortage == SpaceSite::temporary ? *fullTemporary : *fullTarget);
     }
-    logFact(options, L"worker_fallback_exhausted disk_full=0");
-    publishReceipt(options, Outcome::closed);
-    return {};
+    logFact(options, L"worker_fallback_exhausted temporary_attempts=" + std::to_wstring(temporary.failures.tried) +
+        L" destination_attempts=" + std::to_wstring(destinations.failures.tried) +
+        L" non_space_temporary=" + std::to_wstring(temporary.failures.other) +
+        L" non_space_destination=" + std::to_wstring(destinations.failures.other) + L" volume=" + result.volume);
+    publishReceipt(options, result.outcome);
+    return result;
 }
 
 void launchInstalled(const Options& options, const std::wstring& executable) {
@@ -698,16 +712,16 @@ void launchInstalled(const Options& options, const std::wstring& executable) {
     } else logFact(options, L"app_launch_skipped error=" + std::to_wstring(GetLastError()) + L" path=" + executable);
 }
 
-void launchBackground(const Options& options, const std::wstring& executable) {
+bool launchBackground(const Options& options, const std::wstring& executable) {
     if (!verifiedExecutable(executable)) {
         logFact(options, L"background_launch_skipped reason=install_unverified");
-        return;
+        return false;
     }
     const auto workDir = parentDirectory(executable);
     const auto background = workDir + L"\\JchTools.Background.exe";
     if (!regularExecutable(background)) {
         logFact(options, L"background_launch_skipped reason=missing_image path=" + background);
-        return;
+        return false;
     }
     auto command = quoted(background) + L" --service";
     STARTUPINFOW startup{};
@@ -715,10 +729,11 @@ void launchBackground(const Options& options, const std::wstring& executable) {
     PROCESS_INFORMATION process{};
     if (CreateProcessW(background.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_DEFAULT_ERROR_MODE, nullptr,
         workDir.c_str(), &startup, &process)) {
-        logFact(options, L"background_launched pid=" + std::to_wstring(process.dwProcessId) + L" path=" + background);
+        logFact(options, L"background_launch_submitted pid=" + std::to_wstring(process.dwProcessId) + L" path=" + background);
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
-    } else {
-        logFact(options, L"background_launch_skipped error=" + std::to_wstring(GetLastError()) + L" path=" + background);
+        return true;
     }
+    logFact(options, L"background_launch_skipped error=" + std::to_wstring(GetLastError()) + L" path=" + background);
+    return false;
 }

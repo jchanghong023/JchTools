@@ -2,8 +2,8 @@
 use super::{AppWindow, ComponentHandle, RefCell};
 use jchtools_foundation::{
     background_runtime::{
-        query_status, wait_status_change, HostMode, LoginStatus, Status, StatusSnapshot,
-        StatusVersion,
+        query_status, wait_status_change, CapabilityStatus, HostMode, LoginStatus, Status,
+        StatusSnapshot, StatusVersion,
     },
     tool_catalog::{capabilities, Activation, CapabilityDescriptor, CapabilityKey},
 };
@@ -208,18 +208,18 @@ impl Display {
                         true,
                     ),
                 };
-                (mode, guidance, attention, Some(snapshot))
+                (mode, guidance, attention, snapshot)
             }
         };
-        let (login_label, login_guidance, login_attention) = match snapshot.map(|item| item.login) {
-            Some(LoginStatus::Enabled) => ("登录启动已启用", "仅启动后台，不打开主窗口。", false),
-            Some(LoginStatus::Disabled) => ("登录启动未启用", "手动打开工具箱时仍可使用后台。", false),
-            Some(LoginStatus::WindowsDisabled) => (
+        let (login_label, login_guidance, login_attention) = match snapshot.login {
+            LoginStatus::Enabled => ("登录启动已启用", "仅启动后台，不打开主窗口。", false),
+            LoginStatus::Disabled => ("登录启动未启用", "手动打开工具箱时仍可使用后台。", false),
+            LoginStatus::WindowsDisabled => (
                 "登录启动已被 Windows 禁用",
                 "如需恢复，请在 Windows「设置 → 应用 → 启动」中启用工具箱。",
                 true,
             ),
-            Some(LoginStatus::Unknown) | None => ("无法确认登录启动状态", "", true),
+            LoginStatus::Unknown => ("无法确认登录启动状态", "", true),
         };
         BackgroundView {
             headline: headline.into(),
@@ -228,9 +228,63 @@ impl Display {
             login_label: login_label.into(),
             login_guidance: login_guidance.into(),
             login_attention,
-            groups: groups(snapshot),
+            highlights: highlights(snapshot),
+            groups: groups(Some(snapshot)),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HighlightPriority {
+    Failed,
+    Unconfirmed,
+    Working,
+    Transitioning,
+    Sustained,
+}
+
+fn highlights(snapshot: &StatusSnapshot) -> ModelRc<BackgroundRow> {
+    let mut selected = capabilities()
+        .iter()
+        .filter_map(|item| {
+            let status = status_for(snapshot, item.key)?;
+            let (priority, label) = match status.status {
+                Status::Failed => (HighlightPriority::Failed, None),
+                Status::Unknown => (HighlightPriority::Unconfirmed, None),
+                Status::Working => (HighlightPriority::Working, None),
+                Status::Starting | Status::Stopping => (HighlightPriority::Transitioning, None),
+                // 只把确认为常驻且已接入的能力当作持续影响，不把普通就绪或配置已启用算作运行。
+                Status::Ready if snapshot.mode.resident() => {
+                    let label = match item.key {
+                        CapabilityKey::FileServer | CapabilityKey::CodeAgentCenter
+                        | CapabilityKey::RedZoneClipboard => "监听中",
+                        CapabilityKey::CrossClipboardReceive => "等待接收",
+                        CapabilityKey::CodeAgentSharing => "共享已接入",
+                        CapabilityKey::WeLinkForwarding if status.reason.is_some() => "等待重试",
+                        CapabilityKey::WeLinkForwarding => "监听待转发",
+                        _ => return None,
+                    };
+                    (HighlightPriority::Sustained, Some(label))
+                }
+                Status::Disabled | Status::Pending | Status::Ready => return None,
+            };
+            Some((priority, item, status, label))
+        })
+        .collect::<Vec<_>>();
+    // 同一优先级保留能力目录顺序，不受后台快照顺序影响。
+    selected.sort_by_key(|(priority, ..)| *priority);
+    ModelRc::new(VecModel::from(
+        selected
+            .into_iter()
+            .map(|(_, item, status, label)| {
+                capability_row(item, Some(status), true, item.location.into(), label)
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn status_for(snapshot: &StatusSnapshot, key: CapabilityKey) -> Option<&CapabilityStatus> {
+    snapshot.capabilities.iter().find(|status| status.capability == key)
 }
 
 fn groups(snapshot: Option<&StatusSnapshot>) -> ModelRc<BackgroundGroup> {
@@ -240,7 +294,15 @@ fn groups(snapshot: Option<&StatusSnapshot>) -> ModelRc<BackgroundGroup> {
             let rows = capabilities()
                 .iter()
                 .filter(|item| item.activation == activation)
-                .map(|item| capability_row(item, snapshot))
+                .map(|item| {
+                    capability_row(
+                        item,
+                        snapshot.and_then(|snapshot| status_for(snapshot, item.key)),
+                        snapshot.is_some(),
+                        format!("{} · 位置：{}", item.trigger, item.location).into(),
+                        None,
+                    )
+                })
                 .collect::<Vec<_>>();
             BackgroundGroup {
                 title: title.into(),
@@ -251,15 +313,15 @@ fn groups(snapshot: Option<&StatusSnapshot>) -> ModelRc<BackgroundGroup> {
     ModelRc::new(VecModel::from(groups))
 }
 
-fn capability_row(item: &CapabilityDescriptor, snapshot: Option<&StatusSnapshot>) -> BackgroundRow {
-    let status = snapshot.and_then(|snapshot| {
-        snapshot
-            .capabilities
-            .iter()
-            .find(|status| status.capability == item.key)
-    });
+fn capability_row(
+    item: &CapabilityDescriptor,
+    status: Option<&CapabilityStatus>,
+    confirmed: bool,
+    context: slint::SharedString,
+    highlight_label: Option<&str>,
+) -> BackgroundRow {
     let phase = status.map_or(Status::Unknown, |status| status.status);
-    let label = match (item.key, phase) {
+    let label = highlight_label.unwrap_or(match (item.key, phase) {
         #[cfg(windows)]
         (CapabilityKey::FileServer, Status::Disabled) => "未配置",
         #[cfg(windows)]
@@ -272,7 +334,7 @@ fn capability_row(item: &CapabilityDescriptor, snapshot: Option<&StatusSnapshot>
         (_, Status::Stopping) => "收尾中",
         (_, Status::Failed) => "异常",
         (_, Status::Unknown) => "无法确认",
-    };
+    });
     let reason = status.and_then(|status| status.reason.as_deref());
     let detail = match (item.key, phase, reason) {
         (CapabilityKey::SharedInference, Status::Failed | Status::Disabled, reason) => {
@@ -288,21 +350,21 @@ fn capability_row(item: &CapabilityDescriptor, snapshot: Option<&StatusSnapshot>
         }
         (_, _, Some(reason)) => reason.into(),
         (_, Status::Failed, None) => "请前往对应位置查看详情并重试。".into(),
-        (_, Status::Unknown, None) if snapshot.is_some() => "后台没有提供可核实的状态。".into(),
+        (_, Status::Unknown, None) if confirmed => "后台没有提供可核实的状态。".into(),
         _ => slint::SharedString::default(),
     };
     BackgroundRow {
         name: item.name.into(),
-        context: format!("{} · 位置：{}", item.trigger, item.location).into(),
+        context,
         status: label.into(),
         detail,
         failed: phase == Status::Failed,
-        uncertain: snapshot.is_some() && phase == Status::Unknown,
+        uncertain: confirmed && phase == Status::Unknown,
         tone: match phase {
             Status::Ready => 1,
             Status::Starting | Status::Working | Status::Stopping => 2,
             Status::Failed => 4,
-            Status::Unknown if snapshot.is_some() => 3,
+            Status::Unknown if confirmed => 3,
             Status::Pending | Status::Disabled | Status::Unknown => 0,
         },
     }
@@ -311,7 +373,6 @@ fn capability_row(item: &CapabilityDescriptor, snapshot: Option<&StatusSnapshot>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jchtools_foundation::background_runtime::CapabilityStatus;
     use slint::Model;
 
     fn snapshot(generation: &str, revision: u64) -> StatusSnapshot {
@@ -475,11 +536,17 @@ mod tests {
 
     #[test]
     fn connection_loss_clears_facts_and_recovers_even_without_a_revision_change() {
-        let current = snapshot("same", 7);
+        let mut current = snapshot("same", 7);
+        current.capabilities.push(CapabilityStatus {
+            capability: CapabilityKey::CrossClipboardReceive,
+            status: Status::Ready,
+            reason: None,
+        });
         let mut observation = Observation::default();
         assert_eq!(observation.visibility(true), Some(Display::Loading));
         assert_eq!(observation.begin(), Some(Request::Snapshot));
-        assert!(observation.finish(Ok(Some(current.clone()))).is_some());
+        let live = observation.finish(Ok(Some(current.clone()))).unwrap().view();
+        assert_eq!(live.highlights.row_data(0).unwrap().status, "等待接收");
         assert_eq!(observation.begin(), Some(Request::Changes(current.version.clone())));
         let Some(lost) = observation.finish(Err("pipe closed".into())) else {
             panic!("失联后应立即清除旧事实");
@@ -488,13 +555,98 @@ mod tests {
         assert_eq!(lost.headline, "无法确认后台状态");
         assert!(lost.guidance.contains("重新打开工具箱"));
         assert_eq!(lost.login_label, "无法确认登录启动状态");
+        assert_eq!(lost.highlights.row_count(), 0);
         assert_eq!(row(&lost, CapabilityKey::ScreenshotCopy).status, "无法确认");
+        assert_eq!(row(&lost, CapabilityKey::CrossClipboardReceive).status, "无法确认");
         assert_eq!(observation.begin(), Some(Request::Snapshot));
         assert_eq!(observation.finish(Err("still closed".into())), None);
         assert_eq!(observation.begin(), Some(Request::Snapshot));
         let recovered = observation.finish(Ok(Some(current))).unwrap().view();
         assert_eq!(recovered.headline, "手动启动的常驻后台");
         assert_eq!(recovered.login_label, "登录启动已启用");
+        assert_eq!(recovered.highlights.row_data(0).unwrap().status, "等待接收");
+        assert_eq!(observation.visibility(false), None);
+        let reentered = observation.visibility(true).unwrap().view();
+        assert_eq!(reentered.highlights.row_count(), 0);
+    }
+
+    #[test]
+    fn highlights_prioritize_exceptions_then_active_work_and_sustained_impact() {
+        use CapabilityKey::*;
+
+        let mut current = snapshot("host", 1);
+        current.capabilities = [
+            (RedZoneClipboard, Status::Ready, None),
+            (WeLinkForwarding, Status::Ready, Some("等待下次上传重试")),
+            (SystemPressure, Status::Working, None),
+            (MeetingBooking, Status::Stopping, None),
+            (CodeAgentCenter, Status::Ready, None),
+            (CodeAgentSharing, Status::Working, None),
+            (CodeAgentToken, Status::Unknown, Some("其他会话持有")),
+            (CrossClipboardReceive, Status::Ready, None),
+            (ScheduledTasks, Status::Pending, None),
+            (FileServer, Status::Ready, Some("正在监听端口 47863")),
+            (Updates, Status::Ready, None),
+            (SharedInference, Status::Failed, Some("模型加载失败")),
+            (ScreenshotCopy, Status::Ready, None),
+            (Screenshot, Status::Failed, None),
+        ]
+        .into_iter()
+        .map(|(capability, status, reason)| CapabilityStatus {
+            capability,
+            status,
+            reason: reason.map(str::to_owned),
+        })
+        .collect();
+        let view = Display::Snapshot(current).view();
+        let shown = view.highlights.iter().map(|row| (row.name, row.status)).collect::<Vec<_>>();
+        let expected = [
+            ("热键截图", "异常"),
+            ("共享推理", "异常"),
+            ("CodeAgent 凭据维护", "无法确认"),
+            ("CodeAgent 本机模型共享", "执行中"),
+            ("系统压力记录", "执行中"),
+            ("会议预约", "收尾中"),
+            ("文件服务器", "监听中"),
+            ("跨机接收", "等待接收"),
+            ("CodeAgent 固定中心", "监听中"),
+            ("WeLink 黄区转发", "等待重试"),
+            ("红区监听", "监听中"),
+        ]
+        .map(|(name, status)| (slint::SharedString::from(name), slint::SharedString::from(status)));
+        assert_eq!(shown, expected);
+        let listener = view.highlights.iter().find(|row| row.name == "文件服务器").unwrap();
+        assert_eq!(listener.detail, "正在监听端口 47863");
+        assert_eq!(row(&view, ScheduledTasks).status, "待触发");
+        assert_eq!(row(&view, CrossClipboardReceive).status, "就绪 / 等待");
+    }
+
+    #[test]
+    fn highlights_remove_listening_when_it_is_not_currently_confirmed() {
+        let mut observation = Observation::default();
+        observation.visibility(true);
+        let mut current = snapshot("host", 1);
+        current.capabilities.push(CapabilityStatus {
+            capability: CapabilityKey::FileServer,
+            status: Status::Ready,
+            reason: Some("监听端口 47863".into()),
+        });
+        assert_eq!(observation.begin(), Some(Request::Snapshot));
+        let live = observation.finish(Ok(Some(current.clone()))).unwrap().view();
+        assert_eq!(live.highlights.row_data(0).unwrap().status, "监听中");
+
+        current.version.revision += 1;
+        current.capabilities[0].status = Status::Disabled;
+        current.capabilities[0].reason = None;
+        observation.begin().unwrap();
+        let disabled = observation.finish(Ok(Some(current.clone()))).unwrap().view();
+        assert_eq!(disabled.highlights.row_count(), 0);
+        assert!(!row(&disabled, CapabilityKey::FileServer).detail.contains("47863"));
+
+        current.capabilities[0].status = Status::Ready;
+        current.mode = HostMode::Retiring;
+        let retiring = Display::Snapshot(current).view();
+        assert_eq!(retiring.highlights.row_count(), 0);
     }
 
     #[test]

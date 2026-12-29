@@ -470,13 +470,7 @@ impl Service {
 
     pub(super) fn set_screenshot_phase(&mut self, phase: ActivityPhase) {
         self.phase = phase;
-        self.tray.publish_busy_hint(match phase {
-            ActivityPhase::Idle => None,
-            ActivityPhase::Selecting => Some("正在框选"),
-            ActivityPhase::Processing if self.pending_image.is_some() => Some("等待模型就绪"),
-            ActivityPhase::Processing => Some("正在识别"),
-            ActivityPhase::Copying => Some("正在处理图片"),
-        });
+        self.publish_capture_busy_hint();
         if phase == ActivityPhase::Selecting {
             self.hide_progress();
         }
@@ -509,14 +503,7 @@ impl Service {
         let error = (!error.is_empty()).then_some(error);
         let accepting = !self.intake_paused();
         json!({"ok":true,"exiting":self.exit_pending.is_some(),"shared_xberg_protocol":SHARED_XBERG_PROTOCOL,"background_service_protocol":BACKGROUND_SERVICE_PROTOCOL,"model":self.model.as_str(),
-            "task":match self.phase {
-                ActivityPhase::Idle => "idle",
-                ActivityPhase::Selecting if self.copy_task.is_some() => "selecting_copy",
-                ActivityPhase::Selecting => "selecting",
-                ActivityPhase::Copying => "copying",
-                ActivityPhase::Processing if self.pending_image.is_some() => "waiting_model",
-                ActivityPhase::Processing => "recognizing",
-            },
+            "task":self.screenshot_phase().protocol_state(),
             "hotkey":self.settings.hotkey,"copy_hotkey":self.settings.copy_hotkey,"max_image_bytes":self.settings.max_image_bytes,
             "hotkey_available":accepting && self.tray.ocr_available(&self.settings.hotkey),
             "copy_available":accepting && self.tray.copy_available(&self.settings.copy_hotkey),

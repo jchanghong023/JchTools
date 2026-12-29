@@ -1,9 +1,10 @@
 //! 整应用退出由托盘协调。界面线程只报告进度、请求取消并等待本窗口的安全边界。
 use super::{
-    cross_clipboard, meeting, AppWindow, ComponentHandle, Rc, RefCell, RuntimeMode, State,
+    cross_clipboard, meeting,
+    ui_state::jobs::{self, Callback, Observers, Scope},
+    AppWindow, ComponentHandle, Rc, RefCell, State,
 };
 use jchtools_foundation::app_exit::{listen, Phase};
-use jchtools_ui::{CodeAgentSharing, Meeting};
 use slint::{Timer, TimerMode};
 use std::{
     cell::{Cell, OnceCell},
@@ -154,12 +155,9 @@ pub(super) fn foreground_stopping() -> bool {
     })
 }
 
-pub(super) fn window_labels(ui: &AppWindow) -> Option<Vec<&'static str>> {
+pub(super) fn observers() -> Observers {
     WINDOW.with(|slot| {
-        slot.0
-            .borrow()
-            .upgrade()
-            .map(|window| window.window_labels(ui))
+        slot.0.borrow().upgrade().map_or_else(Observers::default, |window| window.platform.background_activity())
     })
 }
 
@@ -179,12 +177,11 @@ pub(super) fn start_window_close(ui: &AppWindow) -> bool {
     })
 }
 
-/// The X button cancels only work owned by this window; the controller does not stop the
-/// host-side appointment or clipboard receivers.
-pub(super) fn cancel_foreground_callbacks() {
+/// 只拆除当前窗口的预约与剪贴板操作，不停止宿主的服务。
+pub(super) fn stop_observer(callback: Callback) {
     WINDOW.with(|slot| {
         if let Some(window) = slot.0.borrow().upgrade() {
-            window.stop_foreground_callbacks();
+            window.stop_observer(callback);
         }
     });
 }
@@ -193,7 +190,7 @@ pub(super) trait ExitPlatform: 'static {
     type QuitError: std::fmt::Display;
 
     fn view(&self) -> Option<AppWindow>;
-    fn background_activity(&self) -> BackgroundActivity;
+    fn background_activity(&self) -> Observers;
     fn stop_meeting(&self);
     fn stop_clipboard(&self);
     fn polling(&self) -> bool;
@@ -202,147 +199,15 @@ pub(super) trait ExitPlatform: 'static {
     fn quit(&self) -> Result<(), Self::QuitError>;
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct BackgroundActivity {
-    meeting: bool,
-    clipboard: bool,
-    migration: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Activities {
-    runtime: RuntimeMode,
-    engine_busy: bool,
-    engine_controlled: bool,
-    convert_preparing: bool,
-    convert_initializing: bool,
-    convert_runtime_saving: bool,
-    snap_initializing: bool,
-    snap_copy_saving: bool,
-    pending_selection: usize,
-    plan_recompute_inflight: usize,
-    meeting_active: bool,
-    meeting_pending: bool,
-    meeting_saving: bool,
-    clipboard_active: bool,
-    trial_active: bool,
-    sharing_busy: bool,
-    accounts_busy: bool,
-    center_test_busy: bool,
-    local_test_busy: bool,
-    codeagent_pending: bool,
-    scheduled_pending: bool,
-    exceed_busy: bool,
-    system_pressure_pending: bool,
-    update_check_pending: bool,
-    update_install_pending: bool,
-    migration: bool,
-    welink_pending: bool,
-    red_clipboard_pending: bool,
-    accounts_saving: bool,
-    proxy_testing: bool,
-    proxy_writing: bool,
-    visual_transfer_active: bool,
-}
-
-impl Activities {
-    fn capture(ui: &AppWindow, state: &State, background: BackgroundActivity) -> Self {
-        let meeting = ui.global::<Meeting<'_>>();
-        let sharing = ui.global::<CodeAgentSharing<'_>>();
-        Self {
-            runtime: state.runtime,
-            engine_busy: ui.get_busy(),
-            engine_controlled: state.control.is_some(),
-            convert_preparing: ui.get_convert_preparing(),
-            convert_initializing: ui.get_convert_initializing(),
-            convert_runtime_saving: ui.get_convert_runtime_saving(),
-            snap_initializing: ui.get_snap_initializing(),
-            snap_copy_saving: ui.get_snap_copy_saving(),
-            pending_selection: state.pending_selection,
-            plan_recompute_inflight: state.plan_recompute_inflight,
-            meeting_active: background.meeting,
-            meeting_pending: meeting.get_pending(),
-            meeting_saving: meeting.get_saving(),
-            clipboard_active: background.clipboard,
-            trial_active: sharing.get_trial_active(),
-            sharing_busy: sharing.get_busy(),
-            accounts_busy: sharing.get_accounts_busy(),
-            center_test_busy: sharing.get_center_test_busy(),
-            local_test_busy: sharing.get_local_test_busy(),
-            codeagent_pending: ui.get_codeagent_pending(),
-            scheduled_pending: ui.get_scheduled_pending(),
-            exceed_busy: ui.get_exceed_busy(),
-            system_pressure_pending: ui.get_system_pressure_pending(),
-            update_check_pending: ui.get_update_check_pending(),
-            update_install_pending: ui.get_update_install_pending(),
-            migration: background.migration,
-            welink_pending: !ui.get_welink_operation().is_empty(),
-            red_clipboard_pending: !ui.get_red_clipboard_operation().is_empty(),
-            accounts_saving: sharing.get_accounts_saving(),
-            proxy_testing: ui.get_proxy_testing(),
-            proxy_writing: ui.get_proxy_writing(),
-            visual_transfer_active: ui.get_visual_transfer_active(),
-        }
-    }
-
-    fn for_window(mut self) -> Self {
-        // 未确认的只读页面查询及启动迁移不是用户要求等待的前台操作。
-        self.accounts_busy = false;
-        self.migration = false;
-        self
-    }
-
-    fn labels(self) -> impl Iterator<Item = &'static str> {
-        [
-            (self.engine_busy || self.engine_controlled).then(|| match self.runtime {
-                RuntimeMode::Organizer => "目录整理",
-                RuntimeMode::Extract => "递归解压",
-                RuntimeMode::Md => "MD 整理",
-                RuntimeMode::Git => "Git 文件任务",
-                RuntimeMode::MarkdownConverter => "文件转 Markdown",
-            }),
-            self.convert_preparing.then_some("文件转 Markdown 启动检查"),
-            (self.convert_initializing || self.convert_runtime_saving)
-                .then_some("可选组件或运行设置"),
-            self.snap_initializing.then_some("截图组件初始化"),
-            self.snap_copy_saving.then_some("保存图片复制设置"),
-            (self.pending_selection != 0 || self.plan_recompute_inflight != 0)
-                .then_some("保存目录整理计划"),
-            (self.meeting_active || self.meeting_pending || self.meeting_saving)
-                .then_some("会议预约前台操作"),
-            self.clipboard_active.then_some("跨机剪贴板"),
-            self.trial_active.then_some("模型试用"),
-            (self.sharing_busy
-                || self.accounts_busy
-                || self.accounts_saving
-                || self.center_test_busy
-                || self.local_test_busy)
-                .then_some("模型共享配置或连接测试"),
-            self.codeagent_pending.then_some("CodeAgent 操作"),
-            (self.scheduled_pending || self.exceed_busy).then_some("定时任务管理"),
-            self.system_pressure_pending.then_some("系统压力记录操作"),
-            (self.update_check_pending || self.update_install_pending).then_some("应用更新操作"),
-            self.migration.then_some("运行目录启动迁移"),
-            self.welink_pending.then_some("WeLink 黄区转发操作"),
-            self.red_clipboard_pending.then_some("红区粘贴板操作"),
-            self.proxy_testing.then_some("代理延迟测试"),
-            self.proxy_writing.then_some("保存代理设置"),
-            self.visual_transfer_active.then_some("视觉传输"),
-        ]
-        .into_iter()
-        .flatten()
-    }
-}
-
 fn respond_to_phase(
     phase: Phase,
     stopping: &Cell<bool>,
-    activities: impl FnOnce() -> Activities,
+    labels: impl FnOnce() -> Vec<&'static str>,
     begin_stop: impl FnOnce(),
     ensure_drain: impl FnOnce(),
 ) -> Vec<String> {
     match phase {
-        Phase::Prepare => activities().labels().map(str::to_owned).collect(),
+        Phase::Prepare => labels().into_iter().map(str::to_owned).collect(),
         // 请求期间只暂停接单；取消后无需重建任何任务或窗口。
         Phase::Cancel => Vec::new(),
         Phase::Stop => {
@@ -356,11 +221,11 @@ fn respond_to_phase(
 }
 
 fn finish_when_idle<E: std::fmt::Display>(
-    activities: Activities,
+    busy: bool,
     stop_polling: impl FnOnce(),
     quit: impl FnOnce() -> Result<(), E>,
 ) {
-    if activities.labels().next().is_some() {
+    if busy {
         return;
     }
     stop_polling();
@@ -370,10 +235,6 @@ fn finish_when_idle<E: std::fmt::Display>(
 }
 
 impl<P: ExitPlatform> WindowExit<P> {
-    fn activities(&self, ui: &AppWindow) -> Activities {
-        Activities::capture(ui, &self.state.borrow(), self.platform.background_activity())
-    }
-
     fn handle_phase(self: &Rc<Self>, phase: Phase) -> Vec<String> {
         let Some(ui) = self.platform.view() else {
             return Vec::new();
@@ -381,7 +242,10 @@ impl<P: ExitPlatform> WindowExit<P> {
         respond_to_phase(
             phase,
             &self.stopping,
-            || self.activities(&ui),
+            || jobs::labels(
+                jobs::capture(Some(&ui), &self.state.borrow(), self.platform.background_activity()),
+                Scope::Application,
+            ),
             || self.begin_stop(&ui),
             || self.ensure_drain(),
         )
@@ -398,15 +262,12 @@ impl<P: ExitPlatform> WindowExit<P> {
         }
     }
 
-    fn window_labels(&self, ui: &AppWindow) -> Vec<&'static str> {
-        self.activities(ui).for_window().labels().collect()
-    }
 
     fn start_window_close(self: &Rc<Self>, ui: &AppWindow) {
         self.closing.set(true);
         self.state.borrow_mut().close_after = true;
         ui.set_close_draining(true);
-        self.stop_window_operations(ui);
+        self.stop_window_operations(ui, Scope::Window);
         self.ensure_drain();
     }
 
@@ -419,13 +280,11 @@ impl<P: ExitPlatform> WindowExit<P> {
             self.platform.stop_polling();
             return;
         }
-        let activities = self.activities(&ui);
+        let scope = if self.stopping.get() { Scope::Application } else { Scope::Window };
+        let busy = jobs::capture(Some(&ui), &self.state.borrow(), self.platform.background_activity())
+            .any(|job| job.affects(scope));
         finish_when_idle(
-            if self.stopping.get() {
-                activities
-            } else {
-                activities.for_window()
-            },
+            busy,
             || self.platform.stop_polling(),
             || self.platform.quit(),
         );
@@ -433,32 +292,31 @@ impl<P: ExitPlatform> WindowExit<P> {
 
     fn begin_stop(&self, ui: &AppWindow) {
         self.state.borrow_mut().close_after = false;
-        self.migration_cancel.store(true, Ordering::Release);
-        self.stop_window_operations(ui);
+        self.stop_window_operations(ui, Scope::Application);
         ui.set_close_confirming(false);
         ui.set_close_draining(true);
         ui.set_status("正在停止任务，完成当前安全操作后退出".into());
     }
 
-    fn stop_window_operations(&self, ui: &AppWindow) {
-        {
-            let mut state = self.state.borrow_mut();
-            super::wiring::cancel_extract_count(&mut state);
-            state.cancel_all_running();
-            state.codeagent_sharing.stop_trial();
-        }
+    fn stop_window_operations(&self, ui: &AppWindow, scope: Scope) {
+        jobs::request_stop(Some(ui), &self.state, self.platform.background_activity(), scope, |callback| {
+            match callback {
+                Callback::Meeting | Callback::Clipboard => self.stop_observer(callback),
+                Callback::Migration => self.migration_cancel.store(true, Ordering::Release),
+                _ => super::wiring::stop_window_job(Some(ui), &self.state, callback),
+            }
+        });
+        // 同时关闭尚未启动的覆盖确认，不能在收尾过程中接受它。
         super::md_git::decline_md_override(ui, &self.state);
-        self.stop_foreground_callbacks();
-        super::proxy_management::stop_for_exit(ui);
-        if ui.get_visual_transfer_active() {
-            ui.invoke_visual_transfer_stop();
-        }
         ui.set_confirm_kind(0);
     }
 
-    fn stop_foreground_callbacks(&self) {
-        self.platform.stop_meeting();
-        self.platform.stop_clipboard();
+    fn stop_observer(&self, callback: Callback) {
+        match callback {
+            Callback::Meeting => self.platform.stop_meeting(),
+            Callback::Clipboard => self.platform.stop_clipboard(),
+            _ => unreachable!("不是窗口观察器"),
+        }
     }
 }
 
@@ -469,8 +327,8 @@ impl ExitPlatform for SlintExit {
         self.ui.upgrade()
     }
 
-    fn background_activity(&self) -> BackgroundActivity {
-        BackgroundActivity {
+    fn background_activity(&self) -> Observers {
+        Observers {
             meeting: self.meeting.active(),
             clipboard: self.clipboard.get().is_some_and(|clip| clip.active()),
             migration: self
@@ -513,11 +371,12 @@ impl ExitPlatform for SlintExit {
 mod tests {
     use super::*;
 
-    use super::super::model_fixture::model;
+    use super::super::{model_fixture::model, RuntimeMode};
+    use jchtools_ui::{CodeAgentSharing, Meeting};
 
     struct ExitHarness {
         ui: slint::Weak<AppWindow>,
-        background: Cell<BackgroundActivity>,
+        background: Cell<Observers>,
         meeting_stop_requests: Cell<usize>,
         clipboard_stop_requests: Cell<usize>,
         poll: RefCell<Option<Rc<dyn Fn()>>>,
@@ -544,7 +403,7 @@ mod tests {
             self.ui.upgrade()
         }
 
-        fn background_activity(&self) -> BackgroundActivity {
+        fn background_activity(&self) -> Observers {
             self.background.get()
         }
 
@@ -600,7 +459,7 @@ mod tests {
         let migration_cancel = Arc::new(AtomicBool::new(false));
         let coordinator = slot.install(effects.clone(), state.clone(), migration_cancel.clone());
         ui.set_update_check_pending(true);
-        effects.background.set(BackgroundActivity {
+        effects.background.set(Observers {
             meeting: true,
             clipboard: true,
             migration: true,
@@ -610,6 +469,7 @@ mod tests {
             send_phase(&slot, Phase::Prepare).unwrap(),
             [
                 "递归解压",
+                "文件转 Markdown 启动检查",
                 "保存目录整理计划",
                 "会议预约前台操作",
                 "跨机剪贴板",
@@ -640,12 +500,13 @@ mod tests {
         {
             let mut state = state.borrow_mut();
             state.control = None;
+            state.convert_cancel = None;
             state.pending_selection = 0;
             state.plan_recompute_inflight = 1;
         }
-        effects.background.set(BackgroundActivity {
+        effects.background.set(Observers {
             clipboard: true,
-            ..BackgroundActivity::default()
+            ..Observers::default()
         });
         assert_eq!(
             send_phase(&slot, Phase::Prepare).unwrap(),
@@ -657,7 +518,7 @@ mod tests {
         poll();
         assert_eq!(effects.quits.get(), 0, "剪贴板仍在收尾");
 
-        effects.background.set(BackgroundActivity::default());
+        effects.background.set(Observers::default());
         poll();
         assert_eq!(effects.quits.get(), 1);
         assert!(!effects.polling());
@@ -756,7 +617,7 @@ mod tests {
         ui.set_proxy_testing(true);
         ui.set_update_install_pending(true);
         assert_eq!(
-            coordinator.window_labels(&ui),
+            jobs::labels(jobs::capture(Some(&ui), &state.borrow(), effects.background.get()), Scope::Window),
             ["应用更新操作", "代理延迟测试"]
         );
         coordinator.start_window_close(&ui);
@@ -821,26 +682,50 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_waits_for_independent_background_work_to_finish() {
-        let polling = Cell::new(true);
-        finish_when_idle(
-            Activities {
-                migration: true,
-                clipboard_active: true,
-                ..Activities::default()
-            },
-            || panic!("仍有任务时不能停止查询"),
-            || -> Result<(), &str> { panic!("仍有任务时不能退出") },
-        );
-        finish_when_idle(
-            Activities::default(),
-            || polling.set(false),
-            || {
-                assert!(!polling.get());
-                Err("事件循环错误")
-            },
-        );
-        assert!(!polling.get());
+    fn ordinary_close_drains_late_save_but_does_not_wait_for_application_only_observers() {
+        let ui = model();
+        let sharing = ui.global::<CodeAgentSharing<'_>>();
+        let meeting = ui.global::<Meeting<'_>>();
+        let effects = ExitHarness::new(&ui);
+        let slot = ExitSlot::new();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        let migration_cancel = Arc::new(AtomicBool::new(false));
+        let coordinator = slot.install(effects.clone(), state.clone(), migration_cancel.clone());
+        sharing.set_accounts_busy(true);
+        meeting.set_saving(true);
+        state.borrow_mut().pending_selection = 1;
+        effects.background.set(Observers { meeting: true, clipboard: true, migration: true });
+
+        assert_eq!(send_phase(&slot, Phase::Prepare).unwrap(), [
+            "保存目录整理计划", "会议预约前台操作", "跨机剪贴板",
+            "模型共享配置或连接测试", "运行目录启动迁移",
+        ]);
+        coordinator.start_window_close(&ui);
+        assert_eq!(effects.meeting_stop_requests.get(), 1);
+        assert_eq!(effects.clipboard_stop_requests.get(), 1);
+        assert!(!migration_cancel.load(Ordering::Acquire));
+        let poll = effects.poll.borrow().as_ref().unwrap().clone();
+
+        meeting.set_saving(false);
+        effects.background.set(Observers { migration: true, ..Observers::default() });
+        state.borrow_mut().pending_selection = 0;
+        state.borrow_mut().plan_recompute_inflight = 1;
+        poll();
+        assert_eq!(effects.quits.get(), 0, "勾选落库后的依赖重算仍在途");
+
+        let mut publication = ui.get_file_server_view();
+        publication.pending = true;
+        ui.set_file_server_view(publication.clone());
+        state.borrow_mut().plan_recompute_inflight = 0;
+        assert!(send_phase(&slot, Phase::Prepare).unwrap().iter().any(|label| label == "保存文件服务器发布配置"));
+        poll();
+        assert_eq!(effects.quits.get(), 0, "迟到的真实保存也必须等待回执");
+
+        publication.pending = false;
+        ui.set_file_server_view(publication);
+        poll();
+        assert_eq!(effects.quits.get(), 1, "启动迁移与账户查询不阻止普通关窗");
+        assert!(!migration_cancel.load(Ordering::Acquire));
     }
 
     #[test]

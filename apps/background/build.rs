@@ -1,3 +1,6 @@
+#[cfg(not(feature = "live"))]
+#[path = "../../build_support/slint_config.rs"]
+mod slint_config;
 #[path = "../../build_support/windows_brand.rs"]
 mod windows_brand;
 
@@ -23,10 +26,11 @@ fn main() {
         .name("slint-compiler".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
-            let config = slint_build::CompilerConfiguration::new()
-                .with_style("fluent".into())
-                .with_edition((1, 19));
-            slint_build::compile_with_config("ui/result.slint", config)
+            println!("cargo:rerun-if-changed=../../build_support/slint_config.rs");
+            slint_build::compile_with_config(
+                "ui/result.slint",
+                slint_config::compiler_configuration(),
+            )
         })
         .unwrap_or_else(|error| panic!("无法启动 Slint 编译线程：{error}"))
         .join()

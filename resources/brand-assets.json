@@ -1,0 +1,7 @@
+{
+  "installer/wizard-side.bmp": "2f1cb0f407dc3f02b5f41939fbefc22440d932743e53c1df0d8f1bc336be7b39",
+  "installer/wizard-small.bmp": "74d7a29a5dd30a7e48bb7fe38c801fe2e479dd9014670f27683fac2bfb911a6b",
+  "resources/app-icon.png": "62db3769d41a827acb6016e9f72db4818e619d5b91de767bba71d9593bf66271",
+  "resources/app.ico": "75b33bccbd746811909976bca4f9c5772ce1542b4afc26d68cd1eb177da7d984",
+  "scripts/make-icon.py": "79928b735c31560e75c832642165a0d864b490d2032b0a657faaa03c7ea9d6c3"
+}

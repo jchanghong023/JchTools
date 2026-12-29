@@ -19,8 +19,6 @@ use jchtools_foundation::tool_catalog::Tool;
 use jchtools_ui::{AppWindow, FailRow, PageKey, PlanRow, RuleRow, ToolRow};
 use serde::Deserialize;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-#[cfg(windows)]
-use std::io::BufReader;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -56,6 +54,7 @@ fn logged_file_dialog(
 // 拆分自本文件的子模块：装配层按内聚边界分置，彼此经 `use super::*` 互访。
 #[cfg(windows)]
 mod app_exit;
+mod background;
 mod center_win;
 mod codeagent;
 mod codeagent_sharing;
@@ -107,7 +106,7 @@ use rules::{changed, hint_for, parse_capacity, patch_rule_row, refresh, sync_rul
 use run::run_gui;
 use scheduled_tasks::wire_scheduled_tasks;
 use settings::wire_settings;
-use snap_ocr::{snap_pipe_request, start_snap_readiness, wire_snap_ocr};
+use snap_ocr::{start_snap_readiness, wire_snap_ocr};
 use system_pressure::wire_system_pressure;
 use task_flow::{
     extract_confirm_text, normalize_output_name, parse_size_bytes, pick_directory, show_error,
@@ -148,6 +147,7 @@ enum SnapCommand {
     Ensure,
     #[cfg(windows)]
     Observe(Result<(), String>),
+    SaveLogin(bool),
     Request(serde_json::Value),
     ReadBackCopySettings,
 }
@@ -164,6 +164,8 @@ enum SnapRequestKind {
     Background,
     Requested,
     CopySave,
+    HotkeySave,
+    LoginSave,
 }
 
 /// 当前运行中的任务种类：实时指标与进度口径随工具区分（U-03/U-12）。
@@ -479,30 +481,7 @@ fn run_with_startup(
         || jchtools_foundation::logging::init_gui(None),
         || {
             #[cfg(windows)]
-            {
-                if !cfg!(test) {
-                    use jchtools_foundation::app_exit::{exiting, maintenance, ControlEndpoint};
-                    return claim_or_forward(
-                        || {
-                            if exiting()? {
-                                return Ok(true);
-                            }
-                            if let Err(error) = maintenance::require_install_ready() {
-                                tracing::warn!(event = "gui_launch_skipped", stage = "install_readiness",
-                                    reason = %jchtools_foundation::logging::safe_error(&error));
-                                return Ok(true);
-                            }
-                            Ok(false)
-                        },
-                        || ControlEndpoint::Foreground.claim(),
-                        || run::activation_message(std::env::args_os().skip(1)),
-                        forward_foreground,
-                    )
-                    .map(|listener| listener.map(Some))
-                    .map_err(anyhow::Error::msg);
-                }
-                Ok(Some(None))
-            }
+            return background::claim_foreground();
             #[cfg(not(windows))]
             Ok(Some(()))
         },
@@ -614,65 +593,6 @@ pub fn run() -> Result<()> {
     )
 }
 
-#[cfg(windows)]
-fn claim_or_forward<T>(
-    mut denied: impl FnMut() -> Result<bool, String>,
-    mut claim: impl FnMut() -> Result<Option<T>, String>,
-    activation: impl FnOnce() -> Option<String>,
-    forward: impl FnOnce(&str) -> Result<bool, String>,
-) -> Result<Option<T>, String> {
-    if denied()? {
-        return Ok(None);
-    }
-    if let Some(listener) = claim()? {
-        return Ok(Some(listener));
-    }
-    let Some(message) = activation() else { return Ok(None) };
-    match forward(&message) {
-        Ok(true) => Ok(None),
-        Ok(false) if !message.starts_with("update:") => {
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while !denied()? {
-                if let Some(listener) = claim()? {
-                    return Ok(Some(listener));
-                }
-                if Instant::now() >= deadline {
-                    return Err("主窗口暂时没有响应，请稍后重试".into());
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Ok(None)
-        }
-        Ok(false) => Ok(None),
-        Err(error) if message.starts_with("update:") => {
-            tracing::warn!(event = "update_notification_not_forwarded",
-                reason = %jchtools_foundation::logging::safe_error(&error));
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(windows)]
-fn forward_foreground(message: &str) -> Result<bool, String> {
-    use jchtools_foundation::{
-        app_exit::ControlEndpoint::Foreground,
-        background_runtime::{FOREGROUND_CLOSED, FOREGROUND_STATUS_REQUEST},
-    };
-    let timeout = Duration::from_secs(1);
-    match Foreground.request_if_present(message, timeout) {
-        Ok(Some(reply)) => Ok(reply != FOREGROUND_CLOSED),
-        Ok(None) => Ok(false),
-        Err(error) => {
-            match Foreground.request_if_present(FOREGROUND_STATUS_REQUEST, timeout) {
-                Ok(None) => Ok(false),
-                Ok(Some(reply)) if reply == FOREGROUND_CLOSED => Ok(false),
-                _ => Err(error),
-            }
-        }
-    }
-}
-
 fn startup_activation_allowed<I: Iterator<Item = std::ffi::OsString>>(
     mut args: I,
     accept_update: impl FnOnce(I) -> bool,
@@ -682,7 +602,7 @@ fn startup_activation_allowed<I: Iterator<Item = std::ffi::OsString>>(
 }
 
 fn snap_attach_main_exe(ping_response: serde_json::Value) -> Result<serde_json::Value, String> {
-    attach_main_exe(ping_response, std::env::current_exe, snap_pipe_request)
+    attach_main_exe(ping_response, std::env::current_exe, background::request)
 }
 
 fn attach_main_exe(
@@ -715,78 +635,18 @@ fn attach_main_exe(
     Ok(ping_response)
 }
 
-fn validate_snap_capabilities(
-    output: &jchtools_file_core::process::CapturedOutput,
-    request_id: impl std::fmt::Display,
-) -> Result<(), String> {
-    let capabilities: serde_json::Value =
-        serde_json::from_slice(&output.stdout).unwrap_or_default();
-    tracing::info!(component = "snap_supervisor", event = "snap_capabilities_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, exit_code = ?output.status.code(), stdout_bytes = output.stdout.len(), stdout_truncated = output.stdout_truncated, shared_xberg_protocol = ?capabilities["shared_xberg_protocol"].as_u64(), background_service_protocol = ?capabilities["background_service_protocol"].as_u64(), "截图服务能力检查完成");
-    if !output.status.success()
-        || output.stdout_truncated
-        || !jchtools_foundation::app_identity::background_supports(&capabilities)
-    {
-        tracing::error!(component = "snap_supervisor", event = "snap_capabilities_rejected", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "validation", "截图服务能力不兼容");
-        return Err(
-            "随包后台协议不兼容，请修复安装；不会启动旧版独占引擎".into(),
-        );
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn activate_background() -> Result<(), String> {
-    activate_background_for(jchtools_foundation::background_runtime::ACTIVATE_REQUEST)
-}
-
-#[cfg(windows)]
-fn activate_background_for(request: &str) -> Result<(), String> {
-    use jchtools_foundation::app_exit::ControlEndpoint;
-    update::start_snap_background(|| {
-        jchtools_xberg::xberg_runtime::background_allowed()?;
-        activate_background_with(
-            || ControlEndpoint::Background.request_if_present_waiting_for_retirement(
-                request, Duration::from_secs(3),
-            ),
-            || snap_ocr::snap_service_probe(&serde_json::json!({"command":"ping"})).map(|peer| peer.is_some()),
-            || launch_snap_worker(
-                jchtools_xberg::xberg_runtime::background_allowed,
-                snap_ocr_assets::worker_install_path,
-                jchtools_file_core::process::run_with_timeout,
-                std::env::current_exe,
-                |command| command.spawn(),
-            ).map(drop),
-            || ControlEndpoint::Background.activate(request).map(drop),
-        )
-    })
-}
-
-#[cfg(any(windows, test))]
-fn activate_background_with(
-    mut existing: impl FnMut() -> Result<Option<String>, String>,
-    existing_screenshot: impl FnOnce() -> Result<bool, String>,
-    launch: impl FnOnce() -> Result<(), String>,
-    activate: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    if existing()?.is_some() {
-        return Ok(());
-    }
-    if existing_screenshot()? {
-        if existing()?.is_some() {
-            return Ok(());
-        }
-        return Err("现有后台尚未确认支持统一控制，请退出旧版或完成安装维护".into());
-    }
-    launch()?;
-    activate()
-}
-
 fn snap_supervisor_ensure() -> Result<serde_json::Value, String> {
     ensure_snap_connection(
-        snap_ocr::snap_service_probe,
+        background::request_screenshot_probe,
         snap_attach_main_exe,
-        launch_snap_service,
+        wait_for_resident_screenshot,
     )
+}
+
+fn wait_for_resident_screenshot(ping: &serde_json::Value) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    background::start_resident()?;
+    wait_for_snap_service(std::thread::sleep, || background::request(ping), snap_attach_main_exe)
 }
 
 fn ensure_snap_connection(
@@ -801,123 +661,15 @@ fn ensure_snap_connection(
     }
 }
 
-fn launch_snap_service(ping: &serde_json::Value) -> Result<serde_json::Value, String> {
-    update::start_snap_background(|| {
-        let mut child = launch_snap_worker(
-            jchtools_xberg::xberg_runtime::background_allowed,
-            snap_ocr_assets::worker_install_path,
-            jchtools_file_core::process::run_with_timeout,
-            std::env::current_exe,
-            |command| command.spawn(),
-        )?;
-        wait_for_snap_service(
-            std::thread::sleep,
-            || snap_pipe_request(ping),
-            snap_attach_main_exe,
-            || Ok(snap_child_exit(child.try_wait()?, &mut child.stderr)),
-        )
-    })
-}
-
-fn snap_child_exit(
-    status: Option<std::process::ExitStatus>,
-    stderr: &mut Option<impl std::io::Read>,
-) -> Option<(std::process::ExitStatus, String)> {
-    let status = status?;
-    let mut message = String::new();
-    if let Some(mut stderr) = stderr.take() {
-        let _ = stderr.read_to_string(&mut message);
-    }
-    Some((status, message))
-}
-
-fn launch_snap_worker<C: SpawnedSnap>(
-    allowed: impl Fn() -> Result<(), String>,
-    locate_worker: impl FnOnce() -> Result<PathBuf, String>,
-    probe: impl FnOnce(
-        &mut std::process::Command,
-        Duration,
-    ) -> Result<jchtools_file_core::process::CapturedOutput>,
-    locate_main: impl FnOnce() -> std::io::Result<PathBuf>,
-    spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<C>,
-) -> Result<C, String> {
-    allowed()?;
-    let executable = locate_worker()?;
-    let request_id = jchtools_foundation::logging::new_operation_id();
-    tracing::info!(component = "snap_supervisor", event = "snap_capabilities_request", operation_id = %request_id, request_id = %request_id, attempt = 1, executable = %executable.display(), arguments = "--capabilities", timeout_ms = 10000, "检查截图服务能力");
-    let mut command = std::process::Command::new(&executable);
-    command.arg("--capabilities");
-    let output = probe(&mut command, Duration::from_secs(10))
-    .map_err(|error| {
-        tracing::error!(component = "snap_supervisor", event = "snap_capabilities_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "execute", "截图服务能力检查失败");
-        format!("工具箱后台能力检查失败：{error}")
-    })?;
-    validate_snap_capabilities(&output, &request_id)?;
-    // 能力探测期间可能收到托盘退出或升级请求。
-    allowed()?;
-    let main_exe = locate_main().map_err(|error| format!("无法定位主程序：{error}"))?;
-    tracing::info!(component = "snap_supervisor", event = "snap_service_spawn_started", operation_id = %request_id, request_id = %request_id, attempt = 1, executable = %executable.display(), main_exe = %main_exe.display(), arguments = "--service --main-exe", "启动截图服务");
-    let mut command = std::process::Command::new(&executable);
-    command
-        .arg("--service")
-        .arg("--main-exe")
-        .arg(main_exe)
-        .stderr(std::process::Stdio::piped());
-    let child = spawn(&mut command).map_err(|error| {
-        tracing::error!(
-            component = "snap_supervisor",
-            event = "snap_service_spawn_failed",
-            operation_id = %request_id,
-            request_id = %request_id,
-            attempt = 1,
-            stage = "spawn",
-            error_type = ?error.kind(),
-            error_code = ?error.raw_os_error(),
-            "截图服务进程启动失败"
-        );
-        format!("无法启动截图服务：{error}")
-    })?;
-    tracing::info!(component = "snap_supervisor", event = "snap_service_spawn_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, peer_pid = child.pid(), "截图服务进程已创建，等待就绪");
-    Ok(child)
-}
-
-trait SpawnedSnap {
-    fn pid(&self) -> u32;
-}
-
-impl SpawnedSnap for std::process::Child {
-    fn pid(&self) -> u32 {
-        self.id()
-    }
-}
-
 fn wait_for_snap_service(
     mut wait: impl FnMut(Duration),
     mut ping: impl FnMut() -> Result<serde_json::Value, String>,
     attach: impl FnOnce(serde_json::Value) -> Result<serde_json::Value, String>,
-    mut child_exit: impl FnMut() -> std::io::Result<Option<(std::process::ExitStatus, String)>>,
 ) -> Result<serde_json::Value, String> {
     for _ in 0..30 {
         wait(Duration::from_millis(150));
         if let Ok(response) = ping() {
             return attach(response);
-        }
-        if let Some((status, message)) =
-            child_exit().map_err(|error| format!("截图服务状态不可读：{error}"))?
-        {
-            tracing::error!(
-                component = "snap_supervisor",
-                event = "snap_service_start_failed",
-                stage = "early_exit",
-                exit_code = status.code(),
-                "截图服务在就绪前退出"
-            );
-            let detail = message.trim();
-            return Err(if detail.is_empty() {
-                format!("截图服务启动失败（退出码：{status}）")
-            } else {
-                format!("截图服务启动失败：{detail}")
-            });
         }
     }
     tracing::error!(
@@ -941,7 +693,7 @@ fn run_snap_command(
     mut request: impl FnMut(&serde_json::Value) -> Result<serde_json::Value, String>,
     allowed: impl FnOnce() -> Result<(), String>,
 ) -> (Result<serde_json::Value, String>, SnapRequestKind) {
-    use SnapRequestKind::{Background, CopySave, Requested};
+    use SnapRequestKind::{Background, CopySave, HotkeySave, LoginSave, Requested};
     let (mut result, kind) = match command {
         SnapCommand::Ensure => (ensure(), Requested),
         #[cfg(windows)]
@@ -952,11 +704,11 @@ fn run_snap_command(
                     std::thread::sleep,
                     || request(&ping),
                     snap_attach_main_exe,
-                    || Ok(None),
                 )
             });
             (result, Background)
         }
+        SnapCommand::SaveLogin(enabled) => (request(&background::login_request(enabled)), LoginSave),
         SnapCommand::ReadBackCopySettings => {
             let result = allowed().and_then(|()| request(&serde_json::json!({"command":"get-state"})));
             return (result, Background);
@@ -965,6 +717,7 @@ fn run_snap_command(
             let kind = match command["command"].as_str() {
                 Some("get-state") => Background,
                 Some("save-copy-settings") => CopySave,
+                Some("save-settings") => HotkeySave,
                 _ => Requested,
             };
             (request(&command), kind)
@@ -997,7 +750,7 @@ fn start_snap_supervisor(receiver: mpsc::Receiver<SnapCommand>, output: mpsc::Se
                 run_snap_command(
                     command,
                     snap_supervisor_ensure,
-                    snap_pipe_request,
+                    background::request,
                     jchtools_xberg::xberg_runtime::background_allowed,
                 )
             },
@@ -1104,10 +857,8 @@ fn supervise_snap(
     }
 }
 
-fn snap_send_command(state: &Rc<RefCell<State>>, command: SnapCommand) {
-    if let Some(sender) = &state.borrow().snap_commands {
-        let _ = sender.send(command);
-    }
+fn snap_send_command(state: &Rc<RefCell<State>>, command: SnapCommand) -> bool {
+    state.borrow().snap_commands.as_ref().is_some_and(|sender| sender.send(command).is_ok())
 }
 
 #[cfg(test)]
@@ -1213,31 +964,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn worker_exit_output_is_consumed_only_after_exit_and_displayed_on_the_startup_error() {
-        let mut stderr = Some(std::io::Cursor::new("  无法访问设置目录\n".as_bytes()));
-        assert!(
-            snap_child_exit(None, &mut stderr).is_none(),
-            "运行中不能阻塞读取输出"
-        );
-        let result = wait_for_snap_service(
-            |_| {},
-            || Err("尚未响应".into()),
-            |_| panic!("没有启动成功不能连接"),
-            || Ok(snap_child_exit(Some(exit_status(2)), &mut stderr)),
-        );
-        assert_eq!(result.unwrap_err(), "截图服务启动失败：无法访问设置目录");
-        assert!(stderr.is_none());
-        let mut stderr = Some(std::io::Cursor::new([0xff, 0xff]));
-        let result = wait_for_snap_service(
-            |_| {},
-            || Err("尚未响应".into()),
-            |_| panic!("没有启动成功不能连接"),
-            || Ok(snap_child_exit(Some(exit_status(2)), &mut stderr)),
-        );
-        assert!(result.unwrap_err().contains("退出码"));
     }
 
     #[test]
@@ -1383,32 +1109,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_normal_background_activation_only_launches_when_both_endpoints_are_absent() {
-        let no_probe = || panic!("已有共享控制响应，无需查看旧端点");
-        let no_launch = || panic!("未证实后台缺席，不能另启");
-        assert!(activate_background_with(|| Ok(Some(String::new())), no_probe, no_launch, no_launch).is_ok());
-        assert_eq!(activate_background_with(|| Err("旧后台或连接忙".into()), no_probe, no_launch, no_launch), Err("旧后台或连接忙".into()));
-        assert!(activate_background_with(|| Ok(None), || Ok(true), no_launch, no_launch)
-            .unwrap_err().contains("现有后台"));
-        let probes = Cell::new(0);
-        assert!(activate_background_with(
-            || {
-                let prior = probes.replace(probes.get() + 1);
-                Ok((prior == 1).then(String::new))
-            },
-            || Ok(true), no_launch, no_launch,
-        ).is_ok());
-        assert_eq!(probes.get(), 2);
-        let steps = RefCell::new(Vec::new());
-        assert!(activate_background_with(
-            || Ok(None), || Ok(false),
-            || { steps.borrow_mut().push("启动"); Ok(()) },
-            || { steps.borrow_mut().push("激活"); Ok(()) },
-        ).is_ok());
-        assert_eq!(steps.into_inner(), ["启动", "激活"]);
-    }
-
-    #[test]
     fn repeated_foreground_ensure_reconnects_without_starting_a_second_supervisor() {
         let state = Rc::new(RefCell::new(run::initial_state()));
         let commands = RefCell::new(None);
@@ -1425,93 +1125,6 @@ mod tests {
         assert!(
             matches!(commands.try_recv(), Ok(SnapCommand::Request(value)) if value["command"] == "capture")
         );
-    }
-
-    struct WorkerPid(u32);
-
-    impl SpawnedSnap for WorkerPid {
-        fn pid(&self) -> u32 {
-            self.0
-        }
-    }
-
-    #[test]
-    fn worker_launch_rechecks_shutdown_after_the_capabilities_probe() {
-        let gate_open = Cell::new(true);
-        let result = launch_snap_worker(
-            || {
-                if gate_open.get() {
-                    Ok(())
-                } else {
-                    Err("退出已开始".into())
-                }
-            },
-            || Ok("fake-worker.exe".into()),
-            |_, _| {
-                gate_open.set(false);
-                Ok(valid_capabilities())
-            },
-            || panic!("退出开始后不再定位程序"),
-            |_| -> std::io::Result<WorkerPid> { panic!("退出开始后不能启动进程") },
-        );
-        assert!(matches!(&result, Err(error) if error == "退出已开始"));
-    }
-
-    fn valid_capabilities() -> jchtools_file_core::process::CapturedOutput {
-        jchtools_file_core::process::CapturedOutput {
-            status: exit_status(0),
-            stdout: br#"{"shared_xberg_protocol":3,"background_service_protocol":2}"#.to_vec(),
-            stderr: Vec::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-        }
-    }
-
-    #[test]
-    fn worker_launch_handles_probe_spawn_and_path_failures_distinctly() {
-        let located = || Ok("fake-worker.exe".into());
-        let main = || Ok("test dir/JchTools.exe".into());
-        let probe = |_: &mut std::process::Command, _: Duration| Ok(valid_capabilities());
-        let bad_probe = launch_snap_worker(
-            || Ok(()),
-            located,
-            |_, _| anyhow::bail!("进程超时"),
-            main,
-            |_| -> std::io::Result<WorkerPid> { panic!("能力未通过不能启动") },
-        );
-        assert!(matches!(bad_probe, Err(error) if error == "工具箱后台能力检查失败：进程超时"));
-        let bad_path = launch_snap_worker(
-            || Ok(()),
-            located,
-            probe,
-            || Err(std::io::Error::other("程序路径失效")),
-            |_| -> std::io::Result<WorkerPid> { panic!("主程序无法定位") },
-        );
-        assert!(matches!(bad_path, Err(error) if error == "无法定位主程序：程序路径失效"));
-        let bad_spawn = launch_snap_worker(
-            || Ok(()),
-            located,
-            probe,
-            main,
-            |_| Err::<WorkerPid, _>(std::io::Error::other("系统拒绝")),
-        );
-        assert!(matches!(bad_spawn, Err(error) if error == "无法启动截图服务：系统拒绝"));
-        // 路径含空格时仍传递整个主程序路径；工作进程用它绑定正确安装。
-        let started = launch_snap_worker(
-            || Ok(()),
-            located,
-            probe,
-            main,
-            |cmd| {
-                let args = cmd.get_args().collect::<Vec<_>>();
-                assert_eq!(
-                    args,
-                    ["--service", "--main-exe", "test dir/JchTools.exe"].map(std::ffi::OsStr::new)
-                );
-                Ok(WorkerPid(21))
-            },
-        );
-        assert!(started.is_ok());
     }
 
     #[test]
@@ -1603,70 +1216,6 @@ mod tests {
             arguments("--update-activation"),
             |_| false
         ));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn existing_instance_or_shutdown_prevents_opening_a_second_window() {
-        let result = claim_or_forward(
-            || Ok(false),
-            || Ok(None::<()>),
-            || Some("settings".into()),
-            |message| {
-                if message == "settings" {
-                    Err("原窗口无法显示".into())
-                } else {
-                    Ok(true)
-                }
-            },
-        );
-        assert_eq!(result, Err("原窗口无法显示".into()));
-        let first = Cell::new(true);
-        assert_eq!(
-            claim_or_forward(
-                || Ok(false),
-                || Ok(if first.replace(false) { None } else { Some(()) }),
-                || Some("open".into()),
-                |_| Ok(false),
-            ),
-            Ok(Some(())),
-        );
-        assert_eq!(
-            claim_or_forward(
-                || Ok(false),
-                || Ok(None::<()>),
-                || Some("update:notice".into()),
-                |_| Err("更新通知已失效".into()),
-            ),
-            Ok(None),
-        );
-        assert_eq!(
-            claim_or_forward(
-                || Ok(false),
-                || Ok(None::<()>),
-                || None,
-                |_| panic!("不转发残缺通知"),
-            ),
-            Ok(None)
-        );
-        assert_eq!(
-            claim_or_forward(
-                || Ok(true),
-                || -> Result<Option<()>, String> { panic!("退出中不能重新声明") },
-                || panic!("退出中不解析唤起"),
-                |_| panic!("退出中不转发"),
-            ),
-            Ok(None)
-        );
-        assert_eq!(
-            claim_or_forward(
-                || Ok(false),
-                || Ok(Some(())),
-                || panic!("首次启动不需要转发"),
-                |_| panic!("首次启动不需要转发"),
-            ),
-            Ok(Some(()))
-        );
     }
 
     #[test]
@@ -1844,102 +1393,26 @@ mod tests {
             .contains("截图服务更新主程序路径失败"));
     }
 
-    #[cfg(windows)]
-    fn exit_status(code: i32) -> std::process::ExitStatus {
-        use std::os::windows::process::ExitStatusExt;
-        std::process::ExitStatus::from_raw(code as u32)
-    }
-
-    #[cfg(unix)]
-    fn exit_status(code: i32) -> std::process::ExitStatus {
-        use std::os::unix::process::ExitStatusExt;
-        std::process::ExitStatus::from_raw(code << 8)
-    }
-
     #[test]
-    fn refuses_invalid_truncated_or_failed_worker_capability_probes() {
-        use jchtools_file_core::process::CapturedOutput;
-        let valid = r#"{"shared_xberg_protocol":3,"background_service_protocol":2}"#;
-        for (code, truncated, stdout, compatible) in [
-            (0, false, valid, true),
-            (1, false, valid, false),
-            (0, true, valid, false),
-            (0, false, "{", false),
-            (0, false, r#"{"shared_xberg_protocol":3}"#, false),
-            (
-                0,
-                false,
-                r#"{"shared_xberg_protocol":2,"background_service_protocol":2}"#,
-                false,
-            ),
-            (
-                0,
-                false,
-                r#"{"shared_xberg_protocol":3,"background_service_protocol":1}"#,
-                false,
-            ),
-        ] {
-            let output = CapturedOutput {
-                status: exit_status(code),
-                stdout: stdout.as_bytes().to_vec(),
-                stderr: Vec::new(),
-                stdout_truncated: truncated,
-                stderr_truncated: false,
-            };
-            match validate_snap_capabilities(&output, "test") {
-                Ok(()) => assert!(compatible),
-                Err(error) => assert!(!compatible && error.contains("不会启动旧版独占引擎")),
-            }
-        }
-    }
-
-    #[test]
-    fn startup_wait_reports_early_exit_or_no_response_instead_of_claiming_ready() {
-        let lost_pipe = || Err("尚未响应".into());
-        for (stderr, expected) in [
-            ("  缺少运行组件\n", "截图服务启动失败：缺少运行组件"),
-            ("", "退出码"),
-        ] {
-            let error = wait_for_snap_service(
-                |_| {},
-                lost_pipe,
-                |_| panic!("未连接不能交接"),
-                || Ok(Some((exit_status(27), stderr.into()))),
-            )
-            .unwrap_err();
-            assert!(error.contains(expected));
-        }
-
+    fn screenshot_observation_reports_no_response_or_attachment_failure() {
         let attempts = Cell::new(0);
         let error = wait_for_snap_service(
             |interval| {
                 assert_eq!(interval, Duration::from_millis(150));
                 attempts.set(attempts.get() + 1);
             },
-            lost_pipe,
+            || Err("尚未响应".into()),
             |_| panic!("未连接不能交接"),
-            || Ok(None),
         )
         .unwrap_err();
         assert_eq!(attempts.get(), 30);
         assert!(error.contains("未响应") && error.contains("点击重连"));
 
-        let error = wait_for_snap_service(
-            |_| {},
-            lost_pipe,
-            |_| panic!("未连接不能交接"),
-            || Err(std::io::Error::other("不可读")),
-        )
-        .unwrap_err();
-        assert!(error.contains("服务状态不可读"));
-
-        let ping = json!({"ok":true});
         assert_eq!(
             wait_for_snap_service(
                 |_| {},
-                || Ok(ping.clone()),
+                || Ok(json!({"ok":true})),
                 |_| Err("交接失败".into()),
-                || panic!("已响应，无需读退出状态"),
             )
             .unwrap_err(),
             "交接失败"

@@ -3,8 +3,9 @@ use super::task_flow::FileTaskLaunch;
 use jchtools_file_core::control::ArchiveCount;
 use jchtools_foundation::tool_catalog::tools;
 use super::ui_pump::PumpView;
+use super::ui_state::jobs::{self, Callback, Observers, Phase, Scope};
 use super::{
-    changed, confirm_md_override, extract_confirm_text, extract_engine, gui_activity_in_flight,
+    changed, confirm_md_override, extract_confirm_text, extract_engine,
     hint_for, invalid_number_error, invalidate_idle_directory, log_panel_text, mpsc,
     parse_capacity, patch_plan_row, patch_rule_row, pointer_position, refresh, registry,
     request_fail_page, reset_tool_list, retain_invalid_number, show_error,
@@ -764,20 +765,66 @@ fn wire_sync_with(
     }
 }
 
-fn cancel_before_close(state: &RefCell<State>, gui_active: impl FnOnce() -> bool) -> bool {
+type CloseApproval = RefCell<Vec<(usize, &'static str)>>;
+
+enum WindowClose {
+    WaitForSave,
+    Confirm(Vec<(usize, &'static str)>),
+    Idle,
+}
+
+fn close_observers() -> Observers {
     #[cfg(windows)]
-    super::app_exit::cancel_foreground_callbacks();
-    state.borrow_mut().close_after = true;
-    let state = state.borrow();
-    state.codeagent_sharing.stop_trial();
-    // 工具与组件初始化可以并行；只要任一阶段仍活跃，就等安全操作结束。
-    let wait_for_completion = state.control.is_some()
-        || state.convert_cancel.is_some()
-        || state.convert_init_cancel.is_some()
-        || state.snap_init_cancel.is_some()
-        || gui_active();
-    state.cancel_all_running();
-    wait_for_completion
+    { super::app_exit::observers() }
+    #[cfg(not(windows))]
+    { Observers::default() }
+}
+
+fn window_close(ui: &AppWindow, state: &State) -> WindowClose {
+    let mut pending = Vec::new();
+    for job in jobs::capture(Some(ui), state, close_observers()) {
+        if job.holds_window_confirmation() {
+            return WindowClose::WaitForSave;
+        }
+        if job.affects(Scope::Window) {
+            pending.push(job.confirmation_key());
+        }
+    }
+    if pending.is_empty() { WindowClose::Idle } else { WindowClose::Confirm(pending) }
+}
+
+fn show_file_server_pending(ui: &AppWindow) {
+    ui.set_notice_text("文件服务器正在提交发布配置；请等待本次结果，再关闭窗口。".into());
+}
+
+pub(super) fn stop_window_job(ui: Option<&AppWindow>, state: &RefCell<State>, job: Callback) {
+    match job {
+        Callback::ExtractCount => cancel_extract_count(&mut state.borrow_mut()),
+        Callback::Trial => { state.borrow().codeagent_sharing.stop_trial(); }
+        Callback::Meeting | Callback::Clipboard => {
+            #[cfg(windows)]
+            super::app_exit::stop_observer(job);
+        }
+        Callback::ProxyTest => {
+            #[cfg(windows)]
+            if let Some(ui) = ui {
+                super::proxy_management::stop_for_exit(ui);
+            }
+        }
+        Callback::VisualTransfer => {
+            #[cfg(windows)]
+            if let Some(ui) = ui {
+                ui.invoke_visual_transfer_stop();
+            }
+        }
+        Callback::Migration => unreachable!("普通关窗不停止启动迁移"),
+    }
+}
+
+fn stop_for_window_close(ui: Option<&AppWindow>, state: &RefCell<State>) {
+    jobs::request_stop(ui, state, close_observers(), Scope::Window, |job| {
+        stop_window_job(ui, state, job);
+    });
 }
 
 /// 确认后先执行控制器门禁和状态变更，仅将运行请求交给宿主。
@@ -785,6 +832,7 @@ fn handle_confirmed(
     ui: &AppWindow,
     state: &Rc<RefCell<State>>,
     host: &impl LifecycleHost,
+    close_approval: &CloseApproval,
     kind: i32,
 ) {
     match kind {
@@ -802,19 +850,33 @@ fn handle_confirmed(
         return;
     }
     match kind {
-        3 => {
-            ui.set_status("取消任务中，完成当前安全操作后关闭".into());
-            #[cfg(windows)]
-            if super::app_exit::start_window_close(ui) {
-                return;
-            }
-            if cancel_before_close(state, || gui_activity_in_flight(ui)) {
-                ui.set_close_draining(true);
-                #[cfg(windows)]
-                if ui.get_visual_transfer_active() {
-                    ui.invoke_visual_transfer_stop();
+        3 if ui.get_close_confirming() => {
+            let approved = close_approval.take();
+            let wait = match window_close(ui, &state.borrow()) {
+                WindowClose::WaitForSave => {
+                    show_file_server_pending(ui);
+                    return;
                 }
-            } else {
+                WindowClose::Confirm(pending) => {
+                    if pending.iter().any(|job| !approved.contains(job)) {
+                        ui.set_notice_text("确认期间出现新的任务；未停止任何任务，请重新关闭窗口。".into());
+                        return;
+                    }
+                    true
+                }
+                WindowClose::Idle => false,
+            };
+            if wait {
+                ui.set_status("取消任务中，完成当前安全操作后关闭".into());
+                #[cfg(windows)]
+                if super::app_exit::start_window_close(ui) {
+                    return;
+                }
+                state.borrow_mut().close_after = true;
+                ui.set_close_draining(true);
+            }
+            stop_for_window_close(Some(ui), state);
+            if !wait {
                 host.exit_loop();
             }
         }
@@ -841,45 +903,36 @@ fn handle_window_close(
     ui: Option<&AppWindow>,
     state: &RefCell<State>,
     paused_for_exit: bool,
+    close_approval: &CloseApproval,
     exit_loop: impl FnOnce(),
 ) -> slint::CloseRequestResponse {
     if let Some(ui) = ui {
-        if paused_for_exit || state.borrow().close_after {
+        if paused_for_exit || ui.get_close_confirming() || state.borrow().close_after {
             return slint::CloseRequestResponse::KeepWindowShown;
         }
-        #[cfg(windows)]
-        if ui.get_file_server_view().pending {
-            ui.set_notice_text("文件服务器正在提交发布配置；请等待本次结果，再关闭窗口。".into());
-            return slint::CloseRequestResponse::KeepWindowShown;
-        }
-        #[cfg(windows)]
-        let labels = super::app_exit::window_labels(ui).unwrap_or_default();
-        #[cfg(not(windows))]
-        let labels: Vec<&str> = Vec::new();
-        let plan_writing = {
-            let state = state.borrow();
-            state.pending_selection != 0 || state.plan_recompute_inflight != 0
-        };
-        if !labels.is_empty() || gui_activity_in_flight(ui) || plan_writing {
-            let pending = if labels.is_empty() { String::new() } else { format!("正在进行：{}。\n\n", labels.join("、")) };
-            ui.set_close_confirm_text(format!("{pending}确认后会请求取消可停止的任务，并等待已提交的保存和当前安全操作结束，再关闭窗口。已完成的操作不会自动回滚；独立后台服务不受影响。").into());
-            ui.set_close_confirming(true);
-            return slint::CloseRequestResponse::KeepWindowShown;
+        match window_close(ui, &state.borrow()) {
+            WindowClose::WaitForSave => {
+                show_file_server_pending(ui);
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            WindowClose::Confirm(pending) => {
+                let mut labels = Vec::new();
+                for &(_, label) in &pending {
+                    jobs::push_label(&mut labels, label);
+                }
+                ui.set_close_confirm_text(format!("正在进行：{}。\n\n确认后会请求取消可停止的任务，并等待已提交的保存和当前安全操作结束，再关闭窗口。已完成的操作不会自动回滚；独立后台服务不受影响。", labels.join("、")).into());
+                close_approval.replace(pending);
+                ui.set_close_confirming(true);
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            WindowClose::Idle => {}
         }
     }
-    cancel_for_exit(state);
+    stop_for_window_close(ui, state);
     exit_loop();
     slint::CloseRequestResponse::HideWindow
 }
 
-fn cancel_for_exit(state: &RefCell<State>) {
-    #[cfg(windows)]
-    super::app_exit::cancel_foreground_callbacks();
-    let mut state = state.borrow_mut();
-    cancel_extract_count(&mut state);
-    state.codeagent_sharing.stop_trial();
-    state.cancel_all_running();
-}
 
 fn toggle_pause(state: &State) -> Option<bool> {
     // Git 和转换不接入暂停检查点，不得冻结展示。
@@ -917,17 +970,8 @@ fn cancel_task(ui: &impl PumpView, state: &State, global: bool) {
     {
         return;
     }
-    let accepted = if state.runtime == RuntimeMode::MarkdownConverter {
-        state
-            .convert_cancel
-            .as_ref()
-            .is_some_and(|cancel| !cancel.swap(true, Ordering::AcqRel))
-    } else {
-        state
-            .control
-            .as_deref()
-            .is_some_and(super::Control::request_cancel)
-    };
+    let accepted = jobs::runtime(Some(ui), Some(state))
+        .is_some_and(|job| matches!(job.phase, Phase::Cancelable(cancel) if cancel.signal()));
     if accepted {
         ui.set_status("正在取消；当前操作完成后停止，不会继续后续操作".into());
     }
@@ -1256,15 +1300,17 @@ fn wire_task_lifecycle_with(
     state: &Rc<RefCell<State>>,
     selection_writer: mpsc::Sender<(PathBuf, i64, bool)>,
     host: impl LifecycleHost + 'static,
-) {
+) -> Rc<CloseApproval> {
     let host = Rc::new(host);
+    let close_approval = Rc::new(CloseApproval::default());
     {
         let weak = ui.as_weak();
         let state = state.clone();
         let host = host.clone();
+        let close_approval = close_approval.clone();
         ui.on_confirmed(move |kind| {
             if let Some(ui) = weak.upgrade() {
-                handle_confirmed(&ui, &state, host.as_ref(), kind);
+                handle_confirmed(&ui, &state, host.as_ref(), &close_approval, kind);
             }
         });
     }
@@ -1394,12 +1440,14 @@ fn wire_task_lifecycle_with(
     {
         let state = state.clone();
         let weak = ui.as_weak();
+        let close_approval = close_approval.clone();
         ui.window().on_close_requested(move || {
-            handle_window_close(weak.upgrade().as_ref(), &state, host.paused(), || {
+            handle_window_close(weak.upgrade().as_ref(), &state, host.paused(), &close_approval, || {
                 host.exit_loop()
             })
         });
     }
+    close_approval
 }
 
 #[cfg(test)]
@@ -1496,10 +1544,18 @@ mod tests {
         state: &Rc<RefCell<State>>,
         effects: &MemoryLifecycle,
     ) -> (AppWindow, mpsc::Receiver<(PathBuf, i64, bool)>) {
+        let (ui, pending, _) = lifecycle_model_with_close(state, effects);
+        (ui, pending)
+    }
+
+    fn lifecycle_model_with_close(
+        state: &Rc<RefCell<State>>,
+        effects: &MemoryLifecycle,
+    ) -> (AppWindow, mpsc::Receiver<(PathBuf, i64, bool)>, Rc<CloseApproval>) {
         let ui = model();
         let (writer, pending) = mpsc::channel();
-        wire_task_lifecycle_with(&ui, state, writer, effects.clone());
-        (ui, pending)
+        let approval = wire_task_lifecycle_with(&ui, state, writer, effects.clone());
+        (ui, pending, approval)
     }
 
     #[test]
@@ -1960,7 +2016,7 @@ mod tests {
     fn window_close_confirms_before_cancelling_visual_transfer() {
         let state = Rc::new(RefCell::new(initial_state()));
         let host = MemoryLifecycle::default();
-        let (ui, _pending) = lifecycle_model(&state, &host);
+        let (ui, _pending, approval) = lifecycle_model_with_close(&state, &host);
         let cancellation = Arc::new(jchtools_visual_transfer::Cancellation::new());
         let stop = Arc::clone(&cancellation);
         ui.on_visual_transfer_stop(move || {
@@ -1968,7 +2024,7 @@ mod tests {
         });
         ui.set_visual_transfer_active(true);
         assert!(matches!(
-            handle_window_close(Some(&ui), &state, false, || host.exit_loop()),
+            handle_window_close(Some(&ui), &state, false, &approval, || host.exit_loop()),
             slint::CloseRequestResponse::KeepWindowShown
         ));
         assert!(ui.get_close_confirming());
@@ -1980,11 +2036,54 @@ mod tests {
         assert_eq!(host.0.exits.get(), 0);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn window_confirmation_rechecks_new_work_before_signalling_cancellation() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let host = MemoryLifecycle::default();
+        let (ui, _pending, approval) = lifecycle_model_with_close(&state, &host);
+        let engine = Arc::new(Control::default());
+        state.borrow_mut().control = Some(engine.clone());
+        let close = || handle_window_close(Some(&ui), &state, false, &approval, || host.exit_loop());
+        assert!(matches!(close(), slint::CloseRequestResponse::KeepWindowShown));
+        assert!(ui.get_close_confirm_text().contains("目录整理"));
+
+        let meeting = ui.global::<jchtools_ui::Meeting<'_>>();
+        meeting.set_pending(true);
+        ui.invoke_confirmed(3);
+        assert!(!engine.is_cancelled() && !state.borrow().close_after);
+        assert!(ui.get_notice_text().contains("新的任务"));
+        ui.set_close_confirming(false);
+
+        close();
+        let mut publication = ui.get_file_server_view();
+        publication.pending = true;
+        ui.set_file_server_view(publication.clone());
+        ui.invoke_confirmed(3);
+        assert!(!engine.is_cancelled() && !state.borrow().close_after);
+        assert!(ui.get_notice_text().contains("文件服务器正在提交发布配置"));
+        ui.set_close_confirming(false);
+        assert!(matches!(close(), slint::CloseRequestResponse::KeepWindowShown));
+        assert!(!ui.get_close_confirming());
+
+        publication.pending = false;
+        ui.set_file_server_view(publication);
+        close();
+        assert!(ui.get_close_confirm_text().contains("会议预约前台操作"));
+        ui.invoke_confirmed(3);
+        assert!(engine.is_cancelled() && state.borrow().close_after);
+        state.borrow_mut().control = None;
+        assert!(!super::super::ui_state::take_close_after_if_idle(&ui, &state));
+        meeting.set_pending(false);
+        assert!(super::super::ui_state::take_close_after_if_idle(&ui, &state));
+        assert_eq!(host.0.exits.get(), 0, "未收到安全终态时不能直接退出");
+    }
+
     #[test]
     fn lifecycle_reports_safe_pause_cancel_and_window_close_conditions() {
         let state = Rc::new(RefCell::new(initial_state()));
         let host = MemoryLifecycle::default();
-        let (ui, _pending) = lifecycle_model(&state, &host);
+        let (ui, _pending, approval) = lifecycle_model_with_close(&state, &host);
         let control = Arc::new(Control::default());
         state.borrow_mut().control = Some(control.clone());
         state.borrow_mut().runtime = RuntimeMode::Git;
@@ -2002,12 +2101,12 @@ mod tests {
         ui.set_convert_initializing(true);
         ui.set_acknowledge(true);
         assert!(matches!(
-            handle_window_close(Some(&ui), &state, true, || unreachable!()),
+            handle_window_close(Some(&ui), &state, true, &approval, || unreachable!()),
             slint::CloseRequestResponse::KeepWindowShown
         ));
         assert_eq!(ui.get_confirm_kind(), 0);
         assert!(matches!(
-            handle_window_close(Some(&ui), &state, false, || unreachable!()),
+            handle_window_close(Some(&ui), &state, false, &approval, || unreachable!()),
             slint::CloseRequestResponse::KeepWindowShown
         ));
         assert!(ui.get_close_confirming());
@@ -2027,7 +2126,7 @@ mod tests {
         ui.set_convert_initializing(false);
         let exited = Cell::new(false);
         assert!(matches!(
-            handle_window_close(Some(&ui), &state, false, || exited.set(true)),
+            handle_window_close(Some(&ui), &state, false, &approval, || exited.set(true)),
             slint::CloseRequestResponse::KeepWindowShown
         ));
         assert!(!exited.get());
@@ -2544,15 +2643,22 @@ mod tests {
         state.convert_init_cancel = Some(initialization.clone());
         state.snap_init_cancel = Some(snap.clone());
         let state = RefCell::new(state);
-        assert!(cancel_before_close(&state, || false));
-        assert!(state.borrow().close_after);
+        let ui = MemoryView::default();
+        state.borrow_mut().close_after = true;
+        stop_for_window_close(None, &state);
+        assert!(!super::super::ui_state::take_close_after_if_idle(&ui, &state));
         assert!(control.is_cancelled());
         assert!([conversion, initialization, snap]
             .iter()
             .all(|flag| flag.load(Ordering::Acquire)));
-        let idle = RefCell::new(initial_state());
-        assert!(cancel_before_close(&idle, || true));
-        assert!(!cancel_before_close(&idle, || false));
+        {
+            let mut state = state.borrow_mut();
+            state.control = None;
+            state.convert_cancel = None;
+            state.convert_init_cancel = None;
+            state.snap_init_cancel = None;
+        }
+        assert!(super::super::ui_state::take_close_after_if_idle(&ui, &state));
     }
 
     #[test]
@@ -2600,7 +2706,7 @@ mod tests {
         let running = Arc::new(Control::default());
         state.borrow_mut().control = Some(running.clone());
         let exited = Cell::new(false);
-        let result = handle_window_close(None, &state, true, || {
+        let result = handle_window_close(None, &state, true, &CloseApproval::default(), || {
             assert!(running.is_cancelled(), "事件循环退出前必须通知运行中的任务");
             exited.set(true);
         });

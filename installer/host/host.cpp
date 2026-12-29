@@ -141,6 +141,7 @@ struct Wizard {
     std::thread worker;
     HFONT headingFont = nullptr;
     bool receipt = false;
+    bool backgroundSubmitted = false;
 };
 
 void updateFont(HWND window, Wizard& wizard) {
@@ -177,7 +178,9 @@ void renderPage(HWND window, const Wizard& wizard) {
     SetDlgItemTextW(window, ID_HEADING, selection ? L"安装选项" : confirm ? L"准备安装" : running ? L"正在安装" : L"安装完成");
     SetDlgItemTextW(window, ID_COPY, selection ? L"选择秒启工具箱的安装位置和快捷方式。" : confirm ?
         L"安装会自动关闭旧主窗口并结束后台。正在进行的工作可能中断，请保存后点击「安装」。" : running ?
-        L"正在部署并校验程序文件，请稍候。" : L"秒启工具箱已安装，可以从开始菜单打开。" );
+        L"正在部署并校验程序文件，请稍候。" : wizard.backgroundSubmitted ?
+        L"已发起后台启动。可以从开始菜单打开主窗口。" :
+        L"未启动后台。可以从开始菜单打开主窗口。");
     SetDlgItemTextW(window, IDOK, selection ? L"下一步(&N)" : confirm ? L"安装(&I)" : finished ? L"完成(&F)" : L"安装中");
     if (!running) {
         SendMessageW(window, DM_SETDEFID, IDOK, 0);
@@ -227,7 +230,8 @@ INT_PTR CALLBACK wizardProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             closeWizard(window, *wizard, Outcome::diskFull);
             break;
         case Outcome::completed:
-            if (wizard->result.canLaunch) launchBackground(wizard->options, wizard->result.executable);
+            wizard->backgroundSubmitted = wizard->result.canLaunch &&
+                launchBackground(wizard->options, wizard->result.executable);
             wizard->page = Page::finished;
             renderPage(window, *wizard);
             break;
