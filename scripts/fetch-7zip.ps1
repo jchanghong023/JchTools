@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$Version,
-    [string]$Destination = (Join-Path $PSScriptRoot '..\resources\7zip')
+    [string]$Destination = (Join-Path $PSScriptRoot '..\resources\7zip'),
+    [object]$GhReleases
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -17,11 +18,14 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $cache = Join-Path $repo ".tmp\7zip-$Version"
 $Destination = Resolve-WindowsBuildPath $Destination
 New-Item -ItemType Directory -Force -Path $cache,$Destination | Out-Null
-$headers = @{ 'User-Agent'='JchTools-Builder'; 'Accept'='application/vnd.github+json' }
-if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
-$releaseUrl = "https://api.github.com/repos/ip7z/7zip/releases/tags/$Version"
 Write-Host "Reading official 7-Zip release $Version..."
-$release = Invoke-JchHttpsDownload -Uri $releaseUrl -Headers $headers
+$release = if ($null -ne $GhReleases) {
+    $GhReleases.sevenZip
+} else {
+    $headers = @{ 'User-Agent'='JchTools-Builder'; 'Accept'='application/vnd.github+json' }
+    if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
+    Invoke-JchHttpsDownload -Uri "https://api.github.com/repos/ip7z/7zip/releases/tags/$Version" -Headers $headers
+}
 if ($release.tag_name -cne $Version -or $release.draft -ne $false -or $release.prerelease -ne $false) {
     throw "7-Zip 正式发布身份不符：$Version"
 }

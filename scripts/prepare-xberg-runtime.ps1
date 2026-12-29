@@ -5,7 +5,8 @@ param(
     [switch]$Offline,
     [switch]$ValidateOnly,
     [switch]$FreshDestination,
-    [string]$CacheDirectory
+    [string]$CacheDirectory,
+    [object]$GhReleases
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -315,6 +316,8 @@ try {
     if ($Offline) {
         if (-not (Test-Path -LiteralPath $cacheLock -PathType Leaf)) {throw '离线组装需要先联网获取正式发布元数据与已校验基础资产；不能离线解析 latest。'}
         Write-Host '离线组装复用已有 Xberg 锁，不声称它仍是最新版本。'
+    } elseif ($null -ne $GhReleases) {
+        [IO.File]::WriteAllText($selectedRelease, ($GhReleases.xberg | ConvertTo-Json -Depth 32), [Text.UTF8Encoding]::new($false))
     } else {
         $headers = @{'User-Agent'='JchTools-release-builder';'Accept'='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
         if ($env:GITHUB_TOKEN) {$headers['Authorization'] = "Bearer $env:GITHUB_TOKEN"}

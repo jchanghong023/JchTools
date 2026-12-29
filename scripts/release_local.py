@@ -43,7 +43,8 @@ def child_environment(*, keep: frozenset[str] = NO_SECRETS) -> dict[str, str]:
     return {key: os.environ[key] for key in os.environ if key.upper() not in excluded}
 
 
-def invoke_package(destination: Path, options: list[str], *, debug: bool = False) -> None:
+def invoke_package(destination: Path, options: list[str], *, debug: bool = False,
+                   gh_metadata: bytes | None = None) -> None:
     # CNB 打包可用独立的依赖查询授权；GitHub 正式打包不可继承发布凭据。
     github = any(option.casefold() == "-githubofficial" for option in options)
     environment = child_environment(keep=NO_SECRETS if github else DEPENDENCY_AUTH)
@@ -58,6 +59,7 @@ def invoke_package(destination: Path, options: list[str], *, debug: bool = False
          *options, "-DestinationRoot", str(destination)],
         cwd=ROOT,
         env=environment,
+        input=gh_metadata,
         check=True,
     )
 

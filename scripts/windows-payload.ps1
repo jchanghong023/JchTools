@@ -122,7 +122,7 @@ function Assert-PayloadBytes([string]$Path, [long]$Size, [string]$Sha256) {
 function New-WindowsPayload {
     param(
         [string]$Root, [string]$Workspace, [string]$Target, [System.Collections.IDictionary]$Toolchain,
-        [switch]$Offline, [switch]$DebugBuild, [switch]$Official, [string]$VerifyCnbGroup,
+        [switch]$Offline, [switch]$DebugBuild, [switch]$Official, [string]$VerifyCnbGroup, [object]$GhReleases,
         [string]$ExpectedVersion, [scriptblock]$Step = {param($name) Write-Host "组装阶段：$name"}
     )
     $configuration = if ($DebugBuild) {'Debug'} else {'Release'}
@@ -140,10 +140,10 @@ function New-WindowsPayload {
     Write-Host "构建配置：$configuration；界面模式：$uiMode；perf-tracing：$([bool]$DebugBuild)"
 
     & $Step 'assets'
-    if (-not $Offline) {& (Join-Path $PSScriptRoot 'fetch-7zip.ps1')}
+    if (-not $Offline) {& (Join-Path $PSScriptRoot 'fetch-7zip.ps1') -GhReleases $GhReleases}
     & $Step 'xberg-base'
     $runtime = Join-Path $folder 'xberg'
-    & (Join-Path $PSScriptRoot 'prepare-xberg-runtime.ps1') -Destination $runtime -Offline:$Offline -FreshDestination
+    & (Join-Path $PSScriptRoot 'prepare-xberg-runtime.ps1') -Destination $runtime -Offline:$Offline -FreshDestination -GhReleases $GhReleases
     # 上游元数据查询已结束，不把下载凭据传给 Cargo、构建脚本或安装器编译器。
     if ($Official) { $env:GITHUB_TOKEN = $null }
 

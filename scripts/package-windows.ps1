@@ -160,12 +160,18 @@ try {
         $sourceCommit = Get-OfficialSource -RepositoryRoot $root -ExpectedCommit $ExpectedCommit
         $releaseId = if ($GithubOfficial) {$GithubReleaseId} else {[guid]::NewGuid().ToString('N')}
     }
+    $ghReleases = $null
+    if ($GithubOfficial) {
+        if (-not [Console]::IsInputRedirected) {throw 'GitHub 正式构建必须由发布入口通过 gh 在线查询依赖。'}
+        $ghReleases = [Console]::In.ReadToEnd() | ConvertFrom-Json
+        if (-not $ghReleases.sevenZip -or -not $ghReleases.xberg) {throw '缺少 gh 查询的 7-Zip 或 Xberg 发布信息。'}
+    }
     $inno = New-PinnedInnoCompiler -RepositoryRoot $root -Workspace $workspace -Offline:$Offline
     if ($Offline) {$env:RUSTUP_AUTO_INSTALL = '0'}
     $toolchain = Get-WindowsBuildTools -InnoCompiler $inno
     $payload = New-WindowsPayload -Root $root -Workspace $workspace -Target $WindowsBuildTarget -Toolchain $toolchain `
         -Offline:$Offline -DebugBuild:$debugBuild -Official:$formal -VerifyCnbGroup $VerifyCnbGroup -ExpectedVersion $ExpectedVersion `
-        -Step {param($name) Start-PackageStep $name}
+        -GhReleases $ghReleases -Step {param($name) Start-PackageStep $name}
 } finally {
     $env:RUSTUP_AUTO_INSTALL = $previousAutoInstall
     Pop-Location

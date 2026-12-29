@@ -1,6 +1,8 @@
 ﻿#requires -Version 5.1
 . (Join-Path $PSScriptRoot 'windows-download.ps1')
-function Get-Windows7ZipVersion {'26.06'}
+function Get-Windows7ZipVersion {
+    (Get-Content -LiteralPath (Join-Path $PSScriptRoot '7zip.version') -Raw -Encoding ASCII).Trim()
+}
 
 $WindowsBuildTarget = 'x86_64-pc-windows-msvc'
 
