@@ -295,10 +295,14 @@ def _check_installer_delivery(worker: str) -> None:
 
 
 def _check_delivery_names() -> None:
-    for rel in ("scripts/package-windows.ps1", ".github/workflows/check.yml", ".github/workflows/release.yml"):
+    names = {
+        "scripts/package-windows.ps1": "秒启工具箱-安装版-x64-$suffix.exe",
+        ".github/workflows/check.yml": "秒启工具箱-安装版-x64-${{ steps.package.outputs.suffix }}.exe",
+        "scripts/release_record.py": 'INSTALLER_PREFIX = "秒启工具箱-安装版-x64-"',
+        "scripts/publish-github.py": "{INSTALLER_PREFIX}{suffix}.exe",
+    }
+    for rel, name in names.items():
         source = read_text(ROOT / rel)
-        suffix = "${{ steps.package.outputs.suffix }}" if rel.endswith("check.yml") else "$suffix"
-        name = f"秒启工具箱-安装版-x64-{suffix}.exe"
         if name not in source:
             detail = f"{rel} 没有引用交付文件 {name}"
             raise AssertionError(detail)

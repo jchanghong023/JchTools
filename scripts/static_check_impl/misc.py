@@ -39,10 +39,18 @@ def scope_and_delivery() -> str:
         "resources/markdown-assets.json",
         "resources/snap-ocr-assets.json",
         ".github/workflows/check.yml",
-        ".github/workflows/release.yml",
+        "scripts/publish-github.py",
+        "scripts/publish-cnb.py",
+        "scripts/release_local.py",
+        "scripts/release_github.py",
+        "scripts/release_record.py",
+        "scripts/release_evidence.py",
     ]
     if missing := [path for path in required if not (ROOT / path).is_file()]:
         detail = f"交付输入、入口或工作流缺失：{missing}"
+        raise AssertionError(detail)
+    if (ROOT / ".github/workflows/release.yml").exists():
+        detail = "GitHub 正式发布仅允许本机直传，不保留旧的正式发布工作流"
         raise AssertionError(detail)
     for path in sorted(product_sources(ROOT)):
         text = read_text(path)
