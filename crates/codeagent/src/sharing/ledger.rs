@@ -35,8 +35,18 @@ impl From<rusqlite::Error> for StorageError {
 
 type Stored<T> = Result<T, StorageError>;
 
+type Metrics = HashMap<Uuid, [Metric; 3]>;
+
+struct CachedMetrics {
+    day: i32,
+    data_version: i64,
+    values: Metrics,
+}
+
 pub(super) struct Ledger {
     db: Mutex<Connection>,
+    // 仅在持有数据库锁时访问，指标写入与缓存失效对读取方原子可见。
+    metrics: Mutex<Option<CachedMetrics>>,
     since: String,
     /// 尚未被成功写入覆盖的共享写入目标（尝试或节点），仅用于提示统计可能不完整。
     center_failed: Mutex<HashSet<Uuid>>,
@@ -103,6 +113,7 @@ impl Ledger {
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
+            metrics: Mutex::new(None),
             since,
             center_failed: Mutex::new(HashSet::new()),
             local_failed: Mutex::new(HashMap::new()),
@@ -147,6 +158,7 @@ impl Ledger {
                 )?;
             }
             tx.commit()?;
+            *shared(&self.metrics) = None;
             Ok(true)
         })?;
         Ok(())
@@ -183,6 +195,8 @@ impl Ledger {
                 ],
             )?;
             if changed != 0 {
+                // 已结束的尝试补到输出量后，生成速度才可计算。
+                *shared(&self.metrics) = None;
                 return Ok(true);
             }
             if db.query_row(
@@ -272,6 +286,9 @@ impl Ledger {
                  WHERE id = ?1 AND node = ?2 AND completed = 0",
                 params![bytes(&attempt), bytes(&id), succeeded, first_ms, speed_ms],
             )?;
+            if changed != 0 {
+                *shared(&self.metrics) = None;
+            }
             // 未命中说明该尝试从未写入成功，先前记录的失败标记不得被清除。
             Ok(changed != 0)
         })?;
@@ -299,8 +316,16 @@ impl Ledger {
         })
     }
 
-    pub(super) fn metrics(&self, today: i32) -> Result<HashMap<Uuid, [Metric; 3]>, String> {
+    pub(super) fn metrics(&self, today: i32) -> Result<Metrics, String> {
         self.run("读取性能", |db| {
+            // 同一连接的 data_version 反映其他连接的提交；在聚合前取值，避免旧结果标上新版本。
+            let data_version = db.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+            let mut cache = shared(&self.metrics);
+            if let Some(entry) = cache.as_ref() {
+                if entry.day == today && entry.data_version == data_version {
+                    return Ok(entry.values.clone());
+                }
+            }
             let tx = db.transaction()?;
             let mut result = HashMap::new();
             {
@@ -335,6 +360,11 @@ impl Ledger {
                 }
             }
             tx.commit()?;
+            *cache = Some(CachedMetrics {
+                day: today,
+                data_version,
+                values: result.clone(),
+            });
             Ok(result)
         })
     }
@@ -345,7 +375,7 @@ impl Ledger {
         day: i32,
         tokens: Option<Totals>,
     ) -> Result<(), String> {
-        self.local_write(attempt, day, "结算本机共享用量", |db| {
+        self.local_write(attempt, day, tokens.is_some(), |db| {
             let tx = db.transaction()?;
             if let Some(tokens) = tokens {
                 let pending_day = tx
@@ -380,10 +410,14 @@ impl Ledger {
         })
     }
 
-    pub(super) fn today(&self, day: i32) -> Result<(u64, bool), String> {
-        let failed = shared(&self.local_failed)
+    pub(super) fn local_write_failed(&self, day: i32) -> bool {
+        shared(&self.local_failed)
             .values()
-            .any(|failed| *failed == day);
+            .any(|failed| *failed == day)
+    }
+
+    pub(super) fn today(&self, day: i32) -> Result<(u64, bool), String> {
+        let failed = self.local_write_failed(day);
         self.run("读取本机共享用量", |db| {
             let (total, missing) = db
                 .query_row(
@@ -435,17 +469,19 @@ impl Ledger {
         &self,
         key: Uuid,
         day: i32,
-        action: &str,
+        settled: bool,
         f: impl FnOnce(&mut Connection) -> Stored<()>,
     ) -> Result<(), String> {
-        let result = self.run(action, f);
-        match &result {
-            Ok(()) => {
-                shared(&self.local_failed).remove(&key);
-            }
-            Err(_) => {
-                shared(&self.local_failed).insert(key, day);
-            }
+        let result = self.run("结算本机共享用量", f);
+        let mut failed = shared(&self.local_failed);
+        if result.is_err() {
+            failed.insert(key, day);
+            tracing::warn!(event = "codeagent_local_usage_failed", attempt = %key, day, settled,
+                "本机用量保存失败，有每日限额时暂停当日共享");
+        } else if settled && failed.remove(&key).is_some() {
+            let outstanding = failed.values().any(|other| *other == day);
+            tracing::info!(event = "codeagent_local_usage_recovered", attempt = %key, day, outstanding,
+                "本机用量补记成功，按当日剩余额度和未补记记录决定是否恢复共享");
         }
         result
     }

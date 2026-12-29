@@ -719,6 +719,7 @@ pub(super) fn download_response_body(
     })?;
     let mut buffer = vec![0_u8; 1024 * 1024];
     let mut current = 0_u64;
+    let mut last_percent = None;
     loop {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             tracing::info!(
@@ -774,7 +775,10 @@ pub(super) fn download_response_body(
                 .checked_div(expected_size)
                 .unwrap_or(100)
                 .min(100);
-            progress(format!("下载进度：{percent}%"));
+            if last_percent != Some(percent) {
+                last_percent = Some(percent);
+                progress(format!("下载进度：{percent}%"));
+            }
         } else {
             progress(format!("下载进度：{current} 字节"));
         }

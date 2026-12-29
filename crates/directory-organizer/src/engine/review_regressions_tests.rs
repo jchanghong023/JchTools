@@ -410,6 +410,27 @@ fn review_f18_prefixed_dotfiles_are_idempotent_after_successful_apply() {
     assert_eq!(again.summary.planned_delete, 0);
 }
 
+#[test]
+fn conflicting_tmp_dotfiles_survive_repeated_cleanup() {
+    let f = Fixture::new();
+    f.write("x/.tmp", b"left", 10);
+    f.write("y/.tmp", b"right", 20);
+    let config = Config {
+        clean_temp: true,
+        ..Config::default()
+    };
+    let first = f.plan(config.clone());
+    assert_eq!(first.summary.planned_move, 2);
+    assert_eq!(first.summary.planned_delete, 0);
+    assert_eq!(Fixture::apply(&first).summary.errors, 0);
+
+    let again = f.plan(config);
+    assert_eq!(again.summary.errors, 0);
+    assert_eq!(again.summary.scanned, 2);
+    assert_eq!(again.summary.planned_delete, 0);
+    assert_eq!(again.summary.planned_move, 0);
+}
+
 // 覆盖 S-06 / C-08：同一物理文件的两条临时硬链接都入删除计划时只计一份候选大小。
 #[test]
 fn review_f19_cleanup_hardlinks_candidate_bytes_count_once() {

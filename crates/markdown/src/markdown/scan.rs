@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -112,7 +112,6 @@ pub(super) fn scan_cancelable(
         }
     }
     let mut occupied = OccupiedIndex::default();
-    let mut media_occupied: BTreeMap<PathBuf, OccupiedIndex> = BTreeMap::new();
     let mut checked_output_parents = BTreeSet::from([output.clone()]);
     let mut plan = Plan {
         output_root: output.clone(),
@@ -144,6 +143,17 @@ pub(super) fn scan_cancelable(
                 .join(relative.parent().unwrap_or_else(|| Path::new("")))
                 .join(file_name)
         };
+        if reserved_dirs.contains(target.as_os_str()) {
+            plan.summary.failed += 1;
+            plan.scan_failures.push((
+                relative,
+                format!(
+                    "Markdown 目标是其他文件必需的输出目录：{}；请选择平铺输出或调整输入目录",
+                    target.display()
+                ),
+            ));
+            continue;
+        }
         let parent = target.parent().unwrap_or(&output);
         // T-09/S-04：先逐段检查已有输出父目录，之后才可查询结果或媒体占用。
         // 缓存本批已检查的父目录；P-08 不要求应对处理期间的外部替换。
@@ -189,13 +199,10 @@ pub(super) fn scan_cancelable(
         let media_dir = if is_media {
             String::new()
         } else {
-            let occupied_media = media_occupied.entry(parent.to_path_buf()).or_default();
             // S4-03/T-24：媒体目录分配失败是单文件问题（该文件的输出位置被
             // 链接占用或无法检查）——计入失败统计并继续其余文件；目录级全局
             // 错误（遍历期的 read_dir 等）不经过这里，仍保持整批中止。
-            match media_dir_name_reserved(parent, &target, occupied_media, |candidate| {
-                reserved_dirs.contains(candidate.as_os_str())
-            }) {
+            match media_dir_name_reserved(parent, &target, &mut reserved_dirs) {
                 Ok(name) => name,
                 Err(message) => {
                     plan.summary.failed += 1;

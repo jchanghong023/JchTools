@@ -56,10 +56,6 @@ impl<'a> Time<'a> {
         self.event.set(deadline);
     }
 
-    pub(super) fn activity(&self, now: Instant) {
-        self.event.set(now + EVENT_TIMEOUT);
-    }
-
     pub(super) fn io_fault(&self, err: &io::Error) -> Fault {
         self.check().err().unwrap_or_else(|| match err.kind() {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Fault::Timeout,

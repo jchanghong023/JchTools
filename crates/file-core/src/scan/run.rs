@@ -279,23 +279,196 @@ fn persist_scan_results(
             // 知道哪些 C-14 Move 未完成，故同时持久化这份边界清单。
             job.db.set("git_roots", &git_roots)?;
         }
-        let mut count = 0u64;
-        scan_emit(job, by_parent, enqueue, "", 1, &mut count)?;
+        scan_emit(job, by_parent, enqueue, "", 1)?;
+        job.context.control.checkpoint()?;
+        job.db.conn.execute_batch("COMMIT")?;
         Ok::<_, anyhow::Error>(())
     })();
-    match result {
-        Ok(()) => job.db.conn.execute_batch("COMMIT")?,
-        Err(error) => {
-            if job.db.conn.execute_batch("ROLLBACK").is_err() {
-                tracing::warn!(
-                    event = "task_transaction_cleanup_failed",
-                    stage = "scan_rollback",
-                    error_type = "database",
-                    "扫描失败后的事务回滚失败"
-                );
-            }
-            return Err(error);
+    // 提交失败也可能保留活动事务，必须在任务失败收尾写库前回滚。
+    if result.is_err() && !job.db.conn.is_autocommit() {
+        if let Err(error) = job.db.conn.execute_batch("ROLLBACK") {
+            tracing::warn!(
+                event = "task_transaction_cleanup_failed",
+                stage = "scan_rollback",
+                error_type = "database",
+                error_code = ?error.sqlite_error_code(),
+                "扫描失败后的事务回滚失败"
+            );
         }
     }
-    Ok(())
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::records::ScanKind;
+    use tracing_subscriber::prelude::*;
+
+    fn scan_job(temp: &tempfile::TempDir) -> Job {
+        let root = temp.path().join("data");
+        fs::create_dir(&root).unwrap();
+        Job {
+            root,
+            config: Config::default(),
+            context: crate::control::Context::default(),
+            db: crate::db::Database::create(&temp.path().join("state/tasks/probe")).unwrap(),
+            summary: crate::model::Summary::default(),
+        }
+    }
+
+    #[test]
+    fn mixed_rar_families_queue_the_missing_old_main_separately() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = scan_job(&temp);
+        for name in ["a.part1.rar", "a.part2.rar", "a.part2.r00"] {
+            fs::write(job.root.join(name), b"volume").unwrap();
+        }
+        scan(&mut job, true, &temp.path().join("state"), None).unwrap();
+        let mut statement = job
+            .db
+            .conn
+            .prepare("SELECT rel FROM archives ORDER BY rel")
+            .unwrap();
+        let queued = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(queued, ["a.part1.rar", "a.part2.r00"]);
+        assert_eq!(job.summary.errors, 0);
+    }
+
+    fn large_scan(job: &Job, last: &str) -> HashMap<String, Vec<ScanChild>> {
+        let archive = job.root.join("a.zip");
+        fs::write(&archive, b"archive").unwrap();
+        let snapshot = fsutil::snapshot(&archive).unwrap();
+        let file = |name: &str| ScanChild {
+            parent: String::new(),
+            name: name.into(),
+            kind: ScanKind::File {
+                normal: name.into(),
+                snapshot: snapshot.clone(),
+            },
+        };
+        let mut children = vec![file("a.zip")];
+        children.extend((0..2048).map(|index| {
+            let name = format!("dir{index}");
+            ScanChild {
+                parent: String::new(),
+                kind: ScanKind::Dir {
+                    lower: name.clone(),
+                },
+                name,
+            }
+        }));
+        children.push(file(last));
+        HashMap::from([(String::new(), children)])
+    }
+
+    fn assert_rolled_back(job: &Job) {
+        assert!(job.db.conn.is_autocommit());
+        for table in ["files", "directories", "archives", "scan_taint"] {
+            let count: i64 = job
+                .db
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} 不应保留部分扫描结果");
+        }
+    }
+
+    #[test]
+    fn late_insert_failure_rolls_back_the_entire_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = scan_job(&temp);
+        let entries = large_scan(&job, "last.txt");
+        job.db
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_last BEFORE INSERT ON files WHEN NEW.rel='last.txt'
+             AND EXISTS(SELECT 1 FROM archives WHERE rel='a.zip')
+             BEGIN SELECT RAISE(ABORT, '拒绝末项'); END;",
+            )
+            .unwrap();
+        let error =
+            persist_scan_results(&mut job, &entries, &["dir0".into()], &[], true).unwrap_err();
+        assert!(format!("{error:#}").contains("拒绝末项"));
+        assert_rolled_back(&job);
+    }
+
+    #[test]
+    fn archive_storage_failure_cannot_publish_an_incomplete_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = scan_job(&temp);
+        let entries = large_scan(&job, "last.zip");
+        fs::write(job.root.join("last.zip"), b"archive").unwrap();
+        job.db
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_archive BEFORE INSERT ON archives WHEN NEW.rel='last.zip'
+             BEGIN SELECT RAISE(ABORT, '队列写入失败'); END;",
+            )
+            .unwrap();
+        let error =
+            persist_scan_results(&mut job, &entries, &["dir0".into()], &[], true).unwrap_err();
+        assert!(format!("{error:#}").contains("队列写入失败"));
+        assert_rolled_back(&job);
+    }
+
+    #[test]
+    fn failed_commit_does_not_leave_scan_rows_in_an_open_transaction() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = scan_job(&temp);
+        let entries = large_scan(&job, "last.txt");
+        job.db
+            .conn
+            .execute_batch(
+                "CREATE TABLE required_dir (rel TEXT REFERENCES directories(rel)
+                DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER require_dir AFTER INSERT ON files WHEN NEW.rel='last.txt'
+             BEGIN INSERT INTO required_dir VALUES ('missing'); END;",
+            )
+            .unwrap();
+        let error =
+            persist_scan_results(&mut job, &entries, &["dir0".into()], &[], true).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        assert_rolled_back(&job);
+    }
+
+    #[test]
+    fn cancellation_on_last_scan_item_prevents_publication() {
+        // 末项占用固定容器，收到保留日志时同步取消，避免依赖线程调度。
+        struct CancelOnLog(std::sync::Arc<crate::control::Control>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CancelOnLog {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().fields().field("phase").is_some() {
+                    self.0.cancel();
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = scan_job(&temp);
+        let entries = large_scan(&job, "文档");
+        let subscriber =
+            tracing_subscriber::registry().with(CancelOnLog(job.context.control.clone()));
+        let error = tracing::subscriber::with_default(subscriber, || {
+            persist_scan_results(&mut job, &entries, &["dir0".into()], &[], false)
+        })
+        .unwrap_err();
+        assert!(error.is::<crate::control::TaskCancelled>());
+        assert_rolled_back(&job);
+    }
 }

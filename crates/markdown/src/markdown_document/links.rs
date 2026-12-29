@@ -3,11 +3,27 @@
 pub(super) fn scan_image_links(text: &str, visit: &mut impl FnMut(std::ops::Range<usize>)) {
     let mut fence: Option<(char, usize)> = None;
     let mut containers = Vec::new();
-    let mut inline_code: Option<usize> = None;
-    let mut paragraph = false;
+    // 先确定段落范围，再在原文切片内寻找成对反引号，避免预读到其他块的关闭符。
+    let mut paragraph = None;
+    let mut finish_block = |start: &mut Option<usize>, end: usize| {
+        if let Some(begin) = start.take() {
+            let block = &text[begin..end];
+            let mut inline_code = None;
+            let mut pos = 0;
+            for line in block.split_inclusive('\n') {
+                scan_image_links_in_line(
+                    line.trim_end_matches(['\r', '\n']),
+                    &block[pos..],
+                    begin + pos,
+                    &mut inline_code,
+                    visit,
+                );
+                pos += line.len();
+            }
+        }
+    };
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let remaining = &text[offset..];
         let line_start = offset;
         offset += line.len();
         let body = line.strip_suffix('\n').unwrap_or(line);
@@ -18,8 +34,7 @@ pub(super) fn scan_image_links(text: &str, visit: &mut impl FnMut(std::ops::Rang
         if matched != containers.len() {
             containers.truncate(matched);
             fence = None;
-            inline_code = None;
-            paragraph = false;
+            finish_block(&mut paragraph, line_start);
         }
         if let Some((open_char, open_len)) = fence {
             if closes_fence(&body[content_start..], open_char, open_len) {
@@ -30,42 +45,47 @@ pub(super) fn scan_image_links(text: &str, visit: &mut impl FnMut(std::ops::Rang
         while let Some((container, consumed)) = opening_container(&body[content_start..]) {
             containers.push(container);
             content_start += consumed;
-            paragraph = false;
+            finish_block(&mut paragraph, line_start);
         }
         let content = &body[content_start..];
         if let Some((ch, run, _indent)) = opening_fence(content) {
-            inline_code = None;
-            paragraph = false;
+            finish_block(&mut paragraph, line_start);
             fence = Some((ch, run));
             continue;
         }
         if content.trim().is_empty() {
-            paragraph = false;
-            inline_code = None;
+            finish_block(&mut paragraph, line_start);
             continue;
         }
         let indentation = leading_spaces(content);
-        // Four columns start indented code only outside a paragraph. Apply the
-        // boundary after stripping quote/list prefixes, not to the whole line.
-        if !paragraph && (indentation >= 4 || content.as_bytes().get(indentation) == Some(&b'\t')) {
+        // 容器内四列缩进只在段落外开启代码块；段落内则仍属于当前正文。
+        if indentation >= 4 || content.as_bytes().get(indentation) == Some(&b'\t') {
             continue;
         }
-        scan_image_links_in_line(body, remaining, line_start, &mut inline_code, visit);
         let trimmed = content.trim_matches([' ', '\t']);
         let hashes = trimmed.bytes().take_while(|&byte| byte == b'#').count();
         let heading = (1..=6).contains(&hashes)
             && matches!(trimmed.as_bytes().get(hashes), None | Some(b' ' | b'\t'));
         let block_marker = [b'-', b'*', b'_', b'='].into_iter().any(|marker| {
             let mut marks = trimmed.bytes().filter(|byte| !byte.is_ascii_whitespace());
-            let minimum = if marker == b'=' || (marker == b'-' && paragraph) {
+            let minimum = if marker == b'=' || (marker == b'-' && paragraph.is_some()) {
                 1
             } else {
                 3
             };
             marks.clone().count() >= minimum && marks.all(|byte| byte == marker)
         });
-        paragraph = !heading && !block_marker;
+        if heading || block_marker {
+            finish_block(&mut paragraph, line_start);
+            if heading {
+                paragraph = Some(line_start);
+                finish_block(&mut paragraph, offset);
+            }
+        } else {
+            paragraph.get_or_insert(line_start);
+        }
     }
+    finish_block(&mut paragraph, offset);
 }
 
 /// 容器只参与围栏定位，不参与正文重建；列表宽度相对于上一层容器。
@@ -213,7 +233,7 @@ fn scan_image_links_in_line(
                 continue;
             }
             let destination_start = close_alt + 2;
-            let Some(close_link) = image_link_end(line, destination_start) else {
+            let Some(close_link) = valid_link_end(line, destination_start) else {
                 i += 1;
                 continue;
             };
@@ -238,7 +258,7 @@ fn scan_image_links_in_line(
         if inline_code.is_none() && bytes[i] == b'[' {
             if let Some(close_label) = image_label_end(line, i + 1) {
                 if bytes.get(close_label + 1) == Some(&b'(') {
-                    if let Some(close_link) = ordinary_link_end(line, close_label + 2) {
+                    if let Some(close_link) = valid_link_end(line, close_label + 2) {
                         // label 使用正文共享的代码状态；跨行代码优先于目标/title。
                         let label = &line[i + 1..close_label];
                         if label.contains("![") || label.contains('`') {
@@ -268,9 +288,9 @@ fn scan_image_links_in_line(
     }
 }
 
-/// 平衡括号只确定候选边界；普通链接还须包含合法目标和可选 title，
+/// 平衡括号只确定候选边界；图片和普通链接还须包含合法目标和可选 title，
 /// 否则其中的真实图片仍是正文。括号 title 沿用图片解析的嵌套规则。
-fn ordinary_link_end(line: &str, start: usize) -> Option<usize> {
+fn valid_link_end(line: &str, start: usize) -> Option<usize> {
     let end = image_link_end(line, start)?;
     let content = line[start..end].trim();
     let bytes = content.as_bytes();
@@ -390,27 +410,20 @@ fn image_link_end(line: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// 查找同长度的关闭反引号串；空段落或新围栏是代码跨度的块边界。
+/// 在当前块或标签的剩余正文中查找同长度的关闭反引号串。
 fn closing_backticks(text: &str, run: usize) -> Option<usize> {
-    let mut offset = 0;
-    for (line_index, line) in text.split_inclusive('\n').enumerate() {
-        if line_index != 0 && (line.trim().is_empty() || opening_fence(line).is_some()) {
-            return None;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
         }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] != b'`' {
-                i += 1;
-                continue;
-            }
-            let length = bytes[i..].iter().take_while(|&&byte| byte == b'`').count();
-            if length == run {
-                return Some(offset + i);
-            }
-            i += length;
+        let length = bytes[i..].iter().take_while(|&&byte| byte == b'`').count();
+        if length == run {
+            return Some(i);
         }
-        offset += line.len();
+        i += length;
     }
     None
 }

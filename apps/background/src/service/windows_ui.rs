@@ -661,8 +661,8 @@ impl Service {
             self.tray.notice("已取消截图复制");
             return;
         }
-        // 框选窗口运行在托盘线程的消息循环中；取消请求必须显式投递到
-        // 当前选区，否则退出/取消只能等用户再次操作遮罩窗口。
+        // 先保留取消决定，再用消息唤醒已在等待输入的托盘线程。
+        self.tray.mark_selection_cancelled();
         let generation = self.cancel_generation.load(Ordering::Acquire);
         cancel_selection(
             Arc::clone(&self.cancel),

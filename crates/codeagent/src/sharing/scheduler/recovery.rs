@@ -97,6 +97,8 @@ impl Pool {
         else {
             return;
         };
+        let probe_timeouts = node.health.probe_timeouts;
+        let timeout = Duration::from_secs(if probe_timeouts >= 2 { 30 } else { 10 });
         conn.active += 1;
         conn.probe = true;
         let slot = Slot {
@@ -128,10 +130,11 @@ impl Pool {
             employee: "",
             request,
             body: &body,
-            deadline: now + Duration::from_secs(10),
+            deadline: now + timeout,
             cancel: &|| stop.load(Ordering::Acquire),
         };
-        tracing::info!(event = "codeagent_recovery_started", node = %id, model, round, %request, timeout_ms = 10000, "开始恢复试探");
+        tracing::info!(event = "codeagent_recovery_started", node = %id, model, round, %request,
+            probe_timeouts, timeout_ms = %timeout.as_millis(), "开始恢复试探");
         let mut text = false;
         let mut collect = |chunk: Value| {
             text |= crate::sharing::gateway::probe_text(&chunk);
@@ -158,6 +161,10 @@ impl Pool {
             tracing::info!(event = "codeagent_recovery_discarded", node = %id, model, round, %request, "连接、资格或故障轮次已变化，丢弃试探结果");
             return;
         }
+        node.health.probe_timeouts = match result {
+            Err(Fault::Timeout | Fault::Deadline) => probe_timeouts.saturating_add(1),
+            _ => 0,
+        };
         tracing::info!(event = "codeagent_recovery_completed", node = %id, model, round, %request, ?result,
             elapsed_ms = %end.saturating_duration_since(now).as_millis(), "恢复试探结束");
         match result {

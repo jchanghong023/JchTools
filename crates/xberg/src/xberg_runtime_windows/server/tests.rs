@@ -742,7 +742,7 @@ fn acknowledgement_io_errors_cancel_document_and_wait_for_its_original_terminal(
                 &stopping,
                 &mut &mut pipe,
                 &json!({"acknowledge_submission":true}),
-                &json!({"id":"doc","command":"extract"}),
+                json!({"id":"doc","command":"extract"}),
                 Path::new(ROOT),
                 Instant::now(),
                 &MemoryRuntime::default(),
@@ -752,6 +752,58 @@ fn acknowledgement_io_errors_cancel_document_and_wait_for_its_original_terminal(
         assert!(pipe.lines().is_empty());
         assert_eq!(control(&engine, &stopping, 1, "broker-state", "doc")["original_pending"], false);
     }
+}
+
+// 断言失败时也关闭替身输出，避免等待原终态的线程阻塞作用域退出。
+struct EndWorker<'a>(&'a FakeWorker);
+
+impl Drop for EndWorker<'_> {
+    fn drop(&mut self) {
+        self.0.exit(0);
+    }
+}
+
+#[test]
+fn lost_snapshot_ack_reserves_the_lane_until_cancelled_terminal() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 54);
+    let engine = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let handlers = Arc::new(AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        let _end_worker = EndWorker(&worker);
+        let task = scope.spawn(|| {
+            let mut pipe = MemoryPipe {
+                fail_write: true,
+                ..Default::default()
+            };
+            exchange(
+                &mut pipe,
+                json!({"runtime_dir":ROOT,"acknowledge_submission":true,
+                    "request":{"id":"shot","command":"ocr_snapshot","image_base64":"YWJj"}}),
+                &engine,
+                &stopping,
+                &handlers,
+                &MemoryRuntime::default(),
+            )
+        });
+        assert_eq!(worker.recv_request()["image_base64"], "YWJj");
+        let cancel = worker.recv_request();
+        assert_eq!(cancel["command"], "cancel");
+        assert_eq!(cancel["target_id"], "shot");
+        worker.respond(json!({"id":cancel["id"],"ok":true,"accepted":true}));
+        assert_eq!(handlers.load(Ordering::Acquire), 1);
+        assert_eq!(
+            control(&engine, &stopping, 1, "broker-state", "shot")["original_pending"],
+            true
+        );
+        worker.respond(json!({"id":"shot","ok":false,"error_kind":"cancelled"}));
+        assert!(task.join().unwrap().unwrap_err().contains("客户端已离开"));
+    });
+    assert_eq!(handlers.load(Ordering::Acquire), 0);
+    assert_eq!(
+        control(&engine, &stopping, 1, "broker-state", "shot")["original_pending"],
+        false
+    );
 }
 
 #[test]
@@ -765,12 +817,6 @@ fn closed_conversion_connection_cancels_its_file_and_keeps_the_scene_reserved() 
         let handlers = Arc::new(AtomicUsize::new(0));
         let disconnected = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            struct EndWorker<'a>(&'a FakeWorker);
-            impl Drop for EndWorker<'_> {
-                fn drop(&mut self) {
-                    self.0.exit(0);
-                }
-            }
             let _end_worker = EndWorker(&worker);
             let old = scope.spawn(|| {
                 let mut pipe = MemoryPipe {
@@ -838,13 +884,6 @@ fn cli_disconnect_and_lost_ack_cancel_only_the_original_until_its_terminal() {
             )
         };
         std::thread::scope(|scope| {
-            // A failed assertion closes the fake stdout before scoped joins.
-            struct EndWorker<'a>(&'a FakeWorker);
-            impl Drop for EndWorker<'_> {
-                fn drop(&mut self) {
-                    self.0.exit(0);
-                }
-            }
             let _end_worker = EndWorker(&worker);
             let original = scope.spawn(|| {
                 let mut pipe = MemoryPipe {
@@ -912,7 +951,7 @@ fn native_dispatch_checks_all_bundled_assets_before_touching_the_engine_slot() {
         &AtomicBool::new(false),
         &mut &mut pipe,
         &json!({}),
-        &command,
+        command,
         root.path(),
         Instant::now(),
     ).unwrap_err();
@@ -1017,7 +1056,7 @@ fn caller_already_gone_does_not_start_or_submit_inference() {
         &AtomicBool::new(false),
         &mut &mut MemoryPipe { exited: true, ..Default::default() },
         &json!({"cancel_on_disconnect":true}),
-        &json!({"id":"preflight","command":"ocr_snapshot"}),
+        json!({"id":"preflight","command":"ocr_snapshot"}),
         Path::new(ROOT),
         Instant::now(),
         &runtime,
@@ -1133,7 +1172,7 @@ fn keepalive_has_pid_without_submission_and_paused_transport_allows_cancellation
             &stopping,
             &mut &mut pipe,
             &Value::Null,
-            &json!({"id":"blocked","command":"extract"}),
+            json!({"id":"blocked","command":"extract"}),
             Path::new(ROOT),
             Instant::now(),
             &runtime,
@@ -1153,7 +1192,7 @@ fn keepalive_has_pid_without_submission_and_paused_transport_allows_cancellation
             &stopping,
             &mut &mut pipe,
             &Value::Null,
-            &json!({"id":"cancel","command":"cancel","target_id":"gone"}),
+            json!({"id":"cancel","command":"cancel","target_id":"gone"}),
             Path::new(ROOT),
             Instant::now(),
             &runtime,
@@ -1515,10 +1554,10 @@ fn watchdog_reaps_broken_idle_worker_and_never_signals_stop_with_poisoned_state(
 #[test]
 fn hosted_stop_only_retires_after_last_connection_and_reports_reaped_state() {
     let registration = OnceLock::new();
-    start_host(&registration, Duration::ZERO, |host, ready| {
+    start_host(&registration, Duration::from_secs(3), |host, ready| {
         assert_eq!(ownership(Some(&host)), Some(false));
         assert_eq!(engine_activity(&host), None);
-        ready.send(()).unwrap();
+        std::thread::spawn(move || ready.publish().unwrap());
         Ok(())
     })
     .unwrap();
@@ -1570,7 +1609,10 @@ fn failed_host_start_does_not_report_ready() {
 
 #[test]
 fn listener_retries_busy_and_failed_connect_but_delivers_already_connected_client() {
-    let (ready, receiver) = mpsc::sync_channel(1);
+    let (opened, receiver) = mpsc::sync_channel(1);
+    let (confirm, registered) = mpsc::channel();
+    confirm.send(()).unwrap();
+    let ready = HostStartup { opened, registered };
     let mut opens = [
         Err(io::Error::from_raw_os_error(231)),
         Ok(1),
@@ -1595,7 +1637,10 @@ fn listener_retries_busy_and_failed_connect_but_delivers_already_connected_clien
         },
         |client| accepted.push(client),
         Some(ready),
-        || waits.set(waits.get() + 1),
+        || {
+            waits.set(waits.get() + 1);
+            true
+        },
     )
     .unwrap_err();
     assert!(error.contains("创建共享管道失败"));

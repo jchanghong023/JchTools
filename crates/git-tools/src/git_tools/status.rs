@@ -122,7 +122,7 @@ pub(super) fn middle_state_with(git: &dyn GitRunner, repo: &Path) -> Result<Midd
 /// 读取当前分支 upstream 的结构化远端与分支名（F09）：远端取
 /// `branch.<b>.remote`（本地 upstream 时为 "."），分支取 `branch.<b>.merge`
 /// 去掉 `refs/heads/` 前缀（可含斜杠）。不从 upstream 显示串拆分。
-fn read_branch_upstream(
+pub(super) fn read_branch_upstream(
     git: &dyn GitRunner,
     root: &Path,
     branch: &str,
@@ -145,6 +145,17 @@ fn read_branch_upstream(
         .unwrap_or(merge.trim())
         .to_owned();
     Ok((remote.trim().to_owned(), upstream_branch))
+}
+
+pub(super) fn current_branch(git: &dyn GitRunner, repo: &Path) -> Result<String> {
+    let name = git.run_ok(repo, &["symbolic-ref", "HEAD"]).map_err(|_| {
+        anyhow::anyhow!("当前没有检出的 branch（处于 detached HEAD），无法使用本工具")
+    })?;
+    name.trim_end()
+        .strip_prefix("refs/heads/")
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned)
+        .context("当前 HEAD 未指向本地分支")
 }
 
 /// 验证仓库并读取基本信息（G-02）：目录存在、有效仓库、有检出分支、有 upstream。
@@ -189,12 +200,7 @@ pub(super) fn inspect_with(git: &dyn GitRunner, repo: &Path) -> Result<RepoInfo>
             repo.display()
         );
     }
-    let branch = git
-        .run_ok(repo, &["symbolic-ref", "--short", "HEAD"])
-        .map_err(|_| {
-            anyhow::anyhow!("当前没有检出的 branch（处于 detached HEAD），无法使用本工具")
-        })?;
-    let branch = branch.trim().to_owned();
+    let branch = current_branch(git, repo)?;
     let upstream = git
         .run_ok(
             repo,
@@ -265,7 +271,7 @@ pub fn parse_status(data: &str) -> Result<Vec<FileChange>> {
             bail!("仓库存在未解决的冲突条目：{path}；请先解决冲突并完成或中止合并（G-11）");
         }
         let change = match (x, y) {
-            (b'?', b'?') => FileChange::Added(path),
+            (b'?', b'?') | (b' ', b'A') => FileChange::Added(path),
             // G-04：Git 已识别的 rename 作为一个逻辑变更处理。两列都可能给出 R：
             // X='R' 是已暂存重命名（git mv 等），Y='R' 是工作区重命名（如先 add
             // 修改再在资源管理器改名的 MR 记录）。porcelain -z 中此类记录形如

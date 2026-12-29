@@ -19,7 +19,7 @@ fn time_priority_cancel_then_deadline_then_event() {
     assert!(fresh.remaining().unwrap() >= Duration::from_millis(1));
     fresh.set_event_deadline(now);
     assert_eq!(fresh.check(), Err(Fault::Timeout));
-    fresh.activity(Instant::now());
+    fresh.set_event_deadline(Instant::now() + Duration::from_secs(60));
     assert!(fresh.check().is_ok());
     assert_eq!(
         fresh.io_fault(&io::Error::new(io::ErrorKind::BrokenPipe, "x")),
@@ -49,11 +49,10 @@ fn retry_after_parses_seconds_and_http_dates() {
     assert_eq!(retry_after("-1"), None);
     assert_eq!(retry_after("soon"), None);
     assert_eq!(retry_after("99999999999999999999999999"), None);
-    let future = (chrono::Utc::now().timestamp() + 3600).to_string();
-    let _ = future;
-    let date = chrono::DateTime::parse_from_rfc2822("Wed, 01 Jan 2031 00:00:00 GMT").unwrap();
-    assert!(retry_after(&date.to_rfc2822()).is_some_and(|v| v > 0));
-    let past = chrono::DateTime::parse_from_rfc2822("Wed, 01 Jan 2020 00:00:00 GMT").unwrap();
+    let now = chrono::Utc::now();
+    let future = now + chrono::Duration::hours(1);
+    assert!(retry_after(&future.to_rfc2822()).is_some_and(|v| v > 0));
+    let past = now - chrono::Duration::hours(1);
     assert_eq!(retry_after(&past.to_rfc2822()), Some(0));
 }
 

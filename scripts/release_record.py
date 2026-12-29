@@ -235,5 +235,9 @@ class Journal:
             _ = stream.write(f"{line}\n")
         print(line, flush=True)
 
+    def entries(self) -> list[dict[str, object]]:
+        with self.path.open(encoding="utf-8-sig") as stream:
+            return [mapping(parse_json(line)) for line in stream if line.strip()]
+
     def identify(self, record: Record) -> None:
         self.event("原件", "已核对", **record.identity())

@@ -59,6 +59,29 @@ fn review_rule_zero_part_is_ordinary_rar() {
 }
 
 #[test]
+fn part_rar_members_cannot_supply_old_style_main() {
+    for part in ["part1", "part2", "part0002"] {
+        assert_eq!(
+            count_tail_only_old_style_groups(&[
+                format!("a.{part}.rar"),
+                format!("a.{part}.r00"),
+                format!("a.{part}.r01"),
+            ]),
+            1
+        );
+    }
+    assert_eq!(
+        count_tail_only_old_style_groups(&[
+            "a.part0.rar".into(),
+            "a.part0.r00".into(),
+            "a.part2.zip".into(),
+            "a.part2.z01".into(),
+        ]),
+        0
+    );
+}
+
+#[test]
 fn review_rule_ordinal_volume_groups() {
     assert_eq!(
         part_rar_missing_first_groups(&["σ.part2.rar".into(), "ς.part3.rar".into()]).len(),

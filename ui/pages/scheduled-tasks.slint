@@ -83,6 +83,7 @@ export component ScheduledTasksPage inherits ScrollView {
         : (root.scheduled-error == "周期必须是正整数" || root.scheduled-error == "周期必须是范围内的正整数"
             || root.scheduled-error == "执行周期必须为有效的正整数") ? "interval"
         : (root.scheduled-error == "环境变量每行须为 KEY=VALUE" || root.scheduled-error == "环境变量名称不能为空、重复或包含空字符"
+            || root.scheduled-error == "环境变量名称不能重复（不区分大小写）"
             || root.scheduled-error == "环境变量名称或值无效") ? "environment"
         : (root.scheduled-error == "超时必须是正整数" || root.scheduled-error == "超时必须是范围内的正整数"
             || root.scheduled-error == "超时时间必须为有效的正整数秒") ? "timeout"
@@ -263,6 +264,10 @@ export component ScheduledTasksPage inherits ScrollView {
                     vertical-stretch: 0;
                     Divider { }
                     VerticalLayout { padding: root.table-padding; spacing: 4px;
+                        if task.state == "配置损坏": Muted {
+                            text: "配置损坏，已暂停调度。原配置与历史已保留，可禁用或删除。";
+                            tone: Tone.error; wrap: char-wrap;
+                        }
                         if root.compact: VerticalLayout { spacing: 4px;
                             Label { text: task.name; emphasized: true; wrap: word-wrap; min-width: 0px; }
                             HorizontalLayout { vertical-stretch: 0; spacing: Design.space-md; cross-axis-alignment: start;
@@ -293,10 +298,10 @@ export component ScheduledTasksPage inherits ScrollView {
                                 min-width: 0px; horizontal-stretch: 1;
                             }
                             if !task.running: Rectangle { horizontal-stretch: 1; }
-                            scheduled-edit-button := AppButton { text: "编辑"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-edit(task.id); } }
+                            scheduled-edit-button := AppButton { text: "编辑"; small: true; enabled: root.confirm-kind == 0 && root.ready && task.state != "配置损坏"; clicked => { root.scheduled-edit(task.id); } }
                             scheduled-delete-button := AppButton { text: "删除"; small: true; destructive: true; enabled: root.confirm-kind == 0 && root.ready && !task.running; clicked => { root.scheduled-delete(task.id); } }
-                            scheduled-toggle-button := AppButton { text: task.enabled ? "禁用" : "启用"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-toggle(task.id); } }
-                            scheduled-run-button := AppButton { text: "立即执行"; small: true; enabled: root.confirm-kind == 0 && root.ready && !task.running; clicked => { root.scheduled-run(task.id); } }
+                            scheduled-toggle-button := AppButton { text: task.enabled ? "禁用" : "启用"; small: true; enabled: root.confirm-kind == 0 && root.ready && (task.enabled || task.state != "配置损坏"); clicked => { root.scheduled-toggle(task.id); } }
+                            scheduled-run-button := AppButton { text: "立即执行"; small: true; enabled: root.confirm-kind == 0 && root.ready && !task.running && task.state != "配置损坏"; clicked => { root.scheduled-run(task.id); } }
                             scheduled-stop-button := AppButton { text: "停止本次"; small: true; enabled: root.confirm-kind == 0 && root.ready && task.running; clicked => { root.scheduled-stop(task.id, task.run-id); } }
                             scheduled-logs-button := AppButton { text: "查看日志"; small: true; enabled: root.confirm-kind == 0 && root.ready;
                                 clicked => {

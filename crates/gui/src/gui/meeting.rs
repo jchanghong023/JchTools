@@ -440,14 +440,12 @@ fn apply(
 ) {
     match result {
         Ok((account, epoch, task)) => {
+            v.set_poll_error("".into());
             apply_account(v, rev, (account, epoch));
             present(v, &task, rev, tomorrow);
             v.set_loaded(true);
         }
-        Err(e) => {
-            v.set_error(e.clone().into());
-            v.set_feedback(e.into());
-        }
+        Err(e) => v.set_poll_error(e.into()),
     }
 }
 fn search_result(
@@ -753,7 +751,6 @@ fn new_draft(v: &Meeting<'_>, rev: &Revisions, tomorrow: impl FnOnce() -> NaiveD
 
 enum Job {
     Poll(u64),
-    ReadAccount(u64),
     Search(u64, SearchInput),
     TestLogin(u64, String, String),
     Configure(Option<(String, String)>),
@@ -762,7 +759,6 @@ enum Job {
 
 enum Completion {
     Poll(u64, mb::Result<Snapshot>),
-    Account(u64, mb::Result<Account>),
     Search {
         version: u64,
         input: SearchInput,
@@ -798,10 +794,7 @@ impl Job {
 
     fn poll_page(v: &Meeting<'_>, rev: &Revisions, screen: PageKey) -> Option<Self> {
         match screen {
-            PageKey::Meeting => Self::poll(v, rev),
-            PageKey::Settings => rev
-                .begin_poll(v.get_pending(), v.get_saving())
-                .map(Self::ReadAccount),
+            PageKey::Meeting | PageKey::Settings => Self::poll(v, rev),
             _ => None,
         }
     }
@@ -842,7 +835,6 @@ impl Job {
     fn run(self, rev: &Revisions, backend: &impl BookingBackend) -> Completion {
         match self {
             Self::Poll(version) => Completion::Poll(version, backend.read()),
-            Self::ReadAccount(version) => Completion::Account(version, backend.account()),
             Self::Search(version, input) => {
                 let result = backend.query(&input.key, input.capacity, &input.epoch, &|| {
                     !rev.search_is_current(version)
@@ -907,14 +899,6 @@ impl Completion {
                 PollResult::Retry => return Job::poll_page(v, rev, screen),
                 PollResult::Ignore => {}
             },
-            Self::Account(version, account) => match rev.finish_poll(version, screen) {
-                PollResult::Apply => match account {
-                    Ok(account) => apply_account(v, rev, account),
-                    Err(error) => v.set_feedback(error.into()),
-                },
-                PollResult::Retry => return Job::poll_page(v, rev, screen),
-                PollResult::Ignore => {}
-            },
             Self::Search {
                 version,
                 input,
@@ -952,7 +936,7 @@ fn route_action(
         change_page(v, rev, screen);
         return Some(Effect::Page {
             first: Job::poll_page(v, rev, screen),
-            repeat: screen == PageKey::Meeting,
+            repeat: matches!(screen, PageKey::Meeting | PageKey::Settings),
         });
     }
     if blocked() {
@@ -1147,7 +1131,8 @@ fn pick_date(v: &Meeting<'_>, year: i32, month: i32, day: i32) {
 }
 
 fn time_part(s: &str, i: i32) -> i32 {
-    s.split(':')
+    s.trim()
+        .split(':')
         .nth(usize::from(i != 0))
         .and_then(|n| n.parse::<i32>().ok())
         .unwrap_or_default()
@@ -1360,6 +1345,64 @@ mod tests {
             panic!("未受理查询：{action}");
         };
         version
+    }
+
+    #[test]
+    fn settings_tracks_activity_without_overwriting_credential_edits() {
+        let ui = model();
+        let view = ui.global::<Meeting<'_>>();
+        let rev = Revisions::default();
+        let backend = Offline::with_account("甲");
+        {
+            let mut state = backend.0.borrow_mut();
+            state.2.id = "booking".into();
+            state.2.phase = Phase::Waiting;
+        }
+        let screen = PageKey::Settings;
+        let Some(Effect::Page { first, repeat }) =
+            route_action(&view, &rev, "page", screen, || false, tomorrow)
+        else {
+            panic!("设置页未加载");
+        };
+        let _ = first
+            .unwrap()
+            .run(&rev, &backend)
+            .apply(&view, &rev, screen, tomorrow);
+        assert!(view.get_active() && repeat);
+        view.set_account("乙".into());
+        view.set_password("正在编辑".into());
+        view.set_feedback("验证成功".into());
+        view.set_error("操作失败".into());
+        apply(&view, &rev, Err("读取失败".into()), tomorrow);
+        assert_eq!(view.get_poll_error().as_str(), "读取失败");
+        backend.0.borrow_mut().2.phase = Phase::Stopped;
+        let _ = Job::poll(&view, &rev)
+            .unwrap()
+            .run(&rev, &backend)
+            .apply(&view, &rev, screen, tomorrow);
+        assert!(!view.get_active() && view.get_poll_error().is_empty());
+        assert_eq!(view.get_account().as_str(), "乙");
+        assert_eq!(view.get_password().as_str(), "正在编辑");
+        assert_eq!(view.get_feedback().as_str(), "验证成功");
+        assert_eq!(view.get_error().as_str(), "操作失败");
+    }
+
+    #[test]
+    fn stop_is_unavailable_while_saving_credentials() {
+        let ui = model();
+        let view = ui.global::<Meeting<'_>>();
+        view.set_loaded(true);
+        view.set_active(true);
+        view.set_saving(true);
+        assert!(!view.get_can_stop());
+        view.set_saving(false);
+        assert!(view.get_can_stop());
+    }
+
+    #[test]
+    fn picker_preserves_accepted_clock_with_outer_spaces() {
+        assert_eq!(time_part(" 9:5 ", 0), 9);
+        assert_eq!(time_part(" 9:5 ", 1), 5);
     }
 
     #[test]
@@ -1743,8 +1786,9 @@ mod tests {
             || panic!("没有账号上下文不读任务"),
         );
         apply(&view, &rev, snapshot, tomorrow);
-        assert_eq!(view.get_feedback().as_str(), "读取账号失败");
-        assert_eq!(view.get_error().as_str(), "读取账号失败");
+        assert_eq!(view.get_poll_error().as_str(), "读取账号失败");
+        assert!(view.get_error().contains("重新勾选"));
+        assert!(view.get_feedback().is_empty());
         assert_eq!(view.get_location().as_str(), "新地点");
     }
 
@@ -2084,7 +2128,7 @@ mod tests {
         );
         finish_booking(&view, &rev, snapshot, outcome, tomorrow);
         assert!(!view.get_pending());
-        assert_eq!(view.get_feedback().as_str(), "快照读取失败");
+        assert_eq!(view.get_poll_error().as_str(), "快照读取失败");
         assert_eq!(view.get_error().as_str(), "无法停止");
     }
 

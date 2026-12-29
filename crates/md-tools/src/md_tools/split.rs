@@ -3,14 +3,16 @@ use anyhow::{bail, Context as _, Result};
 use std::{
     borrow::Borrow,
     fs::File,
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
 
 use jchtools_file_core::control::{Control, TaskCancelled};
 
-use super::output::{conflicting_outputs, create_md_temp_output, discard_md_temp, split_names};
+use super::output::{
+    conflicting_outputs, create_md_temp_output, discard_md_temp, publish_md_output, split_names,
+};
 use super::progress::{log_md_item_result, MdProgress};
 
 /// 拆分计划（M-09/M-10）：`bounds[i]` 是第 i 片的结束字节偏移（严格递增）。
@@ -291,14 +293,19 @@ fn split_task<P: Borrow<SplitPlan>>(
     let input = &prepared.input;
     let out_dir = &prepared.out_dir;
     let plan = prepared.plan.borrow();
+    if !plan.bounds.is_sorted() {
+        bail!("分片结束位置不能倒退");
+    }
+    // 预检按分片顺序收集冲突，只消费本次明确确认的路径，不把授权扩展到新出现的目标。
+    let mut conflicts = prepared.conflicts.iter().peekable();
     *stage = "output_directory";
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("创建输出目录失败：{}", out_dir.display()))?;
     *stage = "input_open";
     let mut reader =
         File::open(input).with_context(|| format!("打开输入文件失败：{}", input.display()))?;
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut written = 0u64;
+    let capacity = plan.limit.clamp(1, 256 * 1024);
+    let mut buffer = vec![0u8; usize::try_from(capacity)?];
     let mut start = 0u64;
     *stage = "split_parts";
     for (index, (&end, name)) in plan.bounds.iter().zip(&prepared.names).enumerate() {
@@ -322,12 +329,9 @@ fn split_task<P: Borrow<SplitPlan>>(
             item_stage = "output_create";
             let (temp_path, target_file) = create_md_temp_output(out_dir)?;
             let write_result = (|| -> Result<()> {
-                let mut out = BufWriter::with_capacity(256 * 1024, target_file);
-                item_stage = "input_seek";
-                reader
-                    .seek(SeekFrom::Start(start))
-                    .with_context(|| format!("定位输入失败：{}", input.display()))?;
-                let mut remain = end.saturating_sub(start);
+                // 相邻分片首尾相接，沿用输入游标和同一块复制缓冲区。
+                let mut out = target_file;
+                let mut remain = end - start;
                 while remain > 0 {
                     // U-12：分片复制循环内逐块响应取消/暂停，超大单片也能及时停下
                     control.checkpoint()?;
@@ -344,8 +348,7 @@ fn split_task<P: Borrow<SplitPlan>>(
                     item_stage = "output_write";
                     out.write_all(&buffer[..got])
                         .with_context(|| format!("写分片失败：{}", path.display()))?;
-                    written += u64::try_from(got).unwrap_or(0);
-                    remain -= u64::try_from(got).unwrap_or(0);
+                    remain -= u64::try_from(got)?;
                 }
                 item_stage = "output_flush";
                 out.flush()
@@ -353,22 +356,9 @@ fn split_task<P: Borrow<SplitPlan>>(
                 drop(out);
                 control.checkpoint()?;
                 item_stage = "output_commit";
-                tracing::debug!(event = "md_output_commit_started", source = %temp_path.display(), target = %path.display(), "开始发布分片");
-                let committed = std::fs::rename(&temp_path, &path);
-                match &committed {
-                    Ok(()) => {
-                        tracing::debug!(event = "md_output_commit_completed", source = %temp_path.display(), target = %path.display(), "分片已发布")
-                    }
-                    Err(error) => {
-                        tracing::error!(event = "md_output_commit_failed", source = %temp_path.display(), target = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "分片发布失败")
-                    }
-                }
-                committed.with_context(|| {
-                    format!(
-                        "分片落盘失败：{}",
-                        path.display()
-                    )
-                })
+                let replace = overwrite && conflicts.next_if(|target| *target == &path).is_some();
+                publish_md_output(&temp_path, &path, replace)
+                    .with_context(|| format!("分片落盘失败：{}", path.display()))
             })();
             if let Err(error) = write_result {
                 return Err(discard_md_temp(&temp_path, error));
@@ -382,7 +372,7 @@ fn split_task<P: Borrow<SplitPlan>>(
         log_md_item_result("split", item_stage, item_started, &item_result);
         item_result?;
     }
-    Ok(written)
+    Ok(start)
 }
 
 /// 按计划写出全部分片，返回写入的总字节数（兼容旧入口）。

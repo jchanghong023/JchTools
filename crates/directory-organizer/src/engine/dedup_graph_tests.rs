@@ -240,6 +240,27 @@ fn hardlink_outside_name_candidates_still_protects_its_peer() {
     assert_eq!(a.identity, b.identity);
 }
 
+#[test]
+fn alias_planned_for_cleanup_still_protects_its_peer_from_deduplication() {
+    let f = Fixture::new();
+    let linked = f.write("A/report.txt", b"same-content", 10);
+    fs::hard_link(&linked, f.root.join("alias.tmp")).unwrap();
+    f.write("B/report.txt", b"same-content", 20);
+    let task = f.plan(Config {
+        clean_temp: true,
+        dedup_same_name: true,
+        keep_duplicate: KeepPolicy::Newest,
+        ..Config::default()
+    });
+    assert_eq!(task.summary.planned_delete, 1);
+    let applied = Fixture::apply(&task);
+    assert_eq!(applied.summary.errors, 0);
+    assert!(!f.exists("alias.tmp"));
+    for name in ["文档/A_report.txt", "文档/B_report.txt"] {
+        assert_eq!(fs::read(f.root.join(name)).unwrap(), b"same-content");
+    }
+}
+
 /// 覆盖 C-02/C-03：不同名开启后，同尺寸候选不再受同名、副本名开关限制。
 #[test]
 fn other_names_enabled_deduplicates_same_and_copy_names() {

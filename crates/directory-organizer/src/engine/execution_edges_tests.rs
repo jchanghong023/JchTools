@@ -85,6 +85,140 @@ fn failed_action_batch_does_not_erase_prior_deletion_or_its_audit() {
 }
 
 #[test]
+fn rollback_after_first_move_batch_keeps_dependency_order_and_committed_audit() {
+    let fixture = Fixture::new();
+    let mut job = fixture.job(Config::default());
+    // 倒序释放依赖，首行是第 65 个动作；强制回滚最后一批，模拟记录丢失。
+    for index in 0..=64 {
+        let source = format!("{index}.txt");
+        fixture.write_now(&source, source.as_bytes());
+        let target = format!("{}.txt", index + 1);
+        add(
+            &job,
+            ActionKind::Move,
+            &source,
+            Some(&target),
+            DeleteMode::Keep,
+        );
+    }
+    job.db
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER interrupt_move BEFORE UPDATE OF state ON actions
+         WHEN NEW.source='0.txt' AND NEW.state='done'
+         BEGIN SELECT RAISE(ROLLBACK, '中断最后一批'); END;",
+        )
+        .unwrap();
+    let error = execute_plan(&mut job, None, &mut "start").unwrap_err();
+    assert!(format!("{error:#}").contains("中断最后一批"));
+    let done: i64 = job
+        .db
+        .conn
+        .query_row(
+            "SELECT count(*) FROM actions WHERE state='done'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(done, 64);
+    let mut statement = job
+        .db
+        .conn
+        .prepare("SELECT source FROM events WHERE phase='移动' AND result='成功' ORDER BY id")
+        .unwrap();
+    let sources = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        sources,
+        (1..=64)
+            .rev()
+            .map(|i| format!("{i}.txt"))
+            .collect::<Vec<_>>()
+    );
+    for index in 1..=65 {
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(format!("{index}.txt"))).unwrap(),
+            format!("{}.txt", index - 1)
+        );
+    }
+}
+
+#[test]
+fn exchange_crossing_move_batch_preserves_all_sources() {
+    let fixture = Fixture::new();
+    let mut job = fixture.job(Config::default());
+    for index in 0..65 {
+        let source = format!("{index}.txt");
+        fixture.write_now(&source, source.as_bytes());
+        let target = format!("{}.txt", (index + 1) % 65);
+        add(
+            &job,
+            ActionKind::Move,
+            &source,
+            Some(&target),
+            DeleteMode::Keep,
+        );
+    }
+    execute_plan(&mut job, None, &mut "start").unwrap();
+    assert_eq!(job.summary.moved, 65);
+    assert_eq!(job.summary.errors, 0);
+    for index in 0..65 {
+        let target = format!("{}.txt", (index + 1) % 65);
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(target)).unwrap(),
+            format!("{index}.txt")
+        );
+    }
+    assert!(!fixture.root.join(".jchtools-work").exists());
+}
+
+#[test]
+fn unrepresentable_entry_fails_cleanup_without_removing_its_parent() {
+    use std::ffi::OsString;
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[u16::from(b'x'), 0xd800])
+    };
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'x', 0xff])
+    };
+    let fixture = Fixture::new();
+    let mut job = fixture.job(Config::default());
+    let parent = fixture.root.join("candidate");
+    fs::create_dir(&parent).unwrap();
+    let action = add(
+        &job,
+        ActionKind::EmptyDirectory,
+        "candidate",
+        None,
+        DeleteMode::Permanent,
+    );
+    let payload = parent.join(name);
+    fs::write(&payload, b"keep").unwrap();
+    let error = execute_plan(&mut job, None, &mut "start").unwrap_err();
+    assert!(format!("{error:#}").contains("空目录清理未完成"));
+    assert_eq!(job.summary.errors, 1);
+    assert_eq!(job.db.action(action.id).unwrap().state, "failed");
+    let result: String = job
+        .db
+        .conn
+        .query_row(
+            "SELECT result FROM events WHERE phase='清理' AND source='candidate'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(result, "跳过");
+    assert_eq!(fs::read(payload).unwrap(), b"keep");
+}
+
+#[test]
 fn exchange_with_missing_first_source_still_frees_surviving_payload() {
     let fixture = Fixture::new();
     fixture.write_now("b.txt", b"survives");

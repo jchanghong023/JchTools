@@ -42,6 +42,13 @@ enum Fault {
     Brush,
     RestoreBitmap,
     Post,
+    SubmitPost,
+    CancelDuringCreate,
+    PaintDc,
+    Stretch,
+    Blend,
+    Present,
+    Update,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +74,7 @@ enum Event {
     Translate(usize, u32),
     Default(usize, u32, usize, isize),
     Post(usize),
+    Quit(i32),
     Destroy,
 }
 
@@ -130,6 +138,7 @@ thread_local! {
     static DESKTOP: RefCell<Desktop> = RefCell::new(Desktop::default());
     static SLOT: RefCell<Option<Overlay<'static, NativeGdi>>> = const { RefCell::new(None) };
     static ACTIVE: AtomicUsize = const { AtomicUsize::new(0) };
+    static CANCEL: std::sync::atomic::AtomicBool = const { std::sync::atomic::AtomicBool::new(false) };
 }
 
 fn desktop<T>(f: impl FnOnce(&mut Desktop) -> T) -> T {
@@ -160,7 +169,7 @@ extern "system" fn get_dc(hwnd: HWND) -> HDC {
             return if d.fault == Fault::Screen { null_mut() } else { handle(SCREEN) };
         }
         d.check(hwnd as usize == WINDOW && !d.paint_open, "invalid window DC acquisition");
-        if std::mem::take(&mut d.no_paint_dc) {
+        if std::mem::take(&mut d.no_paint_dc) || d.fault == Fault::PaintDc {
             d.events.push(Event::PaintWithoutDc);
             null_mut()
         } else {
@@ -249,8 +258,19 @@ extern "system" fn black(dc: HDC, x: i32, y: i32, w: i32, h: i32, op: u32) -> i3
 }
 
 extern "system" fn stretch(
-    dc: HDC, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32,
-    pixels: *const c_void, info: *const BITMAPINFO, usage: u32, op: u32,
+    dc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    pixels: *const c_void,
+    info: *const BITMAPINFO,
+    usage: u32,
+    op: u32,
 ) -> i32 {
     // SAFETY: The fixture substitutes StretchDIBits, which receives a live BITMAPINFO.
     let header = unsafe { (*info).bmiHeader };
@@ -260,7 +280,7 @@ extern "system" fn stretch(
             && (header.biWidth, header.biHeight, header.biBitCount) == (DIM, -DIM, 32)
             && (usage, op) == (DIB_RGB_COLORS, SRCCOPY);
         d.check(full_frame, "revealing the selection must preserve full-frame source coordinates");
-        if !full_frame {
+        if !full_frame || d.fault == Fault::Stretch {
             return 0;
         }
         // SAFETY: The known frame supplies SIDE² 32-bit pixels for the validated full-frame transfer.
@@ -277,17 +297,27 @@ extern "system" fn stretch(
 }
 
 extern "system" fn blend(
-    dc: HDC, x: i32, y: i32, w: i32, h: i32, shade: HDC, sx: i32, sy: i32, sw: i32, sh: i32,
+    dc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    shade: HDC,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
     blend: BLENDFUNCTION,
 ) -> i32 {
     desktop(|d| {
         d.check((dc as usize, x, y, w, h, shade as usize, sx, sy, sw, sh) == (FRAME_DC, 0, 0, DIM, DIM, SHADE_DC, 0, 0, 1, 1) && d.clip.is_none(), "shade must cover the full back buffer");
+        if d.fault == Fault::Blend { return; }
         let keep = u16::from(u8::MAX - blend.SourceConstantAlpha);
         for value in &mut d.offscreen {
             *value = u8::try_from(u16::from(*value) * keep / 255).unwrap();
         }
     });
-    1
+    desktop(|d| i32::from(d.fault != Fault::Blend))
 }
 
 extern "system" fn save(dc: HDC) -> i32 {
@@ -335,13 +365,22 @@ extern "system" fn outline(dc: HDC, rect: *const RECT, brush: HBRUSH) -> i32 {
 }
 
 extern "system" fn present(
-    target: HDC, x: i32, y: i32, w: i32, h: i32, source: HDC, sx: i32, sy: i32, op: u32,
+    target: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    source: HDC,
+    sx: i32,
+    sy: i32,
+    op: u32,
 ) -> i32 {
     desktop(|d| {
         d.check((target as usize, x, y, w, h, source as usize, sx, sy, op) == (PAINT_DC, 0, 0, DIM, DIM, FRAME_DC, 0, 0, SRCCOPY) && d.paint_open && !d.brush && d.clip.is_none(), "present must transfer the composited frame after releasing temporary drawing state");
+        if d.fault == Fault::Present { return 0; }
         d.frames.push(d.offscreen);
-    });
-    1
+        1
+    })
 }
 
 extern "system" fn load_cursor(module: HINSTANCE, name: *const u16) -> HCURSOR {
@@ -396,7 +435,7 @@ extern "system" fn post(hwnd: HWND, msg: u32, w: usize, l: isize) -> i32 {
         d.check(hwnd as usize == WINDOW && msg == WM_DONE && w <= 1 && l == 0, "invalid completion message");
         d.check(w == 0 || !d.captures, "submission must release mouse capture first");
         d.events.push(Event::Post(w));
-        if d.fault == Fault::Post { return 0; }
+        if d.fault == Fault::Post || (d.fault == Fault::SubmitPost && w == 1) { return 0; }
         d.pending.push_back(pending(hwnd as usize, msg, w, l));
         1
     })
@@ -421,14 +460,27 @@ extern "system" fn register(class: *const WNDCLASSW) -> u16 {
 }
 
 extern "system" fn create(
-    ex: u32, class: *const u16, _: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
-    parent: HWND, menu: HMENU, instance: HINSTANCE, data: *const c_void,
+    ex: u32,
+    class: *const u16,
+    _: *const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: HWND,
+    menu: HMENU,
+    instance: HINSTANCE,
+    data: *const c_void,
 ) -> HWND {
     // SAFETY: The caller holds a NUL-terminated class name for the entire CreateWindowExW call.
     let class = unsafe { class.read() };
     desktop(|d| {
         d.check((ex, class, style, x, y, w, h, instance as usize) == (WS_EX_TOPMOST, u16::from(b'J'), WS_POPUP, -1200, 160, DIM, DIM, MODULE) && parent.is_null() && menu.is_null() && data.is_null(), "overlay must span the frozen monitor at its physical origin");
         d.events.push(Event::Create);
+        if d.fault == Fault::CancelDuringCreate {
+            CANCEL.with(|cancel| cancel.store(true, Ordering::Release));
+        }
         if d.fault == Fault::Create { null_mut() } else { handle(WINDOW) }
     })
 }
@@ -448,6 +500,9 @@ extern "system" fn foreground(_: HWND) -> i32 {
 }
 
 extern "system" fn update(hwnd: HWND) -> i32 {
+    if desktop(|d| d.fault == Fault::Update) {
+        return 0;
+    }
     let erase = route(hwnd, WM_ERASEBKGND, 0, 0);
     let cursor = route(hwnd, WM_SETCURSOR, 0, 0);
     let key = route(hwnd, WM_KEYDOWN, usize::from(b'A'), 3);
@@ -554,21 +609,26 @@ const CALLS: OverlayCalls = OverlayCalls {
     foreground,
     update_window: update,
     get_message,
+    post_quit: quit,
     translate_message: translate,
     dispatch_message: dispatch,
     destroy_window: destroy,
 };
 
+extern "system" fn quit(code: i32) {
+    desktop(|d| d.events.push(Event::Quit(code)));
+}
+
 fn run(desktop_state: Desktop) -> (Result<SelectedImage, String>, Desktop) {
-    desktop(|d| {
-        *d = desktop_state;
-        d.pending.push_front(pending(WINDOW, WM_PAINT, 0, 0));
-    });
+    desktop(|d| *d = desktop_state);
     let mut frame = super::tests::frame(SIDE, SIDE);
     frame.origin = (-1200, 160);
     frame.work = (-1199, 161, 21, 22);
     let result = SLOT.with(|slot| {
-        ACTIVE.with(|active| select_with(frame, &tracing::Span::none(), slot, active, &NativeGdi, &CALLS))
+        CANCEL.with(|cancel| {
+            cancel.store(false, Ordering::Release);
+            ACTIVE.with(|active| select_with(frame, &tracing::Span::none(), slot, active, &NativeGdi, &CALLS, cancel))
+        })
     });
     assert!(SLOT.with(|slot| slot.borrow().is_none()));
     ACTIVE.with(|active| assert!(!cancel_with(active, &CALLS)));
@@ -664,6 +724,99 @@ fn earlier_cancellation_wins_over_a_drag_and_message_loop_failure_still_cleans_u
     }
 }
 
+#[test]
+fn cancellation_during_window_creation_never_shows_the_overlay() {
+    let (result, state) = run(Desktop {
+        fault: Fault::CancelDuringCreate,
+        ..Desktop::default()
+    });
+    assert!(result.unwrap().is_none());
+    assert!(!state.events.contains(&Event::Show));
+    assert!(state
+        .events
+        .ends_with(&[&[Event::Destroy], CLEANUP.as_slice()].concat()));
+}
+
+#[test]
+fn persistent_first_paint_failure_closes_before_accepting_input() {
+    for fault in [
+        Fault::PaintDc,
+        Fault::Stretch,
+        Fault::Blend,
+        Fault::Present,
+        Fault::Update,
+    ] {
+        let (result, state) = run(Desktop {
+            fault,
+            pending: drag(),
+            ..Desktop::default()
+        });
+        assert!(result.unwrap_err().contains("绘制"));
+        assert!(state.frames.is_empty());
+        assert!(!state.events.contains(&Event::Capture));
+        assert!(state
+            .events
+            .ends_with(&[&[Event::Destroy], CLEANUP.as_slice()].concat()));
+    }
+}
+
+#[test]
+fn nested_loop_preserves_tray_quit_code_once() {
+    let quit = MSG {
+        wParam: 23,
+        ..MSG::default()
+    };
+    let (result, state) = run(Desktop {
+        pending: [(0, quit)].into(),
+        ..Desktop::default()
+    });
+    assert!(result.unwrap().is_none());
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| **event == Event::Quit(23))
+            .count(),
+        1
+    );
+    assert!(state.events.contains(&Event::Destroy));
+}
+
+#[test]
+fn a_failed_submit_post_cannot_overtake_an_earlier_cancel() {
+    let mut pending_messages = drag();
+    pending_messages.insert(4, pending(WINDOW, WM_CLOSE, 0, 0));
+    let (result, state) = run(Desktop {
+        pending: pending_messages,
+        fault: Fault::SubmitPost,
+        ..Desktop::default()
+    });
+    assert!(result.unwrap().is_none());
+    assert!(state.events.contains(&Event::Post(0)));
+    assert!(state.events.contains(&Event::Post(1)));
+    assert!(state.pending.is_empty());
+}
+
+#[test]
+fn failed_completion_post_finishes_without_another_message() {
+    for submit in [true, false] {
+        let pending = if submit {
+            drag()
+        } else {
+            [pending(WINDOW, WM_CLOSE, 0, 0)].into()
+        };
+        let (result, state) = run(Desktop {
+            pending,
+            fault: Fault::Post,
+            ..Desktop::default()
+        });
+        assert_eq!(result.unwrap().is_some(), submit);
+        assert!(state.events.contains(&Event::Post(usize::from(submit))));
+        assert!(state
+            .events
+            .ends_with(&[&[Event::Destroy], CLEANUP.as_slice()].concat()));
+    }
+}
 #[test]
 fn initialization_failures_release_only_the_resources_already_acquired() {
     let shade_cleanup = &CLEANUP[..3];

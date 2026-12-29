@@ -356,7 +356,7 @@ fn audio_member_commit_failure_restores_invalid_and_keeps_valid_members() {
         &root,
         &source,
         &fixture.receipt.audio_assets.component.members,
-        &staging,
+        &mut super::audio::AudioStaging::new(&staging),
         &AtomicBool::new(false),
         || Err("配置提交失败".into()),
     )
@@ -827,7 +827,7 @@ fn install_audio_members_rejects_non_optional_and_missing_source() {
         &root,
         &source,
         std::slice::from_ref(&base_member),
-        &staging,
+        &mut super::audio::AudioStaging::new(&staging),
         &AtomicBool::new(false),
         || Ok(()),
     )
@@ -839,7 +839,7 @@ fn install_audio_members_rejects_non_optional_and_missing_source() {
         &root,
         &source,
         std::slice::from_ref(&member),
-        &staging,
+        &mut super::audio::AudioStaging::new(&staging),
         &AtomicBool::new(false),
         || Ok(()),
     )
@@ -1117,6 +1117,125 @@ fn migration_activation_uncertain_keeps_installed_members() {
     assert_eq!(fs::read(bundle.join("xberg.exe")).unwrap(), b"base engine");
 }
 
+#[test]
+fn missing_recovery_marker_cannot_authorize_cleanup_of_failed_rollback() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let root = guard.root.path().join("bundle");
+    let source = guard.root.path().join("source");
+    fixture.prepare(&root);
+    fixture.write_audio(&source);
+    let target = root.join("ffmpeg/avcodec-63.dll");
+    fs::create_dir(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"original").unwrap();
+    let backup = super::audio::with_audio_staging(&root, &mut |_| {}, |staging, _| {
+        let error = super::install_audio_members(
+            &root,
+            &source,
+            &fixture.receipt.audio_assets.component.members,
+            staging,
+            &AtomicBool::new(false),
+            || {
+                fs::remove_file(&target).unwrap();
+                fs::create_dir(&target).unwrap();
+                Err("拒绝切换".into())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("原文件备份保留于"));
+        // 模拟清理时标记不可用，切勿用磁盘上是否还有标记判断是否可以删除。
+        let path = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.join("recovery-required").is_file())
+            .unwrap();
+        fs::remove_file(path.join("recovery-required")).unwrap();
+        Ok(path.join("backup-0"))
+    })
+    .unwrap();
+    assert_eq!(fs::read(backup).unwrap(), b"original");
+}
+
+#[test]
+fn failed_audio_rollback_keeps_replacements_and_backup_even_if_marker_write_fails() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let old = guard.root.path().join("old");
+    let bundle = guard.root.path().join("bundle");
+    fixture.prepare_migration_base(&old);
+    fixture.write_audio(&old);
+    fixture.prepare_migration_base(&bundle);
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
+    let codec = bundle.join("ffmpeg/avcodec-63.dll");
+    let license = bundle.join("ffmpeg/LICENSE.txt");
+    fs::create_dir(codec.parent().unwrap()).unwrap();
+    fs::write(&codec, b"original").unwrap();
+    let mut diagnostics = Vec::new();
+    let active = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |message| diagnostics.push(message),
+        |_, _| {
+            let staging = fs::read_dir(&bundle)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".audio-staging-")
+                })
+                .unwrap();
+            fs::create_dir(staging.join("recovery-required")).unwrap();
+            // 同内容的另一文件与原位改写的文件都不再属于本轮。
+            fs::rename(&codec, bundle.join("moved-codec")).unwrap();
+            fs::write(&codec, b"codec").unwrap();
+            fs::write(&license, b"other license").unwrap();
+            Err("拒绝切换".into())
+        },
+    )
+    .unwrap();
+    assert_eq!(active, old);
+    assert_eq!(fs::read(codec).unwrap(), b"codec");
+    assert_eq!(fs::read(license).unwrap(), b"other license");
+    assert!(diagnostics
+        .iter()
+        .any(|message| message.contains("恢复标记写入失败")));
+    assert!(fs::read_dir(bundle).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        path.join("recovery-required").is_dir()
+            && fs::read_dir(path).unwrap().any(|item| {
+                let item = item.unwrap();
+                item.file_name().to_string_lossy().starts_with("backup-")
+                    && fs::read(item.path()).unwrap() == b"original"
+            })
+    }));
+}
+
+#[test]
+fn migration_rejects_changed_source_when_verifying_prepared_copy() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let old = guard.root.path().join("old");
+    let bundle = guard.root.path().join("bundle");
+    fixture.prepare_migration_base(&old);
+    fixture.write_audio(&old);
+    fixture.prepare_migration_base(&bundle);
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
+    let active = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |message| {
+            if message.starts_with("离线迁移") {
+                fs::write(old.join("ffmpeg/avcodec-63.dll"), b"wrong").unwrap();
+            }
+        },
+        |_, _| panic!("暂存副本摘要不匹配时不能激活"),
+    )
+    .unwrap();
+    assert_eq!(active, old);
+    assert!(!bundle.join("ffmpeg/avcodec-63.dll").exists());
+}
 #[test]
 fn failed_audio_rollback_preserves_backup_when_target_is_occupied() {
     let guard = redirect_component_env();

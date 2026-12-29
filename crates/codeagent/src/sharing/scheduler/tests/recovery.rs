@@ -297,7 +297,58 @@ fn empty_or_interrupted_probe_never_restores() {
     assert_eq!(f.pool.cooldown(A), 0);
 }
 
-// CS-07：探测固定 10 秒总限时（边界恰好 10 秒即超时）；停止中心取消在途探测并回收线程。
+#[test]
+fn consecutive_probe_timeouts_extend_budget_until_other_failure_or_success() {
+    let f = Fixture::new();
+    let clock = Arc::clone(&f.clock);
+    let calls = AtomicU64::new(0);
+    let generation = f.register(
+        advert(A, 2),
+        move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            if !is_probe(&job) {
+                finish(emit, Some(Fault::Timeout));
+                return Ok(());
+            }
+            let probe = calls.fetch_add(1, Ordering::Relaxed);
+            let expected = if matches!(probe, 2 | 3 | 6) {
+                30_000
+            } else {
+                10_000
+            };
+            assert_eq!(job.remaining_ms, expected);
+            start(emit);
+            match probe {
+                0 => {
+                    clock.seconds.fetch_add(10, Ordering::Relaxed);
+                    assert!(!emit(chunk("迟到")));
+                }
+                3 => finish(emit, Some(Fault::Broken)),
+                6 => {
+                    clock.seconds.fetch_add(11, Ordering::Relaxed);
+                    assert!(emit(chunk("OK")));
+                    finish(emit, None);
+                }
+                _ => finish(emit, Some(Fault::Timeout)),
+            }
+            Ok(())
+        },
+    );
+    let stop = stop_flag();
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Timeout));
+    for wait in [5, 10, 20, 30, 60, 60, 60] {
+        assert_eq!(f.pool.cooldown(A), wait);
+        advance_with(&f, generation, &advert(A, 2), wait);
+        assert_eq!(f.pool.available(MODEL), 0);
+        assert_eq!(recover(&f.pool, &stop), 1);
+    }
+    assert_eq!(f.pool.available(MODEL), 1);
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Timeout));
+    advance_with(&f, generation, &advert(A, 2), 5);
+    assert_eq!(recover(&f.pool, &stop), 1);
+    assert_eq!(f.pool.cooldown(A), 10);
+}
+
+// CS-07：首轮探测恰好 10 秒即超时；停止中心取消在途探测并回收线程。
 #[test]
 fn probe_timeout_is_ten_seconds_and_stop_cancels_inflight() {
     let f = Fixture::new();

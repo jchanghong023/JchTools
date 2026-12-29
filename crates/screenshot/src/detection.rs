@@ -181,17 +181,12 @@ fn is_seam_pair(
     if larger_height <= 0.0 || first_height.min(second_height) / larger_height < height_similarity {
         return false;
     }
-    // 检测模型可能在重叠瓦片中漏掉被接缝裁掉一半的边缘字形，导致检测框
-    // 整体内缩约半个字高，固定 4 像素容差无法重新连接两段。把尺度感知
-    // 余量限制在观测字高的一半以内，使其只作用于接缝附近，不桥接普通
-    // 栏间距。（与 Python 内注释一致。）
-    // Python max(edge_tolerance, h*0.5) 在首参为 NaN 时返回 NaN（比较恒 False
-    // 保留首个参数），使后续 `<= NaN` 恒 False、永不合并；Rust f64::max 会丢弃
-    // NaN，须显式传播以对齐。
+    // 接缝裁切可能使检测框内缩约 0.8 倍字高，附录 B 允许整字高。
+    // 自定义容差为 NaN 时仍不合并。
     let effective_edge_tolerance = if edge_tolerance.is_nan() {
         f64::NAN
     } else {
-        edge_tolerance.max(larger_height * 0.5)
+        edge_tolerance.max(larger_height)
     };
     if !touches_right_edge(left_tile_candidate, effective_edge_tolerance) {
         return false;
@@ -228,10 +223,11 @@ fn merge_component(
     component: &[usize],
 ) -> Result<DetectionCandidate, DomainError> {
     let mut source = items[component[0]].source_tile();
-    let mut union_x = source.x();
-    let mut union_y = source.y();
-    let mut union_right = source.right();
-    let mut union_bottom = source.bottom();
+    let first = &items[component[0]].tile_union;
+    let mut union_x = first.x();
+    let mut union_y = first.y();
+    let mut union_right = first.right();
+    let mut union_bottom = first.bottom();
     let mut max_score = items[component[0]].detection_score();
     for &index in &component[1..] {
         let candidate = &items[index];
@@ -239,10 +235,11 @@ fn merge_component(
         if (tile.x(), tile.y(), tile.index()) > (source.x(), source.y(), source.index()) {
             source = tile;
         }
-        union_x = union_x.min(tile.x());
-        union_y = union_y.min(tile.y());
-        union_right = union_right.max(tile.right());
-        union_bottom = union_bottom.max(tile.bottom());
+        let extent = &candidate.tile_union;
+        union_x = union_x.min(extent.x());
+        union_y = union_y.min(extent.y());
+        union_right = union_right.max(extent.right());
+        union_bottom = union_bottom.max(extent.bottom());
         max_score = max_score.max(candidate.detection_score());
     }
     let member_quads: Vec<Quad> = component
@@ -268,7 +265,10 @@ fn merge_component(
         .iter()
         .flat_map(|index| items[*index].source_tile_indices().iter().copied())
         .collect::<Vec<_>>();
-    DetectionCandidate::new(merged_quad, max_score, *source, distance, touches, indices)
+    let mut merged =
+        DetectionCandidate::new(merged_quad, max_score, *source, distance, touches, indices)?;
+    merged.tile_union = union_tile;
+    Ok(merged)
 }
 
 /// 合并水平相邻瓦片接缝处被切断的文字片段（Python
@@ -539,6 +539,42 @@ mod tests {
             TileRegion::new(1, 1088, 0, 1216, 400, 2500, 400).unwrap(),
             TileRegion::new(2, 2176, 0, 324, 400, 2500, 400).unwrap(),
         )
+    }
+
+    #[test]
+    fn seam_inset_tolerance_includes_one_full_height() {
+        let (left, right, _) = base_tiles();
+        for (inset, count) in [(16.0, 1), (20.0, 1), (20.1, 2)] {
+            let fragments = [
+                candidate(rect_quad(900.0, 0.0, 1200.0, 20.0), 0.8, left, 16.0, false),
+                candidate(
+                    rect_quad(1088.0 + inset, 0.0, 1400.0, 20.0),
+                    0.9,
+                    right,
+                    inset,
+                    false,
+                ),
+            ];
+            assert_eq!(merge_seam_fragments(&fragments).len(), count);
+        }
+    }
+
+    #[test]
+    fn seam_then_poke_keeps_full_line_ahead_of_contained_duplicate() {
+        let left = TileRegion::new(0, 0, 0, 1216, 400, 2000, 400).unwrap();
+        let right = TileRegion::new(1, 1088, 0, 912, 400, 2000, 400).unwrap();
+        let merged = consolidate_candidates(&[
+            candidate(rect_quad(1000.0, 0.0, 1216.0, 20.0), 0.9, left, 0.0, true),
+            candidate(rect_quad(1088.0, 0.0, 1350.0, 20.0), 0.8, right, 0.0, true),
+            candidate(rect_quad(1340.0, 0.0, 1500.0, 20.0), 0.7, right, 252.0, false),
+            candidate(rect_quad(1400.0, 0.0, 1490.0, 20.0), 0.99, right, 312.0, false),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].quad(), &rect_quad(1000.0, 0.0, 1500.0, 20.0));
+        assert_eq!(merged[0].source_tile(), &right);
+        assert_eq!(merged[0].source_tile_indices(), &[0, 1]);
+        assert!(merged[0].internal_edge_distance().is_infinite());
+        assert_eq!(merged[0].detection_score(), 0.9);
     }
 
     #[test]

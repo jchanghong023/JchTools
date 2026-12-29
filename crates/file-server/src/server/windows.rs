@@ -6,13 +6,13 @@ use std::sync::LazyLock;
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Networking::WinSock::{
     bind as bind_address, listen, setsockopt, WSACloseEvent, WSACreateEvent, WSAEnumNetworkEvents,
-    WSAEventSelect, WSAGetLastError, WSAResetEvent, WSASetEvent, WSASocketW, WSAStartup,
+    WSAEventSelect, WSAGetLastError, WSAPoll, WSAResetEvent, WSASetEvent, WSASocketW, WSAStartup,
     WSAWaitForMultipleEvents, AF_INET, AF_INET6, FD_ACCEPT, INVALID_SOCKET, IPPROTO_IPV6,
-    IPPROTO_TCP, IPV6_V6ONLY, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR, SOCK_STREAM,
-    POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, WSADATA,
-    WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEINVAL,
-    WSAENOPROTOOPT, WSAEOPNOTSUPP, WSAEPROTONOSUPPORT, WSAEVENT, WSANETWORKEVENTS,
-    WSAPOLLFD, WSAPoll, WSA_FLAG_NO_HANDLE_INHERIT, WSA_INFINITE, WSA_INVALID_EVENT,
+    IPPROTO_TCP, IPV6_V6ONLY, POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, SOCKADDR_IN, SOCKADDR_IN6,
+    SOCKET, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, WSADATA, WSAEADDRNOTAVAIL,
+    WSAEAFNOSUPPORT, WSAEINVAL, WSAENOPROTOOPT, WSAEOPNOTSUPP, WSAEPROTONOSUPPORT, WSAEVENT,
+    WSANETWORKEVENTS, WSAPOLLFD, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSA_INFINITE,
+    WSA_INVALID_EVENT,
 };
 
 // Match the process-wide lifetime of std's own Winsock initialization: an accepted socket may
@@ -171,11 +171,25 @@ fn option(socket: SOCKET, level: i32, name: i32, value: i32) -> io::Result<()> {
     if status == SOCKET_ERROR { Err(last_error()) } else { Ok(()) }
 }
 
+fn create_listener<T>(stack: Stack, create: impl FnOnce(i32, u32) -> T) -> T {
+    let family = if stack == Stack::V4 {
+        AF_INET
+    } else {
+        AF_INET6
+    };
+    // 接受的连接继承监听套接字属性；阻塞读写超时也要求启用重叠 I/O。
+    create(
+        i32::from(family),
+        WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED,
+    )
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // size and backlog fit the C ABI's signed int
 fn bind_one(stack: Stack, port: u16) -> Result<OwnedSocket, BindError> {
-    let family = if stack == Stack::V4 { AF_INET } else { AF_INET6 };
-    // SAFETY: no protocol-info structure is supplied; the other parameters select a TCP socket.
-    let socket = unsafe { WSASocketW(i32::from(family), SOCK_STREAM, IPPROTO_TCP, ptr::null(), 0, WSA_FLAG_NO_HANDLE_INHERIT) };
+    let socket = create_listener(stack, |family, flags| {
+        // SAFETY: 不提供协议结构，其余参数指定 TCP 套接字。
+        unsafe { WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, ptr::null(), 0, flags) }
+    });
     if socket == INVALID_SOCKET {
         return Err(BindError::address(last_error()));
     }
@@ -215,6 +229,22 @@ fn bind_one(stack: Stack, port: u16) -> Result<OwnedSocket, BindError> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn listeners_support_blocking_io_timeouts_without_handle_inheritance() {
+        for stack in [Stack::Dual, Stack::V6, Stack::V4] {
+            let result = create_listener(stack, |_, flags| {
+                if flags & WSA_FLAG_OVERLAPPED == 0 {
+                    Err("连接不能执行阻塞读写超时")
+                } else if flags & WSA_FLAG_NO_HANDLE_INHERIT == 0 {
+                    Err("监听句柄可被子进程继承")
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, Ok(()), "{stack:?}");
+        }
+    }
 
     #[test]
     fn dual_stack_does_not_reserve_any_redundant_socket() {

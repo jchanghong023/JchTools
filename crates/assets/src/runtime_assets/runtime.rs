@@ -174,7 +174,7 @@ pub fn ensure_document_notice() -> Result<(), String> {
 }
 
 pub fn ensure_document_notice_in(root: &Path) -> Result<(), String> {
-    ensure_document_notice_with(root, |source, target| fs::hard_link(source, target))
+    ensure_document_notice_with(root, crate::asset_util::publish_new_file)
 }
 
 pub(super) fn ensure_document_notice_with(

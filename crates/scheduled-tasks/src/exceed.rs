@@ -170,6 +170,8 @@ fn record(db: &Connection, message: &str) -> Result<()> {
 #[derive(Default)]
 pub(crate) struct Monitor {
     #[cfg(windows)]
+    db: storage::PollDb,
+    #[cfg(windows)]
     last: Option<Instant>,
     timer: Timer,
     unknown: bool,
@@ -195,10 +197,10 @@ impl Monitor {
             return;
         }
         self.last = Some(now);
-        if storage::open_poll()
-            .and_then(|mut db| self.tick(&mut db, now, state, click))
-            .is_err()
-        {
+        let mut db = std::mem::take(&mut self.db);
+        let result = db.with(|conn| self.tick(conn, now, state, click));
+        self.db = db;
+        if result.is_err() {
             self.timer.next = None;
             tracing::warn!("Exceed 试验状态读取或记录失败");
         }

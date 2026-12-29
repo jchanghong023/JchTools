@@ -3,6 +3,22 @@ use super::{bytes, ui_pump::PumpView, Ordering, RuntimeMode, UiPump};
 use jchtools_file_core::control::OrganizerProgress;
 
 impl UiPump {
+    /// 空输入、无候选或提前退出时没有正数分母，不再显示扫描或规划中的提示。
+    pub(super) fn finish_md_metrics(&self, ui: &impl PumpView) {
+        let state = self.state.borrow();
+        if let Some(control) = &state.control {
+            if control.planned().is_some_and(|total| total > 0) {
+                self.refresh_runtime(ui);
+                return;
+            }
+            let done = control.completed.load(Ordering::Relaxed);
+            let elapsed = state.started.elapsed().as_secs_f64().max(0.001);
+            ui.set_metrics(format!("已处理 {done} 项 · 耗时 {elapsed:.1}s").into());
+        } else {
+            ui.set_metrics("任务已结束".into());
+        }
+    }
+
     /// 实时指标与进度：只在真正运行时刷新，空闲时不碰 metrics（否则耗时一直涨）。
     pub(super) fn refresh_runtime(&self, ui: &impl PumpView) {
         if !ui.get_busy() {

@@ -319,35 +319,17 @@ fn participants<'a, S: ExitSystem>(
 ) -> Result<Vec<Peer<'a, S>>, String> {
     let name = exe.file_name().ok_or("找不到主程序")?;
     let directory = exe.parent().ok_or("找不到程序目录")?;
-    let mut snapshot = system.snapshot().map_err(message)?;
-    // SAFETY: 此结构仅含整数及固定数组，按 API 要求设置长度。
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = u32::try_from(std::mem::size_of_val(&entry)).map_err(|e| e.to_string())?;
     let mut peers = Vec::new();
-    let mut first = true;
-    loop {
-        match snapshot.advance(std::mem::replace(&mut first, false), &mut entry) {
-            Ok(()) => {}
-            Err(error) if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) => {
-                return Ok(peers);
-            }
-            Err(error) => return Err(message(error)),
-        }
+    process_entries_with(system, |entry, image| {
         let pid = entry.th32ProcessID;
-        if pid == own_pid {
-            continue;
-        }
-        let len = entry
-            .szExeFile
-            .iter()
-            .position(|c| *c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        if OsString::from_wide(&entry.szExeFile[..len]).eq_ignore_ascii_case(name) {
+        if pid != own_pid && image.eq_ignore_ascii_case(name) {
             if let Some(peer) = connect(system, pid, key, directory)? {
                 peers.push(peer);
             }
         }
-    }
+        Ok(())
+    })?;
+    Ok(peers)
 }
 
 pub(super) fn process_entries(visit: impl FnMut(&PROCESSENTRY32W, &OsString) -> Result<(), String>) -> Result<(), String> {
@@ -359,9 +341,9 @@ fn process_entries_with<S: ExitSystem>(
     mut visit: impl FnMut(&PROCESSENTRY32W, &OsString) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut snapshot = system.snapshot().map_err(message)?;
-    // SAFETY: The snapshot API requires a zeroed structure with its length set.
+    // SAFETY: 此结构仅含整数及固定数组，按 API 要求设置长度。
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of_val(&entry) as u32;
+    entry.dwSize = u32::try_from(std::mem::size_of_val(&entry)).map_err(|e| e.to_string())?;
     let mut first = true;
     loop {
         match snapshot.advance(std::mem::replace(&mut first, false), &mut entry) {

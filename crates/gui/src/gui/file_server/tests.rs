@@ -203,7 +203,18 @@ fn rejected_switch_keeps_saved_port_and_shows_actual_port_and_guidance() {
     let old = state.query();
     assert!(old.is_none(), "do not issue status requests while applying");
     let error = "端口 50000 被占用，仍在监听 47863，请修改端口。";
-    state.finish_save(submit(draft, |_| Ok("id".into()), |_| Err(ControlRequestError::Rejected(error.into())), || Ok(saved.clone())));
+    let staged = Cell::new(Some("id"));
+    state.finish_save(super::submit(
+        draft,
+        |_| Ok("id".into()),
+        |_| Err(ControlRequestError::Rejected(error.into())),
+        |id| {
+            assert_eq!(staged.take(), Some(id));
+            Ok(())
+        },
+        || Ok(saved.clone()),
+    ));
+    assert!(staged.get().is_none());
     assert!(state.view().can_save, "a negative reply is a definitive result");
     observe(&mut state, || unreachable!(), Ok(vec![IP.into()]), |_| Ok(true), Ok(error.into()));
     let view = state.view();
@@ -216,6 +227,19 @@ fn rejected_switch_keeps_saved_port_and_shows_actual_port_and_guidance() {
     state.discard();
     assert_eq!(state.view().port, "47863");
     assert!(state.view().issue.is_empty());
+}
+
+#[test]
+fn signed_saved_port_is_an_invalid_edit_until_restored() {
+    let mut state = visit(configured());
+    state.edit(0, FileServerField::Port, "+47863".into());
+    assert!(!state.view().can_copy);
+    assert!(state.view().can_discard);
+    assert!(state.begin_save().is_none());
+    assert!(state.view().issue.contains("1 至 65535"));
+    state.discard();
+    assert_eq!(state.view().port, "47863");
+    assert!(state.view().can_copy);
 }
 
 #[test]
@@ -289,7 +313,13 @@ fn revision_changes_and_read_failure_do_not_mark_edited_drafts_as_saved() {
     let mut state = visit(saved.clone());
     state.edit(0, FileServerField::Path, "/my-new-route".into());
     let candidate = state.begin_save().unwrap();
-    state.finish_save(submit(candidate, |_| Ok("id".into()), |_| Err(ControlRequestError::Rejected("配置修订已过期".into())), || Err("配置暂不可读".into())));
+    state.finish_save(super::submit(
+        candidate,
+        |_| Ok("id".into()),
+        |_| Err(ControlRequestError::Rejected("配置修订已过期".into())),
+        |_| Err("无法移除暂存配置".into()),
+        || Err("配置暂不可读".into()),
+    ));
     assert!(state.view().configuration.contains("配置暂不可读"));
     assert!(!state.view().editable);
     assert!(!state.copyable(&saved.items[0]));
@@ -300,6 +330,7 @@ fn revision_changes_and_read_failure_do_not_mark_edited_drafts_as_saved() {
     observe(&mut state, || Ok(external), Ok(vec![IP.into()]), |_| Ok(true), Ok("监听中，端口 47863".into()));
     assert!(state.view().configuration.contains("后台配置已变更"));
     assert!(state.view().issue.contains("配置修订已过期"));
+    assert!(state.view().issue.contains("无法移除暂存配置"));
     assert_eq!(state.draft.as_ref().unwrap().items[0].path, "/my-new-route");
     assert!(!state.view().can_save);
     state.discard();

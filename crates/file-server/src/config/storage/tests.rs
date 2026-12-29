@@ -130,6 +130,7 @@ fn malformed_stage_is_consumed_without_touching_saved_configuration() {
     fs::write(&stage_path, "不完整的暂存").unwrap();
     assert!(staged_at(root.path(), &id).unwrap_err().contains("配置损坏"));
     assert!(!stage_path.exists());
+    discard_stage_at(root.path(), &id).unwrap();
     assert_eq!(load_at(root.path()).unwrap(), saved);
 }
 

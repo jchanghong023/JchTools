@@ -674,6 +674,26 @@ mod tests {
     }
 
     #[test]
+    fn import_choices_follow_preview_and_account_work_not_model_readiness() {
+        let (model, state) = controller_model();
+        let view = model.global::<CodeAgentSharing<'_>>();
+        state.borrow_mut().codeagent_sharing.saved(
+            &view,
+            Err("本机模型设置损坏".into()),
+            None,
+            false,
+        );
+        view.set_tab(3);
+        view.set_account_mode("preview".into());
+        assert!(view.get_can_choose_import());
+        view.set_accounts_busy(true);
+        assert!(!view.get_can_choose_import());
+        view.set_accounts_busy(false);
+        view.set_account_mode("replace".into());
+        assert!(!view.get_can_choose_import());
+    }
+
+    #[test]
     fn account_lookup_does_not_need_model_settings() {
         let (mut state, view) = isolated();
         state.saved(&view, Err("本机模型设置损坏".into()), None, false);

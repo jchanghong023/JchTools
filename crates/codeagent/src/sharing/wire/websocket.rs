@@ -416,7 +416,9 @@ impl<S: ConnStream> WebSocket<S> {
     fn frame_pending(&mut self, opcode: u8) -> WireResult<()> {
         let length = self.pending.len() - 14;
         if length > MAX_FRAME {
-            return Err(Fault::Broken);
+            self.pending.clear();
+            tracing::warn!(event = "sharing_frame_too_large", bytes = length, limit = MAX_FRAME, "序列化后超过共享帧上限，未发送");
+            return Err(Fault::TooLarge(super::super::InputLimit::Unknown));
         }
         let length = u64::try_from(length).map_err(|_| Fault::Broken)?;
         let mut at = if self.client { 10 } else { 14 };

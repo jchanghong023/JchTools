@@ -1,6 +1,10 @@
 //! 前台窗口拥有且只拥有一个视觉接收任务。画面只在后台线程的选区缓冲中短暂驻留。
-use super::{ui_pump::PumpView, ui_state::take_close_after_if_idle, AppWindow, ComponentHandle, State};
-use jchtools_visual_transfer::{Cancellation, Error, Image, Progress, Receiver, Update};
+use super::{
+    ui_pump::PumpView, ui_state::take_close_after_if_idle, AppWindow, ComponentHandle, State,
+};
+use jchtools_visual_transfer::{
+    Cancellation, Error, Image, Progress, Receiver, Update, MIN_DECODE_SIZE,
+};
 use slint::{
     winit_030::{
         winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
@@ -23,8 +27,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        EndPaint, EnumDisplayMonitors, FillRect, FrameRect, GetDC, GetMonitorInfoW, GetStockObject,
+        BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+        EnumDisplayMonitors, FillRect, FrameRect, GetDC, GetMonitorInfoW, GetStockObject,
         InvalidateRect, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH,
         CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, MONITORINFO, PAINTSTRUCT, SRCCOPY,
         WHITE_BRUSH,
@@ -39,8 +43,9 @@ use windows_sys::Win32::{
             ShowWindow, CREATESTRUCTW, GWLP_USERDATA, IDC_CROSS, LWA_ALPHA, SM_CXVIRTUALSCREEN,
             SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
             SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWMINNOACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
-            WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
-            WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+            WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_POPUP,
         },
     },
 };
@@ -163,7 +168,19 @@ enum Selection {
     #[default]
     Pending,
     Cancelled,
+    TooSmall(Region),
     Selected(Region),
+}
+
+impl Selection {
+    fn finish(area: Region) -> Self {
+        let shorter = usize::try_from(area.width.min(area.height)).unwrap_or_default();
+        if shorter < MIN_DECODE_SIZE {
+            Self::TooSmall(area)
+        } else {
+            Self::Selected(area)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -269,7 +286,12 @@ fn paint_selector(hwnd: HWND, current: Region) {
     unsafe { EndPaint(hwnd, &raw const paint) };
 }
 
-unsafe extern "system" fn select_window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn select_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if message == WM_NCCREATE {
         // SAFETY: WM_NCCREATE 按 Win32 合同提供有效 CREATESTRUCTW。
         let created = unsafe { &*(lparam as *const CREATESTRUCTW) };
@@ -302,9 +324,7 @@ unsafe extern "system" fn select_window_proc(hwnd: HWND, message: u32, wparam: W
             WM_LBUTTONUP if active => {
                 if let (Some(start), Some(end)) = (drag.start.take(), mouse_point(hwnd)) {
                     let area = Region::between(start, end);
-                    if area.width >= 2 && area.height >= 2 {
-                        drag.selection.set(Selection::Selected(area));
-                    }
+                    drag.selection.set(Selection::finish(area));
                 }
                 // SAFETY: 清除当前线程前面为框选设置的鼠标捕获。
                 unsafe { ReleaseCapture() };
@@ -368,7 +388,13 @@ impl ScreenCapture {
         capture.pixels = pixels.cast();
         Ok(capture)
     }
+}
 
+trait FrameSource {
+    fn read(&mut self) -> Option<Image<'_>>;
+}
+
+impl FrameSource for ScreenCapture {
     fn read(&mut self) -> Option<Image<'_>> {
         let wait = self.next.saturating_duration_since(Instant::now());
         if !wait.is_zero() {
@@ -473,19 +499,24 @@ impl Outcome {
 fn receive(
     directory: &Path,
     stop: &Cancellation,
-    mut read: impl FnMut(&mut Receiver, Instant) -> Result<Update, Error>,
+    mut source: impl FrameSource,
+    clock: impl Fn() -> Instant,
     mut publish: impl FnMut(Message),
 ) -> Result<PathBuf, Error> {
     let mut receiver = Receiver::new();
     let mut phase = Phase::Waiting;
     let mut last_new = None;
-    let mut reported = Instant::now();
+    let mut reported = clock();
     loop {
         if stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let now = Instant::now();
-        let update = read(&mut receiver, now)?;
+        let image = source.read();
+        let now = clock();
+        let update = match image {
+            Some(image) => receiver.ingest(image, now)?,
+            None => Update::Unreadable,
+        };
         if matches!(update, Update::Received | Update::Complete) {
             last_new = Some(now);
         }
@@ -516,7 +547,7 @@ fn receive(
         }
     }
     // 采集资源在校验及磁盘写入前释放。
-    drop(read);
+    drop(source);
     let verified = receiver.verify(stop)?;
     tracing::info!(status = Phase::Saving.text(), "视觉传输进入新阶段");
     publish(Message::Progress(Phase::Saving, None));
@@ -536,10 +567,10 @@ impl Worker {
         let (send, results) = mpsc::channel();
         let thread = thread::Builder::new().name("visual-transfer".into()).spawn(move || {
             let terminal = match ScreenCapture::new(area) {
-                Ok(mut capture) => {
-                    let result = receive(&directory, &worker_stop, move |receiver, now| {
-                        capture.read().map_or(Ok(Update::Unreadable), |image| receiver.ingest(image, now))
-                    }, |message| { let _ = send.send(message); });
+                Ok(capture) => {
+                    let result = receive(&directory, &worker_stop, capture, Instant::now, |message| {
+                        let _ = send.send(message);
+                    });
                     Outcome::received(result, &worker_stop)
                 }
                 Err(error) => {
@@ -696,7 +727,12 @@ impl Controller {
                     }
                 } else {
                     show_window(main, SW_SHOW);
-                    tracing::info!("视觉传输取消框选，未读取桌面像素");
+                    if let Selection::TooSmall(area) = selection {
+                        tracing::warn!(?area, minimum = MIN_DECODE_SIZE, "视觉传输选区过小，未启动采集");
+                        ui.set_visual_transfer_status(format!("选区宽高至少各 {MIN_DECODE_SIZE} 像素，请重新框选").into());
+                    } else {
+                        tracing::info!("视觉传输取消框选，未读取桌面像素");
+                    }
                 }
             }
             Some(Job::Receiving(worker)) => loop {
@@ -799,6 +835,80 @@ mod tests {
     use super::*;
     use jchtools_visual_transfer::{Sender, MATRIX_SIZE};
 
+    struct Frames<'a> {
+        frames: &'a [&'a [u8]],
+        now: &'a Cell<Instant>,
+    }
+
+    impl FrameSource for Frames<'_> {
+        fn read(&mut self) -> Option<Image<'_>> {
+            let (frame, rest) = self.frames.split_first().unwrap();
+            self.frames = rest;
+            if rest.len() == 1 {
+                self.now.set(self.now.get() + Duration::from_millis(500));
+            }
+            Image::gray(MATRIX_SIZE, MATRIX_SIZE, MATRIX_SIZE, frame)
+        }
+    }
+
+    #[test]
+    fn short_selection_requests_reselection_instead_of_starting_capture() {
+        for (width, height) in [(100, 100), (192, 300), (300, 192), (1, 200)] {
+            let area = Region {
+                width,
+                height,
+                ..Region::default()
+            };
+            assert!(
+                matches!(Selection::finish(area), Selection::TooSmall(actual) if actual == area)
+            );
+        }
+        let area = Region {
+            width: 193,
+            height: 193,
+            ..Region::default()
+        };
+        assert!(matches!(Selection::finish(area), Selection::Selected(actual) if actual == area));
+    }
+
+    #[test]
+    fn rate_and_eta_include_the_wait_for_the_second_frame() {
+        use jchtools_visual_transfer::PAYLOAD_BYTES;
+
+        let directory = tempfile::tempdir().unwrap();
+        let sender = Sender::new(b"a.bin", vec![1; 3 * PAYLOAD_BYTES]).unwrap();
+        let frames = [
+            sender.frame(0).unwrap(),
+            sender.frame(1).unwrap(),
+            sender.frame(2).unwrap(),
+        ];
+        let now = Cell::new(Instant::now());
+        let source = Frames {
+            frames: &[&frames[0], &frames[1], &frames[2]],
+            now: &now,
+        };
+        let mut estimate = None;
+        receive(
+            directory.path(),
+            &Cancellation::new(),
+            source,
+            || now.get(),
+            |message| {
+                if let Message::Progress(Phase::Receiving, Some(amount)) = message {
+                    if amount.received == 2 * PAYLOAD_BYTES {
+                        estimate = Some((amount.rate, amount.remaining));
+                    }
+                }
+            },
+        )
+        .unwrap();
+        let rate = f64::from(u32::try_from(2 * PAYLOAD_BYTES).unwrap());
+        assert_eq!(
+            estimate,
+            Some((Some(rate), Some(Duration::from_millis(500))))
+        );
+    }
+
     #[test]
     fn places_window_on_another_monitor_or_minimizes_when_no_room() {
         let selected = Region { left: -700, top: 20, width: 700, height: 650 };
@@ -817,17 +927,25 @@ mod tests {
         std::fs::write(directory.path().join("message.txt"), b"existing").unwrap();
         let code = Sender::new(b"message.txt", body.to_vec()).unwrap().frame(0).unwrap();
         let blank = vec![128; MATRIX_SIZE * MATRIX_SIZE];
-        let mut frames = [blank.as_slice(), code.as_slice()].into_iter();
+        let now = Cell::new(Instant::now());
+        let source = Frames {
+            frames: &[&blank, &code],
+            now: &now,
+        };
         let mut verifying = None;
         let stop = Cancellation::new();
-        let path = receive(directory.path(), &stop, |receiver, now| {
-            let frame = frames.next().unwrap();
-            receiver.ingest(Image::gray(MATRIX_SIZE, MATRIX_SIZE, MATRIX_SIZE, frame).unwrap(), now)
-        }, |message| {
-            if let Message::Progress(Phase::Verifying, amount) = message {
-                verifying = amount.map(|amount| (amount.received, amount.total));
-            }
-        }).unwrap();
+        let path = receive(
+            directory.path(),
+            &stop,
+            source,
+            || now.get(),
+            |message| {
+                if let Message::Progress(Phase::Verifying, amount) = message {
+                    verifying = amount.map(|amount| (amount.received, amount.total));
+                }
+            },
+        )
+        .unwrap();
         assert_eq!(verifying, Some((body.len(), body.len())));
         assert_eq!(path, directory.path().join("message (1).txt"));
         assert!(!stop.cancel());
@@ -842,14 +960,12 @@ mod tests {
         std::fs::write(&blocked, b"existing").unwrap();
         let frame = Sender::new(b"new.txt", b"new".to_vec()).unwrap().frame(0).unwrap();
         let stop = Cancellation::new();
-        let result = receive(
-            &blocked,
-            &stop,
-            |receiver, now| {
-                receiver.ingest(Image::gray(MATRIX_SIZE, MATRIX_SIZE, MATRIX_SIZE, &frame).unwrap(), now)
-            },
-            |_| (),
-        );
+        let now = Cell::new(Instant::now());
+        let source = Frames {
+            frames: &[&frame],
+            now: &now,
+        };
+        let result = receive(&blocked, &stop, source, || now.get(), |_| ());
         let outcome = Outcome::received(result, &stop);
         assert!(!stop.cancel());
         let Outcome::Failed(detail) = outcome else {
@@ -866,16 +982,25 @@ mod tests {
         let code = Sender::new(b"message.txt", body.to_vec()).unwrap().frame(0).unwrap();
         let stop = Cancellation::new();
         let mut phases = Vec::new();
-        let result = receive(directory.path(), &stop, |receiver, now| {
-            receiver.ingest(Image::gray(MATRIX_SIZE, MATRIX_SIZE, MATRIX_SIZE, &code).unwrap(), now)
-        }, |message| {
-            if let Message::Progress(phase, _) = message {
-                phases.push(phase);
-                if phase == Phase::Saving {
-                    stop.cancel();
+        let now = Cell::new(Instant::now());
+        let source = Frames {
+            frames: &[&code],
+            now: &now,
+        };
+        let result = receive(
+            directory.path(),
+            &stop,
+            source,
+            || now.get(),
+            |message| {
+                if let Message::Progress(phase, _) = message {
+                    phases.push(phase);
+                    if phase == Phase::Saving {
+                        stop.cancel();
+                    }
                 }
-            }
-        });
+            },
+        );
         assert!(matches!(result, Err(Error::Cancelled)));
         assert_eq!(phases, [Phase::Verifying, Phase::Saving]);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);

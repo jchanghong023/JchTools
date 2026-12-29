@@ -73,13 +73,20 @@ fn cleanup_committed(root: &Path) {
         }
         let path = entry.path();
         let Ok(lock) = lock_directory(&path) else { continue };
-        let pending = existing(&path.join(PENDING)).ok().flatten().is_some();
+        match existing(&path.join(PENDING)) {
+            Ok(None) => {}
+            Ok(Some(_)) => continue,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "无法确认部署是否完成，保留备份");
+                continue;
+            }
+        }
         let marker = path.join(CLEANUP);
         let marked = existing(&marker)
             .ok()
             .flatten()
             .is_some_and(|meta| plain(&meta) && meta.is_file());
-        if pending || !marked {
+        if !marked {
             continue;
         }
         let mut retained = false;
@@ -351,7 +358,7 @@ impl Plan {
                 || active != self.root && !(active.parent() == Some(&self.root)
                     && active.file_name().is_some_and(|name| [STAGE_PREFIX, LEGACY_PREFIX]
                         .iter().any(|prefix| numbered(name, prefix).is_some())))
-                || mode == Mode::Replace && self.interrupted()?
+                || self.interrupted()?
             {
                 return Err(unsafe_path());
             }
@@ -368,8 +375,10 @@ impl Plan {
             let update = swap.apply(self, &active, mode)
                 .and_then(|()| result.write_all(output.as_bytes()))
                 .and_then(|()| result.sync_all());
-            swap.finish(update.is_ok());
-            update.map(|()| active)
+            let finish = swap.finish(update.is_ok());
+            update?;
+            finish?;
+            Ok(active)
         })();
         match attempt {
             Ok(installed) => {
@@ -465,6 +474,7 @@ impl Plan {
             if numbered(&entry.file_name(), BACKUP_PREFIX).is_some() {
                 let _directory = lock_directory(&entry.path())?;
                 if existing(&entry.path().join(PENDING))?.is_some() {
+                    tracing::warn!(path = %entry.path().display(), "发现未完成的部署记录，保留原目录");
                     return Ok(true);
                 }
             }
@@ -526,7 +536,7 @@ impl Swap {
         Ok(())
     }
 
-    fn finish(self, commit: bool) {
+    fn finish(self, commit: bool) -> io::Result<()> {
         let mut restored = true;
         let mut cleanup_pending = false;
         for change in self.files.into_iter().rev() {
@@ -555,17 +565,26 @@ impl Swap {
                 let _ = fs::remove_dir(path);
             }
         }
-        if restored && commit && cleanup_pending {
-            // 旧程序仍被前台占用时删除备份失败；保留可重试的清理标记，不阻断新版生效。
-            let _ = new_result(&self.journal.join(CLEANUP)).and_then(|file| file.sync_all());
-            let _ = fs::remove_file(self.journal.join(PENDING));
-            drop(self.journal_lock);
-            return;
+        if !restored {
+            return Err(io::Error::other("部署回退未完成，保留原文件备份和记录"));
         }
-        if restored {
-            let _ = fs::remove_file(self.journal.join(PENDING));
-            drop(self.journal_lock);
-            let _ = fs::remove_dir(&self.journal);
+        if cleanup_pending {
+            // 清理记录落盘后才能解除启动保护，否则保留未完成记录并整套换位。
+            let marker = self.journal.join(CLEANUP);
+            new_result(&marker).and_then(|file| file.sync_all()).inspect_err(|error| {
+                tracing::warn!(path = %marker.display(), %error, "未能持久化备份清理记录，保留未完成记录");
+            })?;
         }
+        let pending = self.journal.join(PENDING);
+        fs::remove_file(&pending).inspect_err(|error| {
+            tracing::warn!(path = %pending.display(), %error, "未能解除部署启动保护，保留部署记录");
+        })?;
+        drop(self.journal_lock);
+        if !cleanup_pending {
+            if let Err(error) = fs::remove_dir(&self.journal) {
+                tracing::warn!(path = %self.journal.display(), %error, "未能移除已完成的部署记录目录");
+            }
+        }
+        Ok(())
     }
 }

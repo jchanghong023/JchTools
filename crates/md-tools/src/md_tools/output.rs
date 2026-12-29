@@ -42,6 +42,26 @@ pub(super) fn create_md_temp_output(dir: &Path) -> Result<(PathBuf, File)> {
     }
 }
 
+/// 只有预检时已获确认的目标可以替换。其余交给文件系统原子判定，避免检查与改名之间被抢占。
+pub(super) fn publish_md_output(source: &Path, target: &Path, replace: bool) -> Result<()> {
+    tracing::debug!(event = "md_output_commit_started", source = %source.display(), target = %target.display(), replace, "开始发布 MD 输出");
+    let result = if replace {
+        std::fs::rename(source, target).map_err(anyhow::Error::from)
+    } else {
+        jchtools_file_core::fsutil::rename_noreplace(source, target)
+    };
+    match &result {
+        Ok(()) => {
+            tracing::debug!(event = "md_output_commit_completed", source = %source.display(), target = %target.display(), replace, "MD 输出已发布")
+        }
+        Err(error) => {
+            let io = error.downcast_ref::<std::io::Error>();
+            tracing::error!(event = "md_output_commit_failed", source = %source.display(), target = %target.display(), replace, error_type = ?io.map(std::io::Error::kind), error_code = io.and_then(std::io::Error::raw_os_error), "MD 输出发布失败");
+        }
+    }
+    result
+}
+
 /// 只删除本任务创建的临时文件；清理失败时把实际保留位置附在原失败上。
 pub(super) fn discard_md_temp(path: &Path, cause: anyhow::Error) -> anyhow::Error {
     match std::fs::remove_file(path) {

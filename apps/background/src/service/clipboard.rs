@@ -281,8 +281,8 @@ fn copy_text_to(clipboard: &impl Clipboard, text: &str) -> Result<(), String> {
         );
         return Err("剪贴板被其他程序占用".into());
     }
+    let mut opened = ClipboardGuard(Some(clipboard));
     let copied = clipboard.empty() && clipboard.write(u32::from(CF_UNICODETEXT), &mut memory);
-    clipboard.close();
     if !copied {
         tracing::error!(
             component = "snap_ocr",
@@ -294,6 +294,17 @@ fn copy_text_to(clipboard: &impl Clipboard, text: &str) -> Result<(), String> {
         );
         return Err("复制到剪贴板失败".into());
     }
+    opened.close().inspect_err(|reason| {
+        tracing::error!(
+            component = "snap_ocr",
+            event = "ocr_copy_failed",
+            stage = "close_clipboard",
+            error_type = "clipboard_close",
+            error = %reason,
+            elapsed_ms = crate::logging::elapsed_ms(started),
+            "OCR 结果写入后关闭剪贴板失败"
+        );
+    })?;
     tracing::info!(
         component = "snap_ocr",
         event = "ocr_copy_completed",
@@ -321,9 +332,9 @@ impl Drop for ClipboardMemory {
     }
 }
 
-struct OpenPngClipboard<'a, C: Clipboard>(Option<&'a C>);
+struct ClipboardGuard<'a, C: Clipboard>(Option<&'a C>);
 
-impl<C: Clipboard> OpenPngClipboard<'_, C> {
+impl<C: Clipboard> ClipboardGuard<'_, C> {
     fn close(&mut self) -> Result<(), String> {
         if self.0.is_some_and(|clipboard| !clipboard.close()) {
             return Err("关闭剪贴板失败，未确认复制完成".into());
@@ -333,10 +344,16 @@ impl<C: Clipboard> OpenPngClipboard<'_, C> {
     }
 }
 
-impl<C: Clipboard> Drop for OpenPngClipboard<'_, C> {
+impl<C: Clipboard> Drop for ClipboardGuard<'_, C> {
     fn drop(&mut self) {
         if let Some(clipboard) = self.0 {
-            clipboard.close();
+            let closed = clipboard.close();
+            tracing::warn!(
+                component = "snap_ocr",
+                event = "ocr_clipboard_cleanup",
+                closed,
+                "复制异常后清理剪贴板"
+            );
         }
     }
 }
@@ -525,7 +542,7 @@ fn copy_png_inner(
         drop(open_perf_guard);
         // 发布区间包含最终状态复核、清空、两种格式移交与关闭；重试等待单独统计。
         jchtools_foundation::perf::perf_span!("snap_clipboard_publish");
-        let mut opened = OpenPngClipboard(Some(clipboard));
+        let mut opened = ClipboardGuard(Some(clipboard));
         // 与取消/失效共用同一把锁，直到最终发布结束；窗口打开后再次检查序列号，
         // 此时其他线程/进程不能在检查与 EmptyClipboard 之间插入新内容。
         let mut current = state
@@ -977,9 +994,20 @@ mod tests {
                 },
                 "write",
             ),
+            (
+                MemoryClipboard {
+                    fail_close_once: Cell::new(true),
+                    ..MemoryClipboard::default()
+                },
+                "close_clipboard",
+            ),
         ] {
             let (result, events) = observe(|| copy_text_to(&clipboard, secret));
             assert!(result.is_err());
+            assert!(!clipboard.opened.get());
+            if expected_stage == "close_clipboard" {
+                assert_eq!(result, Err("关闭剪贴板失败，未确认复制完成".into()));
+            }
             let failure = events
                 .iter()
                 .find(|event| event.field("event") == Some("ocr_copy_failed"))

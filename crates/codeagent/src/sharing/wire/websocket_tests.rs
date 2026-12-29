@@ -237,6 +237,60 @@ fn client_rejects_unsolicited_extensions_and_subprotocols() {
 }
 
 #[test]
+fn oversized_dispatch_rejects_only_its_own_attempt_and_keeps_the_link_writable() {
+    use super::super::{Event, Job, Protocol, RemoteEndpoint, ToNode, Uuid};
+    use serde_json::Value;
+
+    let (socket, peer) = MemStream::pair();
+    let mut session = Protocol::new(WebSocket::new(socket, false, false).unwrap());
+    let mut node = WebSocket::new(peer, true, false).unwrap();
+    let endpoint = RemoteEndpoint::default();
+    let submit = |body| {
+        let attempt = Uuid::new_v4();
+        let rx = endpoint
+            .submit(Job {
+                request: Uuid::new_v4(),
+                proof: 1,
+                attempt,
+                day: 1,
+                body,
+                retry: false,
+                remaining_ms: 30_000,
+            })
+            .unwrap();
+        (attempt, rx)
+    };
+    let (live, active) = submit(Value::Null);
+    endpoint
+        .send_command(&mut session, endpoint.next_command().unwrap())
+        .unwrap();
+    session.flush().unwrap();
+    assert!(matches!(node.recv::<ToNode<'static>>().unwrap(),
+        Some(Packet::Data(ToNode::Dispatch(job))) if job.attempt == live));
+    endpoint.reply(live, Ok(Event::Started)).unwrap();
+    // 正文本身未超限，计入序列化分派信封后才超限。
+    let (_, rejected) = submit(Value::String("a".repeat(MAX_FRAME - 16)));
+    endpoint
+        .send_command(&mut session, endpoint.next_command().unwrap())
+        .unwrap();
+    assert!(matches!(rejected.try_recv(), Ok(Err(Fault::TooLarge(_)))));
+    endpoint
+        .reply(live, Ok(Event::Chunk(Value::Bool(true))))
+        .unwrap();
+    assert!(matches!(active.try_recv(), Ok(Ok(Event::Started))));
+    assert!(matches!(
+        active.try_recv(),
+        Ok(Ok(Event::Chunk(Value::Bool(true))))
+    ));
+    session.send(ToNode::Heartbeat).unwrap();
+    session.flush().unwrap();
+    assert!(matches!(
+        node.recv::<ToNode<'static>>().unwrap(),
+        Some(Packet::Data(ToNode::Heartbeat))
+    ));
+}
+
+#[test]
 fn medium_frames_use_extended_length_and_cannot_be_overwritten() {
     let (peer, socket) = MemStream::pair();
     let mut sender = WebSocket::new(socket, true, false).unwrap();

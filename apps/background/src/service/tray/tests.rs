@@ -607,7 +607,12 @@ impl TrayPlatform for InMemoryTray {
             .map_or(Ok(()), |error| Err(error.into()))
     }
 
-    fn select(&self, _: (), _: &tracing::Span) -> Result<capture_win::SelectedImage, String> {
+    fn select(
+        &self,
+        _: (),
+        _: &tracing::Span,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<capture_win::SelectedImage, String> {
         self.selection_error
             .take()
             .map_or_else(|| Ok(self.selection.take()), |error| Err(error.into()))
@@ -635,6 +640,25 @@ impl TrayPlatform for InMemoryTray {
     }
 }
 
+#[test]
+fn cancelled_queued_capture_finishes_once_and_does_not_cancel_the_next_capture() {
+    let platform = InMemoryTray::default();
+    let (handle, commands) = platform.setup();
+    platform.selection_error.set(Some("下一次框选"));
+    handle.trigger(tracing::Span::none()).unwrap();
+    handle.mark_selection_cancelled();
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::CancelledSelection)
+    ));
+    assert!(commands.try_recv().is_err());
+    handle.trigger(tracing::Span::none()).unwrap();
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::CaptureFailed(reason)) if reason == "下一次框选")
+    );
+}
 #[test]
 fn capture_resolves_to_cancelled_failed_or_selected_without_using_the_desktop() {
     let platform = InMemoryTray::default();

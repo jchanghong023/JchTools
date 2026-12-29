@@ -226,9 +226,9 @@ fn settings_payload(
     let (active, warning) = read_directory()?;
     let mut fields = feature_payload(active.as_deref())?;
     if let Some(root) = active.as_deref().filter(|_| check_protocol) {
-        confirm_capabilities(&mut fields, |command| {
-            jchtools_xberg::xberg_runtime::check_capabilities(
-                root, command, std::time::Duration::from_secs(5), &AtomicBool::new(false),
+        confirm_snapshot(&mut fields, || {
+            jchtools_xberg::xberg_runtime::capability_snapshot(
+                root, std::time::Duration::from_secs(5), &AtomicBool::new(false),
             )
         });
     }
@@ -238,9 +238,22 @@ fn settings_payload(
 
 const PROTOCOL_UNCHECKED: &str = "文件齐全，协议未确认";
 
-fn confirm_capabilities(
+fn confirm_snapshot(
     fields: &mut Fields,
-    mut check: impl FnMut(&str) -> Result<(), String>,
+    query: impl FnOnce() -> Result<serde_json::Value, String>,
+) {
+    // 没有场景需要确认时不连接后台；握手失败也只等待一次。
+    let snapshot = std::cell::LazyCell::new(query);
+    confirm_capabilities(fields, |command| match &*snapshot {
+        Ok(value) => jchtools_xberg::xberg_runtime::validate_capabilities(value, command)
+            .map_err(std::borrow::Cow::Owned),
+        Err(error) => Err(std::borrow::Cow::Borrowed(error.as_str())),
+    });
+}
+
+fn confirm_capabilities<'a>(
+    fields: &mut Fields,
+    mut check: impl FnMut(&str) -> Result<(), std::borrow::Cow<'a, str>>,
 ) {
     for (field, command) in [
         ("document_status", "extract"),
@@ -662,6 +675,67 @@ mod tests {
     fn settings_pump(state: &Rc<RefCell<State>>) -> super::super::UiPump {
         let (channel, receiver) = super::super::control::event_channel();
         super::super::UiPump::new(receiver, state.clone(), EventSender::new(channel))
+    }
+
+    #[test]
+    fn component_actions_follow_their_conflicting_operations() {
+        let ui = crate::gui::model_fixture::model();
+        ui.set_settings_loaded(true);
+        ui.set_convert_runtime_confirmed(true);
+        let available = || {
+            (
+                ui.get_settings_check_enabled(),
+                ui.get_settings_download_enabled(),
+                ui.get_settings_repair_enabled(),
+            )
+        };
+        assert_eq!(available(), (true, true, true));
+        ui.set_visual_transfer_active(true);
+        assert_eq!(available(), (false, false, true));
+        ui.set_visual_transfer_active(false);
+        ui.set_update_install_pending(true);
+        assert_eq!(available(), (false, false, true));
+        ui.set_update_install_pending(false);
+        ui.set_convert_initializing(true);
+        assert_eq!(available(), (false, false, false));
+        ui.set_convert_initializing(false);
+        ui.set_convert_runtime_saving(true);
+        assert_eq!(available(), (false, false, false));
+        ui.set_convert_runtime_saving(false);
+        ui.set_settings_loaded(false);
+        ui.set_settings_load_failed(true);
+        assert_eq!(available(), (true, false, true));
+    }
+
+    #[test]
+    fn one_handshake_serves_all_installed_components_even_when_unreachable() {
+        let mut fields = Fields::new();
+        confirm_snapshot(&mut fields, || panic!("没有已安装组件时不应查询引擎"));
+        for key in ["document_status", "snapshot_status", "media_status"] {
+            fields.insert(key.into(), PROTOCOL_UNCHECKED.into());
+        }
+        let mut offline = fields.clone();
+        let mut calls = 0;
+        confirm_snapshot(&mut offline, || {
+            calls += 1;
+            Err("Xberg 共享接口不可用：无法连接".into())
+        });
+        assert_eq!(calls, 1);
+        for key in ["document_status", "snapshot_status", "media_status"] {
+            assert_eq!(offline[key], "无法确认协议：请检查后台连接");
+        }
+        confirm_snapshot(&mut fields, || {
+            calls += 1;
+            Ok(serde_json::json!({
+                "protocol_version": 2, "cancellation": "cooperative",
+                "timeout_ms": true, "document_snapshot_concurrent": true,
+                "commands": ["cancel", "extract", "ocr_snapshot"]
+            }))
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(fields["document_status"], "已安装");
+        assert_eq!(fields["snapshot_status"], "已安装");
+        assert_eq!(fields["media_status"], "协议不兼容：请使用安装包修复或重装");
     }
 
     #[test]

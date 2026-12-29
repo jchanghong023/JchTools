@@ -137,7 +137,12 @@ fn stage_path(directory: &Path, id: &str) -> Result<PathBuf, String> {
 fn discard_stage_at(directory: &Path, id: &str) -> Result<(), String> {
     let path = stage_path(directory, id)?;
     interaction("discard", &path, Some(id), None, || {
-        fs::remove_file(&path).map_err(|error| format!("无法移除未提交的暂存配置：{error}"))
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            // 后台可能已读取并删除暂存，再拒绝应用配置。
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("无法移除未提交的暂存配置：{error}")),
+        }
     })
 }
 

@@ -29,11 +29,17 @@ def _setting(name: str) -> str:
     return ""
 
 
-def _bypass(host: str, rules: str) -> bool:
+def _bypass(host: str, port: int, rules: str) -> bool:
     for rule in re.split(r"[;\s]+", rules.lower()):
-        if rule == "<local>" and "." not in host and ":" not in host:
+        pattern = rule
+        if rule.count(":") == 1 or "]:" in rule:
+            pattern, _, required = rule.rpartition(":")
+            if not re.fullmatch(r"[0-9]+", required) or (required.lstrip("0") or "0") != str(port):
+                continue
+        if pattern.startswith("[") and pattern.endswith("]"):
+            pattern = pattern[1:-1]
+        if pattern == "<local>" and "." not in host and ":" not in host:
             return True
-        pattern = re.sub(r":\d+$", "", rule)
         if pattern.startswith("*.") and host == pattern[2:]:
             return True
         if re.fullmatch(re.escape(pattern).replace(r"\*", ".*"), host):
@@ -50,7 +56,8 @@ def https_environment(url: str, source: Mapping[str, str]) -> dict[str, str]:
     if _setting("ProxyEnable") != "1":
         return dict(source)
     env = {k: v for k, v in source.items() if k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}}
-    if _bypass(parsed.hostname, _setting("ProxyOverride")):
+    port = parsed.port
+    if _bypass(parsed.hostname, 443 if port is None else port, _setting("ProxyOverride")):
         env["NO_PROXY"] = parsed.hostname
         return env
     server = _setting("ProxyServer")

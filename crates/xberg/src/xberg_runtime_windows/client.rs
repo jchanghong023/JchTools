@@ -414,9 +414,25 @@ pub(super) fn exchange(pipe: File, envelope: &Value, timeout: Duration) -> Resul
     exchange_with_submission(pipe, envelope, timeout, None, || Ok(()))
 }
 
+trait BrokerEnvelope: serde::Serialize {
+    fn request_id(&self) -> &Value;
+}
+
+impl BrokerEnvelope for Value {
+    fn request_id(&self) -> &Value {
+        &self["request"]["id"]
+    }
+}
+
+impl BrokerEnvelope for RequestEnvelope<'_> {
+    fn request_id(&self) -> &Value {
+        &self.request["id"]
+    }
+}
+
 fn exchange_with_submission(
     pipe: File,
-    envelope: &Value,
+    envelope: &impl BrokerEnvelope,
     timeout: Duration,
     submitted: Option<&AtomicBool>,
     before_write: impl FnOnce() -> Result<(), String>,
@@ -436,7 +452,7 @@ fn exchange_with_submission(
 fn exchange_stream(
     mut pipe: impl Read + Write,
     peer_pid: Option<u32>,
-    envelope: &Value,
+    envelope: &impl BrokerEnvelope,
     timeout: Duration,
     submitted: Option<&AtomicBool>,
     deadline: impl FnOnce(Duration) -> Result<IoDeadline, String>,
@@ -444,7 +460,7 @@ fn exchange_stream(
 ) -> Result<Value, String> {
     let started = Instant::now();
     let mut stage = "io_deadline";
-    let request_id = super::diagnostic_id(envelope["request"]["id"].as_str());
+    let request_id = super::diagnostic_id(envelope.request_id().as_str());
     tracing::debug!(
         event = "xberg_exchange_started",
         request_id,
@@ -466,7 +482,7 @@ fn exchange_stream(
         stage = "read_and_protocol";
         let response = read_broker_terminal(
             &mut BufReader::new(pipe),
-            &envelope["request"]["id"],
+            envelope.request_id(),
             submitted,
             submitted.is_some().then_some(&mut deadline),
         )?;
@@ -590,16 +606,17 @@ pub(crate) fn request_cli(
 }
 
 #[derive(serde::Serialize)]
-struct CliEnvelope<'a> {
+struct RequestEnvelope<'a> {
     runtime_dir: &'a Path,
     request: &'a Value,
     acknowledge_submission: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     cancel_on_disconnect: bool,
-    diagnostic: CliDiagnostic<'a>,
+    diagnostic: RequestDiagnostic<'a>,
 }
 
 #[derive(serde::Serialize)]
-struct CliDiagnostic<'a> {
+struct RequestDiagnostic<'a> {
     parent_operation_id: &'a str,
     caller_pid: u32,
 }
@@ -632,12 +649,12 @@ fn exchange_cli(
     let submitted = AtomicBool::new(false);
     write_json_checked(
         &mut pipe,
-        &CliEnvelope {
+        &RequestEnvelope {
             runtime_dir: root,
             request,
             acknowledge_submission: snapshot,
             cancel_on_disconnect: snapshot,
-            diagnostic: CliDiagnostic {
+            diagnostic: RequestDiagnostic {
                 parent_operation_id,
                 caller_pid: std::process::id(),
             },
@@ -945,14 +962,11 @@ trait RequestIo: Clone + Send + Sync + 'static {
     fn exchange_request(
         &self,
         pipe: Self::Pipe,
-        envelope: &Value,
+        envelope: &RequestEnvelope<'_>,
         timeout: Duration,
         submitted: Option<&AtomicBool>,
         before_write: impl FnOnce() -> Result<(), String>,
-    ) -> Result<Value, String> {
-        before_write()?;
-        self.exchange(pipe, envelope, timeout, submitted)
-    }
+    ) -> Result<Value, String>;
 
     fn now(&self) -> Instant {
         Instant::now()
@@ -1003,7 +1017,7 @@ impl RequestIo for WindowsRequestIo {
     fn exchange_request(
         &self,
         pipe: File,
-        envelope: &Value,
+        envelope: &RequestEnvelope<'_>,
         timeout: Duration,
         submitted: Option<&AtomicBool>,
         before_write: impl FnOnce() -> Result<(), String>,
@@ -1069,7 +1083,16 @@ fn request_on<I: RequestIo>(
     let exchange_timeout = remaining
         .checked_add(QUERY_TIMEOUT)
         .ok_or("Xberg 请求期限过大，未提交推理")?;
-    let envelope = json!({"runtime_dir":root, "request":value, "acknowledge_submission":acknowledge_submission, "diagnostic":{"parent_operation_id":parent_operation_id,"caller_pid":std::process::id()}});
+    let envelope = RequestEnvelope {
+        runtime_dir: &root,
+        request: value,
+        acknowledge_submission,
+        cancel_on_disconnect: false,
+        diagnostic: RequestDiagnostic {
+            parent_operation_id,
+            caller_pid: std::process::id(),
+        },
+    };
     let (send, receive) = mpsc::channel();
     let submitted = AtomicBool::new(false);
     let write_started = AtomicBool::new(false);
@@ -1363,6 +1386,19 @@ mod tests {
             (pipe.reply)(envelope, submitted)
         }
 
+        fn exchange_request(
+            &self,
+            pipe: TestPipe,
+            envelope: &RequestEnvelope<'_>,
+            timeout: Duration,
+            submitted: Option<&AtomicBool>,
+            before_write: impl FnOnce() -> Result<(), String>,
+        ) -> Result<Value, String> {
+            let frame = serde_json::to_value(envelope).unwrap();
+            before_write()?;
+            self.exchange(pipe, &frame, timeout, submitted)
+        }
+
         fn now(&self) -> Instant {
             *self.clock.lock().unwrap()
         }
@@ -1556,6 +1592,8 @@ mod tests {
         let io = InMemoryBroker::new([
             pipe(true, Some(31), |envelope, submitted| {
                 assert_eq!(envelope["acknowledge_submission"], true);
+                assert_eq!(envelope["request"]["image_base64"], "YWJj");
+                assert!(envelope.get("cancel_on_disconnect").is_none());
                 let id = &envelope["request"]["id"];
                 let ack = submission_acknowledgement(&envelope["request"], 41);
                 let bytes = broker_frame(&envelope["request"], ack);
@@ -1577,7 +1615,7 @@ mod tests {
         let error = request_on(
             io.clone(),
             folder.path(),
-            &json!({"id":"shot-9","command":"ocr_snapshot"}),
+            &json!({"id":"shot-9","command":"ocr_snapshot","image_base64":"YWJj"}),
             Duration::from_secs(5),
             &AtomicBool::new(false),
             "outer-shot",

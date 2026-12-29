@@ -105,6 +105,17 @@ pub struct OldStyleTail<'a> {
     /// 该族主包的扩展名（`zip` 或 `rar`）。
     pub main_ext: &'static str,
 }
+impl OldStyleTail<'_> {
+    /// 新式 `.partN.rar` 优先归入新式卷族，不能兼作 `.partN.r00` 的老式主包。
+    pub fn main_name(&self) -> Option<String> {
+        let name = format!("{}.{}", self.stem, self.main_ext);
+        if self.main_ext == "rar" && part_rar_regex().is_match(&name) {
+            return None;
+        }
+        Some(name)
+    }
+}
+
 pub fn old_style_tail(name_lower: &str) -> Option<OldStyleTail<'_>> {
     let bytes = name_lower.as_bytes();
     // 形态：倒数第四字节是 `.`，倒数第三是 `z`/`r`，末两位是数字（`.z01`/`.r00`）。
@@ -139,25 +150,16 @@ pub fn count_tail_only_old_style_groups(names_lower: &[String]) -> u64 {
         .map(|name| fsutil::fold_rel(name))
         .collect();
     let mut seen: HashSet<(String, &'static str)> = HashSet::new();
-    let rar_suffix = fsutil::fold_rel(".rar");
-    let zip_suffix = fsutil::fold_rel(".zip");
     let mut count = 0u64;
     for name in names_lower {
         let Some(tail) = old_style_tail(name) else {
             continue;
         };
-        let mut key = fsutil::fold_rel(tail.stem);
-        let stem_length = key.len();
-        key.push_str(if tail.main_ext == "rar" {
-            &rar_suffix
-        } else {
-            &zip_suffix
-        });
-        if files.contains(&key) {
-            continue;
-        }
-        key.truncate(stem_length);
-        if !seen.insert((key, tail.main_ext)) {
+        if tail
+            .main_name()
+            .is_some_and(|name| files.contains(&fsutil::fold_rel(&name)))
+            || !seen.insert((fsutil::fold_rel(tail.stem), tail.main_ext))
+        {
             continue;
         }
         count += 1;

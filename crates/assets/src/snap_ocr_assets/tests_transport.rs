@@ -192,6 +192,40 @@ fn response_body_writes_file_and_reports_percent_progress() {
 }
 
 #[test]
+fn response_body_reports_each_changed_percentage_once() {
+    struct SlowReader(u16);
+    impl Read for SlowReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0 == 0 || buf.is_empty() {
+                return Ok(0);
+            }
+            self.0 -= 1;
+            buf[0] = 42;
+            Ok(1)
+        }
+    }
+
+    let root = tempfile::tempdir().expect("创建测试目录");
+    let partial = root.path().join("asset.part");
+    let response = Response::builder()
+        .body(Body::builder().reader(SlowReader(200)))
+        .expect("构造逐字节响应");
+    let mut messages = Vec::new();
+    super::download_response_body(
+        response,
+        &partial,
+        200,
+        &AtomicBool::new(false),
+        &mut |message| messages.push(message),
+    )
+    .expect("逐字节读取完成");
+    assert_eq!(fs::read(partial).unwrap(), [42; 200]);
+    assert!(messages
+        .into_iter()
+        .eq((0..=100).map(|p| format!("下载进度：{p}%"))));
+}
+
+#[test]
 fn response_body_with_zero_expected_size_reports_byte_progress() {
     let root = tempfile::tempdir().expect("创建测试目录");
     let partial = root.path().join("asset.part");

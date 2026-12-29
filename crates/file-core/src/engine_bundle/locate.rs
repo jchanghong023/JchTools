@@ -59,8 +59,9 @@ fn vet_candidate(
     if problems.is_empty() {
         return Some(directory.join(engine_name()));
     }
-    reject_candidate(reject_label, problems);
-    failures.push(candidate_failure_line(fail_label, directory, problems));
+    let failure = candidate_failure_line(fail_label, directory, problems);
+    reject_candidate(reject_label, problems, &failure);
+    failures.push(failure);
     None
 }
 
@@ -230,7 +231,7 @@ fn join_problems(problems: &[Problem]) -> String {
 
 /// 候选因校验问题被拒绝时写入受控诊断日志。
 /// 拒绝只表示「不使用该候选」：其中的文件一律不删除、不改写。
-fn reject_candidate(context: &str, problems: &[Problem]) {
+fn reject_candidate(context: &str, problems: &[Problem], failure: &str) {
     tracing::warn!(
         component = "engine_bundle",
         event = "engine_candidate_rejected",
@@ -238,6 +239,7 @@ fn reject_candidate(context: &str, problems: &[Problem]) {
         stage = "candidate_validation",
         error_type = "candidate_validation_failed",
         problem_count = problems.len(),
+        reason = failure,
         "7-Zip 候选未通过清单校验"
     );
 }
@@ -278,20 +280,22 @@ fn validate_external_manifest(manifest: &serde_json::Value) -> Result<()> {
         let asset = manifest[kind]
             .as_object()
             .with_context(|| format!("随包引擎清单缺少 {kind} 信息"))?;
-        let name = asset["name"]
-            .as_str()
-            .with_context(|| format!("随包引擎清单缺少 {kind} 名称"))?;
+        let required = |key: &str, field: &str| {
+            asset
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .with_context(|| format!("随包引擎清单缺少 {kind} 的 {field}"))
+        };
+        let name = required("name", "名称")?;
         if name != expected_name.as_str() {
             bail!("随包引擎清单的 {kind} 名称与版本不匹配");
         }
         let expected_url =
             format!("https://github.com/ip7z/7zip/releases/download/{version}/{name}");
-        if asset["url"].as_str() != Some(expected_url.as_str()) {
+        if required("url", "URL")? != expected_url {
             bail!("随包引擎清单的 {kind} URL 不是对应官方 release");
         }
-        let hash = asset["sha256"]
-            .as_str()
-            .with_context(|| format!("随包引擎清单缺少 {kind} 的 sha256"))?;
+        let hash = required("sha256", "sha256")?;
         if !valid_sha256(hash) {
             bail!("随包引擎清单中的 {kind} sha256 格式无效");
         }

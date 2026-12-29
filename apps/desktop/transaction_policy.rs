@@ -425,7 +425,12 @@ mod tests {
         let cli = temp.path().join("jchocr.exe");
         let target = cli.to_string_lossy().replace('/', "\\");
         fs::write(&cli, format!("MZ{LEGACY_HELP}"))?;
+        let installed = temp.path().join("installed");
+        fs::create_dir(&installed)?;
+        fs::copy(&cli, installed.join("jchocr.exe"))?;
         let valid = uninstall_fixture("app", &target, 0);
+        fs::write(&ledger, &valid)?;
+        assert_eq!(legacy_cli(&ledger, "app", &cli, &installed), 0);
         for damaged in [
             {
                 let mut reversed_length = valid.clone();
@@ -441,7 +446,7 @@ mod tests {
             uninstall_fixture_data("app", 0, &[0xfe, 0, 0, 0, 0, 0xff]),
         ] {
             fs::write(&ledger, damaged)?;
-            assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
+            assert_eq!(legacy_cli(&ledger, "app", &cli, &installed), 1);
         }
         Ok(())
     }

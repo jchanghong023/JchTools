@@ -395,7 +395,7 @@ fn parse_override(override_list: Option<&str>) -> Vec<BypassRule> {
 }
 
 /// 方括号内是 IPv6 字面量；裸 IPv6 例外不带端口。畸形限定不退化为无端口例外。
-fn split_host_port(value: &str) -> Option<(&str, Option<u16>)> {
+pub(crate) fn split_host_port(value: &str) -> Option<(&str, Option<u16>)> {
     let (host, port) = if let Some(rest) = value.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
         if tail.is_empty() {
@@ -439,7 +439,11 @@ fn rule_matches(rule: &BypassRule, scheme: &str, host: &str, port: u16) -> bool 
     }
     let pattern = pattern.trim_end_matches('.');
     if matches!(rule, BypassRule::Exact(_)) {
-        return host.eq_ignore_ascii_case(pattern);
+        return host.eq_ignore_ascii_case(pattern)
+            || (pattern.contains(':')
+                && pattern
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok_and(|address| host.parse() == Ok(address)));
     }
     if let Some(suffix) = pattern
         .strip_prefix("*.")
@@ -961,6 +965,24 @@ mod tests {
             proxy.endpoint_for_url("https://[::2]/a"),
             Some("http://127.0.0.1:7890".to_string())
         );
+    }
+
+    #[test]
+    fn equivalent_ipv6_bypass_preserves_scheme_and_port() {
+        let proxy = SystemProxy::from_registry_values(
+            1,
+            Some("p:1"),
+            Some("https://[2001:0db8:0:0:0:0:0:1]:443;2001:db8::2"),
+        );
+        assert_eq!(proxy.endpoint_for_url("https://[2001:db8::1]/"), None);
+        assert_eq!(proxy.endpoint_for_url("http://[2001:0db8:0:0:0:0:0:2]:81/"), None);
+        for url in [
+            "http://[2001:db8::1]:443/",
+            "https://[2001:db8::1]:8443/",
+            "https://[2001:db8::3]/",
+        ] {
+            assert_eq!(proxy.endpoint_for_url(url).as_deref(), Some("http://p:1"));
+        }
     }
 
     // 覆盖 P-09：精确 IPv6 或畸形端口条目不能按首个冒号截成另一主机，

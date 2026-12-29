@@ -29,6 +29,8 @@ fn make_ctx<'a>(control: &'a Control, shared: &'a GitShared, log: &'a dyn Fn(&st
         shared,
         log,
         unit: Duration::ZERO,
+        branch: "main",
+        push_url: crate::git_tools::testing::URL,
     }
 }
 
@@ -202,6 +204,21 @@ fn merge_ahead_does_not_report_an_uncommitted_merge_as_success() {
     ]);
     let mut fetched = true;
     assert!(text_of(fetch_and_merge(&git, root, "origin", "main", &ctx, &mut fetched)).contains("自动合并未完成"));
+    git.assert_exhausted();
+}
+
+#[test]
+fn branch_with_matching_tag_still_checks_its_merge_options() {
+    let git = FakeGit::new(vec![
+        fail(&["diff", "--cached", "--quiet", "--exit-code"], 1, ""),
+        any_ok("false\n"),
+        ok(&["symbolic-ref", "HEAD"], "refs/heads/main\n"),
+        ok(
+            &["config", "--get", "branch.main.mergeOptions"],
+            "--autostash\n",
+        ),
+    ]);
+    assert!(autostash_would_lose_staging(&git, Path::new("."), &Control::default()).unwrap());
     git.assert_exhausted();
 }
 

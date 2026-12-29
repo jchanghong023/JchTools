@@ -9,13 +9,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.release_cnb import child_environment
-from scripts.release_evidence import confirm_delivery
+from scripts.release_evidence import SummaryError, confirm_delivery
 from scripts.release_record import (
     INSTALLER_PREFIX,
     RECORD_NAME,
@@ -56,6 +57,8 @@ FORMAL_ARTIFACT_FILES = 2
 BUILD_INTENT_NAME = re.compile(r"formal-build-([0-9]+\.[0-9]+\.[0-9]+)-([1-9][0-9]*)-([1-9][0-9]*)")
 READBACK_DELAYS = (0, 1, 2, 3)
 READBACK_TIMEOUT = 8
+BUILD_APPROVAL = "前序构建工件不可用；经显式指定仅允许更高版本"
+DRAFT_APPROVAL = "前序原工件不可用；经显式指定仅允许更高版本"
 
 
 def tag_version(release: dict[str, object]) -> str | None:
@@ -149,6 +152,56 @@ class GitHub:
             "源运行并非本仓指定的手动正式发布工作流。",
         )
         return source
+
+    def approvals(self, reservation: str) -> dict[str, str]:
+        # 正式构建留痕就是该次预检日志；只信任指定运行中已核对的替代关系。
+        match = BUILD_INTENT_NAME.fullmatch(reservation)
+        if match is None:
+            message = "替代关系缺少有效的正式构建留痕名。"
+            raise RuntimeError(message)
+        version, run_id, attempt = match.groups()
+        _ = self.source_run(run_id, attempt)
+        with tempfile.TemporaryDirectory(dir=self.journal.path.parent) as directory:
+            self.journal.event("GitHub 前序构建留痕", "读取", artifact=reservation)
+            result = self.run(
+                "run", "download", run_id, "--repo", REPOSITORY, "--name", reservation, "--dir", directory
+            )
+            self.journal.event("GitHub 前序构建留痕", "返回", artifact=reservation, exit_code=result.returncode)
+            require(result.returncode == 0, "前序构建留痕不可读取，不能确认历史替代关系。")
+            rows = Journal(Path(directory) / "delivery.jsonl").entries()
+        require(
+            rows
+            and rows[0].get("workflow_run") == run_id
+            and rows[0].get("workflow_attempt") == attempt
+            and any(
+                row.get("stage") == "GitHub 正式前序"
+                and row.get("candidate") == version
+                and row.get("state") == "已核对"
+                for row in rows
+            ),
+            "前序构建留痕与正式运行或版本不符。",
+        )
+        approved: dict[str, str] = {}
+        for row in rows:
+            if row.get("state") != "已核对":
+                continue
+            if row.get("stage") == BUILD_APPROVAL:
+                name = tag = text(row.get("reservation"))
+            elif row.get("stage") == DRAFT_APPROVAL:
+                tag = text(row.get("supersede_tag"))
+                other = suffix_version(tag.removeprefix("v"))
+                source_run = identifier(row.get("source_run"))
+                source_attempt = identifier(row.get("source_attempt"))
+                name = f"formal-build-{other}-{source_run}-{source_attempt}"
+            else:
+                continue
+            previous = BUILD_INTENT_NAME.fullmatch(name)
+            require(
+                previous and version_key(previous[1]) < version_key(version) and name not in approved,
+                "前序构建留痕中的替代关系冲突。",
+            )
+            approved[name] = tag
+        return approved
 
     def original(self, work: Path, run_id: str, attempt: str) -> tuple[Record, Path]:
         source = self.source_run(run_id, attempt)
@@ -378,8 +431,7 @@ def confirm_lost_original(gh: GitHub, release: dict[str, object]) -> tuple[str, 
     require(not artifacts or (mapping(artifacts[0]).get("name") == name
                               and mapping(artifacts[0]).get("expired") is True),
             "原工件仍可从 Actions 恢复，只能续办原运行。")
-    gh.journal.event("前序原工件不可用；经显式指定仅允许更高版本", "已核对", artifact=name,
-                     supersede_tag=release.get("tag_name"), source_run=run_id, source_attempt=attempt)
+    gh.journal.event("前序原工件不可用", "已核对", artifact=name, tag=release.get("tag_name"))
     return run_id, attempt
 
 
@@ -387,7 +439,7 @@ def confirm_lost_original(gh: GitHub, release: dict[str, object]) -> tuple[str, 
 class Predecessor:
     published: tuple[str, int, str] | None
     latest: tuple[int, str] | None
-    superseded_build: str | None
+    drafts: tuple[tuple[str, str], ...]
 
 
 def before_publish(gh: GitHub, version: str, record: Record | None = None,
@@ -420,20 +472,18 @@ def before_publish(gh: GitHub, version: str, record: Record | None = None,
             pending.append((other, release))
 
     prior = max(published, key=lambda item: (version_key(item[0]), item[1]), default=None)
-    superseded_build = None
+    drafts: list[tuple[str, str]] = []
     for other, draft in pending:
         if prior is not None and version_key(other) <= version_key(prior[0]):
             continue
-        require(draft.get("tag_name") == supersede_tag and superseded_build is None,
-                "GitHub 前序草稿尚未完成；须以原记录续办，不允许并行推进。")
+        require(supersede_tag, "GitHub 前序草稿尚未完成；须以原记录续办，不允许并行推进。")
         run_id, attempt = confirm_lost_original(gh, draft)
-        superseded_build = f"formal-build-{other}-{run_id}-{attempt}"
-    require(supersede_tag is None or BUILD_INTENT_NAME.fullmatch(supersede_tag) or superseded_build is not None,
-            "指定标签不是已确认遗失原件的未决 GitHub 草稿。")
+        drafts.append((f"formal-build-{other}-{run_id}-{attempt}", text(draft.get("tag_name"))))
     gh.journal.event("GitHub 正式前序", "已核对", candidate=version,
                      published=prior[2] if prior else None, latest=latest.get("tag_name") if latest else None)
-    return Predecessor(prior, (number(latest.get("id")), text(latest.get("tag_name"))) if latest else None,
-                       superseded_build)
+    return Predecessor(
+        prior, (number(latest.get("id")), text(latest.get("tag_name"))) if latest else None, tuple(sorted(drafts))
+    )
 
 
 @dataclass(frozen=True)
@@ -446,7 +496,8 @@ def check_build_intents(gh: GitHub, version: str, prior: Predecessor, supersede_
                         record: Record | None = None) -> None:
     artifacts = gh.artifacts()
     live = {text(item.get("name")) for item in artifacts if item.get("expired") is False}
-    superseded_build = False
+    pending = dict(prior.drafts)
+    require(len(pending) == len(prior.drafts), "同一正式构建留痕对应多个前序草稿。")
     for item in artifacts:
         name = text(item.get("name"))
         match = BUILD_INTENT_NAME.fullmatch(name)
@@ -458,15 +509,36 @@ def check_build_intents(gh: GitHub, version: str, prior: Predecessor, supersede_
                     f"该版本已开始正式构建，请使用原运行 {run_id} / {attempt} 续办，不得重编同版。")
             continue
         after_prior = prior.published is None or version_key(other_version) > version_key(prior.published[0])
-        if name == prior.superseded_build or not after_prior:
+        if not after_prior:
             continue
-        require(name == supersede_tag and version_key(version) > version_key(other_version),
-                f"运行 {run_id} / {attempt} 的正式发布仍未完成；请先续办。")
+        require(
+            version_key(version) > version_key(other_version),
+            f"运行 {run_id} / {attempt} 的正式发布仍未完成；请先续办。",
+        )
         require(f"formal-release-{run_id}-{attempt}" not in live, "原运行工件仍可恢复，只能按原件续办。")
-        gh.journal.event("前序构建工件不可用；经显式指定仅允许更高版本", "已核对", reservation=name)
-        superseded_build = True
-    require(not (supersede_tag and BUILD_INTENT_NAME.fullmatch(supersede_tag)) or superseded_build,
-            "指定的正式构建留痕不存在、已经过期或不是未决前序。")
+        _ = pending.setdefault(name, name)
+    if not pending and supersede_tag is None:
+        return
+    selected = [name for name, tag in pending.items() if tag == supersede_tag]
+    require(len(selected) == 1, "须明确指定唯一未决前序的草稿标签或正式构建留痕名。")
+    reservation = selected[0]
+    inherited = gh.approvals(reservation) if len(pending) > 1 else {}
+    for name, tag in pending.items():
+        require(name == reservation or inherited.get(name) == tag, f"前序 {tag} 没有对应的替代授权，须先续办。")
+    # 每次预检把仍未决的整条授权链写进本次留痕，后续只需读取直接前序。
+    for name, tag in pending.items():
+        if name == tag:
+            gh.journal.event(BUILD_APPROVAL, "已核对", reservation=name, supersede_tag=supersede_tag)
+        else:
+            _, run_id, attempt = name.rsplit("-", 2)
+            gh.journal.event(
+                DRAFT_APPROVAL,
+                "已核对",
+                artifact=f"formal-release-{run_id}-{attempt}",
+                supersede_tag=tag,
+                source_run=run_id,
+                source_attempt=attempt,
+            )
 
 
 def publish(gh: GitHub, work: Path, record: Record, installer: Path, options: Options) -> None:
@@ -563,6 +635,8 @@ def main() -> None:
                   workflow_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"))
     try:
         execute(args, GitHub(journal))
+    except SummaryError as error:
+        sys.exit(str(error))
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
         journal.event(args.stage, "未完成；已写入的状态以远端回读为准", error=str(error))
         sys.exit(f"GitHub 发布未确认：{error}")

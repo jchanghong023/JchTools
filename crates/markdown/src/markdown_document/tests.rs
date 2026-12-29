@@ -908,6 +908,52 @@ fn media_directory_control_chars_are_encoded_without_changing_media_path() {
 }
 
 #[test]
+fn invalid_outer_image_preserves_the_nested_reference() {
+    let envelope = response(&json!({
+        "content": "![说明](external.png ![图](image_0.png))",
+        "images": [{"image_index": 0, "format": "png", "data": [42]}]
+    }));
+    let output = parse_document_response(&envelope, "m").unwrap();
+    assert_eq!(
+        output.markdown,
+        "![说明](external.png ![图](m/image_0.png))"
+    );
+    assert_eq!(
+        output.media,
+        [MediaFile {
+            relative: "m/image_0.png".into(),
+            bytes: vec![42],
+        }]
+    );
+    assert!(output.warnings.is_empty());
+}
+
+#[test]
+fn inline_code_cannot_close_in_a_different_block() {
+    for content in [
+        "# 标题 `\n![图](image_0.png)\n`",
+        "正文 ` ![图](image_0.png)\r\n## 标题 `",
+        "正文 ` ![图](image_0.png)\n---\n`",
+        "正文 ` ![图](image_0.png)\n> 引用 `",
+        "> 标题 ` ![图](image_0.png)\n> # 新标题 `",
+        "- 正文 ` ![图](image_0.png)\n- 下一项 `",
+    ] {
+        let envelope = response(&json!({
+            "content": content,
+            "images": [{"image_index": 0, "format": "png", "data": [42]}]
+        }));
+        let output = parse_document_response(&envelope, "m").unwrap();
+        assert_eq!(
+            output.markdown,
+            content.replace("image_0.png", "m/image_0.png")
+        );
+        assert_eq!(output.media.len(), 1);
+        assert_eq!(output.media[0].bytes, [42]);
+        assert!(output.warnings.is_empty());
+    }
+}
+
+#[test]
 fn malformed_link_does_not_hide_later_references_and_valid_title_stays_literal() {
     let content = concat!(
         "[a](<bad<target> ![图](image_0.png))\n",

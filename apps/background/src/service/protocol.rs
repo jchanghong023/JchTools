@@ -901,6 +901,7 @@ pub(super) fn diagnostic_command(command: Option<&str>) -> &'static str {
         Some("open-settings") => "open-settings",
         Some("save-settings") => "save-settings",
         Some("save-copy-settings") => "save-copy-settings",
+        Some("save-autostart") => "save-autostart",
         Some("attach-main-exe") => "attach-main-exe",
         Some("retry-load") => "retry-load",
         Some("capture") => "capture",

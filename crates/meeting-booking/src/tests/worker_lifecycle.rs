@@ -14,6 +14,58 @@ fn save(task: &Task) -> Result<()> {
 }
 
 #[test]
+fn startup_retries_the_transaction_under_lease_and_checks_identity_again() -> Result<()> {
+    for replace in [false, true] {
+        fresh();
+        let task = Task {
+            id: Uuid::new_v4().to_string(),
+            phase: Phase::Stopping,
+            launched: B,
+            pending: Some("original".into()),
+            rounds: 2,
+            ..Task::default()
+        };
+        save(&task)?;
+        let db = store::connect()?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_start BEFORE UPDATE OF task ON meeting_state
+             BEGIN SELECT RAISE(ABORT, '临时写入失败'); END;",
+        )
+        .map_err(|e| e.to_string())?;
+        let mut retried = false;
+        let result = start_registered_with(&task.id, || {
+            assert!(!retried);
+            retried = true;
+            assert!(store::lease().unwrap().is_none());
+            let mut current = store::read(&db).unwrap();
+            assert_eq!(current.launched, B);
+            assert_eq!(current.pending.as_deref(), Some("original"));
+            db.execute_batch("DROP TRIGGER fail_start").unwrap();
+            if replace {
+                current.id = "replacement".into();
+                save(&current).unwrap();
+            }
+        });
+        assert!(retried);
+        let saved = store::read(&db)?;
+        assert_eq!(saved.rounds, 2);
+        if replace {
+            assert_eq!(result, Err("任务已更换".into()));
+            assert_eq!(saved.id, "replacement");
+            assert_eq!(saved.launched, B);
+            assert_eq!(saved.pending.as_deref(), Some("original"));
+        } else {
+            result?;
+            assert_eq!(saved.id, task.id);
+            assert_eq!(saved.launched, 0);
+            assert_eq!(saved.phase, Phase::Stopped);
+        }
+        assert!(store::lease()?.is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn worker_rejects_expired_launch_and_releases_lease_after_stop() -> Result<()> {
     fresh();
     let id = Uuid::new_v4().to_string();

@@ -7,7 +7,7 @@ mod cli;
 #[cfg(windows)]
 pub use cli::{pending_cli_owns, repair_cli};
 mod migration;
-pub use migration::{group_dir, group_dir_with, read_group_dir, Group};
+pub use migration::{group_dir, read_group_dir, Group};
 
 pub fn state_dir() -> Result<PathBuf, String> {
     let id = crate::logging::new_operation_id();
@@ -417,4 +417,3 @@ mod tests {
 pub(crate) fn installed_directory() -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
-

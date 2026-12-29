@@ -359,6 +359,77 @@ fn cs12_cs13_cs15_cs17_upgrades_legacy_history_and_preserves_late_settlement() {
 }
 
 #[test]
+fn cs16_live_metrics_follow_new_nodes_completion_late_usage_and_calendar_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    assert!(ledger.metrics(JAN).unwrap().is_empty());
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    let attempt = Uuid::new_v4();
+    ledger.begin(attempt, A, EMPLOYEE, JAN).unwrap();
+    assert_eq!(ledger.metrics(JAN).unwrap()[&A][0].success, "—");
+    ledger
+        .finish(
+            attempt,
+            A,
+            Sample {
+                success: true,
+                first_ms: Some(120),
+                generation_ms: 2_000,
+                ..Sample::default()
+            },
+        )
+        .unwrap();
+    let metrics = ledger.metrics(JAN).unwrap();
+    assert_eq!(metrics[&A][0].success, "100.0%");
+    assert_eq!(metrics[&A][0].speed, "—");
+    ledger.settle(attempt, A, amount(2, 10, 12)).unwrap();
+    for day in [JAN, JAN, FEB] {
+        let metrics = ledger.metrics(day).unwrap();
+        let [today, month, all] = &metrics[&A];
+        assert_eq!(all.speed, "5.0 Token/s");
+        for range in [today, month] {
+            assert_eq!(range.speed, if day == JAN { "5.0 Token/s" } else { "—" });
+        }
+    }
+}
+
+#[test]
+fn cs16_cached_metrics_follow_external_commits_and_surface_read_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let reader = Ledger::open(root.path()).unwrap();
+    let writer = Ledger::open(root.path()).unwrap();
+    reader
+        .db
+        .lock()
+        .unwrap()
+        .busy_timeout(Duration::ZERO)
+        .unwrap();
+    writer.register(A, "192.0.2.10", "").unwrap();
+    let attempt = Uuid::new_v4();
+    writer.begin(attempt, A, EMPLOYEE, JAN).unwrap();
+    assert_eq!(reader.metrics(JAN).unwrap()[&A][0].success, "—");
+    writer
+        .finish(
+            attempt,
+            A,
+            Sample {
+                success: true,
+                ..Sample::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(reader.metrics(JAN).unwrap()[&A][0].success, "100.0%");
+
+    let mut db = writer.db.lock().unwrap();
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Exclusive)
+        .unwrap();
+    assert!(reader.metrics(JAN).is_err());
+    tx.rollback().unwrap();
+    assert_eq!(reader.metrics(JAN).unwrap()[&A][0].success, "100.0%");
+}
+
+#[test]
 fn cs16_metrics_weight_samples_across_days_and_exclude_unusable_samples() {
     let root = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(root.path()).unwrap();

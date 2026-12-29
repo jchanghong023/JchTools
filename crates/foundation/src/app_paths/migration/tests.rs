@@ -106,7 +106,7 @@ fn old_active_writer_and_interrupted_publish_preserve_original_and_retry_after_r
     assert_eq!(group_dir(root, group).unwrap(), root, "仍有旧位置的使用者，不得切换写入");
     end_legacy_session(root, "meeting-booking");
     let target = root.join(group.destination());
-    assert_eq!(select(root, group, || Ok(()), |stage, destination| {
+    assert_eq!(select(root, group, |stage, destination| {
         assert!(!destination.exists());
         assert_eq!(value(stage, "meeting.sqlite3", "SELECT task FROM meeting_state"), "submitted");
         assert!(stage.join(MARKER).is_file());
@@ -224,6 +224,38 @@ fn legacy_file_writer_delays_copy_until_all_fallback_users_release() {
     let selected = group_dir(root, group).unwrap();
     assert_ne!(selected, root);
     assert_eq!(fs::read(selected.join("cross-clipboard.json")).unwrap(), b"new-ack");
+}
+
+#[test]
+fn invalid_task_database_blocks_commit_and_allows_retry_after_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let task = root.join("tasks/old");
+    let database = task.join("task.sqlite3");
+    fs::create_dir_all(&database).unwrap();
+    fs::write(database.join("original"), b"keep").unwrap();
+    fs::create_dir(root.join("tasks/unrelated")).unwrap();
+    let group = Group::FileTasks;
+    let error = group_dir(root, group).unwrap_err();
+    assert!(error.contains("task.sqlite3"));
+    assert!(!root.join(group.destination()).exists());
+    assert_eq!(fs::read(database.join("original")).unwrap(), b"keep");
+
+    fs::rename(&database, task.join("saved")).unwrap();
+    fs::write(&database, b"invalid sqlite").unwrap();
+    assert!(group_dir(root, group).unwrap_err().contains("task.sqlite3"));
+    assert!(!root.join(group.destination()).exists());
+    assert_eq!(fs::read(&database).unwrap(), b"invalid sqlite");
+
+    fs::remove_file(&database).unwrap();
+    drop(sqlite(
+        &task,
+        "task.sqlite3",
+        include_str!("../../../../file-core/src/schema.sql"),
+    ));
+    let target = group_dir(root, group).unwrap();
+    assert!(target.join("tasks/old/task.sqlite3").is_file());
+    assert!(!target.join("tasks/unrelated").exists());
 }
 
 #[test]

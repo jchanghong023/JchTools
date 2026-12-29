@@ -697,10 +697,11 @@ impl ClipboardReceipt {
     /// 因此观察窗口里可能出现旧事务的命令与回执。只有本批 STOR 之后的数据连接
     /// 与其 226 才能确认本批，其余一律忽略；缺少数据连接的 226 不属于本批。
     fn scan_reusable_batch(&mut self, line: &[u8], filename: &[u8]) {
-        if write_command().is_match(line) {
-            if line.strip_prefix(b"STOR ") == Some(filename) {
-                self.transfer = true;
-                self.data_open = false;
+        if data_command().is_match(line) {
+            // 新数据命令结束上一条命令的归属，后续回执只能归于新的目标 STOR。
+            self.transfer = line.strip_prefix(b"STOR ") == Some(filename);
+            self.data_open = false;
+            if self.transfer {
                 self.terminal = None;
             }
             return;
@@ -725,6 +726,10 @@ impl ClipboardReceipt {
                 let code =
                     u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
                 self.terminal = Some(Receipt::Rejected(code));
+            }
+            _ if failed_reply(line) || (self.data_open && completed_reply(line)) => {
+                self.transfer = false;
+                self.data_open = false;
             }
             _ => {}
         }
@@ -763,13 +768,13 @@ fn unattributable_log() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "无法核实本次 GreeneTrans 日志")
 }
 
-fn write_command() -> &'static BytesRegex {
-    static COMMAND: LazyLock<BytesRegex> = LazyLock::new(|| {
-        regex_literal(BytesRegex::new(
-            r"(?-u)\b(STOR|STOU|APPE)(?:[ \t]+([^\s]+)|[\s]|$)",
-        ))
-    });
-    &COMMAND
+// 事务结束不等于目标上传成功；目录查询等命令的完成文本可以不同。
+fn completed_reply(line: &[u8]) -> bool {
+    line.starts_with(b"226 ") || line.starts_with(b"250 ")
+}
+
+fn failed_reply(line: &[u8]) -> bool {
+    matches!(line, [b'4' | b'5', b'0'..=b'9', b'0'..=b'9', b' ', ..])
 }
 
 fn ftp_reply() -> &'static BytesRegex {
@@ -809,9 +814,7 @@ fn check_log_boundary(log: &mut File, end: u64) -> io::Result<()> {
         {
             return Err(unattributable_log());
         }
-        if line == b"226 Transfer complete."
-            || matches!(line, [b'4' | b'5', b'0'..=b'9', b'0'..=b'9', b' ', ..])
-        {
+        if completed_reply(line) || failed_reply(line) {
             break;
         }
     }
@@ -872,7 +875,10 @@ impl<'a> UploadConfirmation<'a> {
         self.offset = 0;
         self.boundary = [0; LOG_BOUNDARY_BYTES];
         self.partial.clear();
-        self.receipt = ClipboardReceipt::default();
+        self.receipt = ClipboardReceipt {
+            reusable_batch: self.receipt.reusable_batch,
+            ..ClipboardReceipt::default()
+        };
     }
 
     fn observe_empty_log(&mut self, path: &Path) {

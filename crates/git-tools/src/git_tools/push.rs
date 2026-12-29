@@ -3,12 +3,14 @@ use std::path::Path;
 
 use jchtools_file_core::{control::Control, process::SpawnFailure};
 
-use super::command::{output_text, summarize, GitRunner, NetworkNotStarted};
+use super::command::{output_text, summarize, GitRunner, NetworkNotStarted, Probe};
+use super::preflight::push_target_preflight;
+use super::status::{current_branch, read_branch_upstream};
 
 #[cfg(test)]
 mod tests;
-use super::merge::{fetch_and_merge, MergeAttempts, MergeOutcome};
-use super::recovery::Pending;
+use super::merge::{fetch_and_merge, refresh_pending_head, MergeAttempts, MergeOutcome};
+use super::recovery::{head_id, Pending};
 use super::shared::{Ctx, StepOutcome};
 
 pub(super) const PUSH_ARGS: &[&str] = &["push", "--porcelain", "--no-recurse-submodules"];
@@ -24,6 +26,7 @@ fn stopped_push(unconfirmed: bool) -> StepOutcome {
 /// push 的结果分类。
 enum PushOutcome {
     Ok,
+    Unverified,
     /// 远端有新提交（non-fast-forward / fetch first / stale info），需要 fetch + merge。
     NeedMerge,
     /// 可重试失败（网络、认证、超时等）。
@@ -54,6 +57,22 @@ fn try_push(
         .then(|| target_rejection(&stdout, upstream_branch))
         .flatten();
     if out.success && !out.stdout_truncated && !stdout.lines().any(|line| line.starts_with('!')) {
+        let confirmed = stdout.lines().any(|line| {
+            let mut fields = line.splitn(3, '\t');
+            matches!(fields.next(), Some(" " | "=" | "*" | "+"))
+                && fields.next().and_then(|refs| refs.split_once(':'))
+                    .is_some_and(|(_, target)| target.strip_prefix("refs/heads/") == Some(upstream_branch))
+                && fields.next().is_some()
+        });
+        if !confirmed {
+            tracing::error!(
+                event = "git_push_classified",
+                result = "destination_unconfirmed",
+                upstream_branch,
+                "未收到指定上游分支的成功记录，停止并保留待推送记录"
+            );
+            return PushOutcome::Unverified;
+        }
         tracing::debug!(
             event = "git_push_classified",
             result = "success",
@@ -88,14 +107,78 @@ fn target_rejection<'a>(stdout: &'a str, upstream_branch: &str) -> Option<&'a st
     })
 }
 
+fn verify_pending(
+    git: &dyn GitRunner,
+    root: &Path,
+    pending: &Pending,
+    ctx: &Ctx<'_>,
+    unconfirmed: bool,
+) -> Result<(), StepOutcome> {
+    let probe = Probe(git, ctx.control);
+    let mut stage = "pending";
+    let mut check = || -> anyhow::Result<()> {
+        let Some(saved) = Pending::load(&probe, root)? else {
+            anyhow::bail!("待推送记录已不存在");
+        };
+        if saved.head != pending.head
+            || saved.path != pending.path
+            || saved.conflict.is_some()
+            || !saved.matches_target(&pending.remote, &pending.branch)
+        {
+            anyhow::bail!("待推送记录已变化");
+        }
+        stage = "branch";
+        let branch = current_branch(&probe, root)?;
+        if branch != ctx.branch {
+            anyhow::bail!("当前分支已从「{}」切换为「{branch}」", ctx.branch);
+        }
+        stage = "upstream";
+        let (remote, target) = read_branch_upstream(&probe, root, &branch)?;
+        if !pending.matches_target(&remote, &target) {
+            anyhow::bail!(
+                "上游已从「{}/{}」变为「{remote}/{target}」",
+                pending.remote,
+                pending.branch
+            );
+        }
+        stage = "push_policy";
+        let address = push_target_preflight(&probe, root, &branch, &remote, &target)?;
+        stage = "push_address";
+        if address != ctx.push_url {
+            anyhow::bail!("远端「{remote}」的实际推送地址已变化");
+        }
+        stage = "head";
+        let head = head_id(&probe, root, ctx.control)?;
+        if head != pending.head {
+            anyhow::bail!("HEAD 已从待推送提交 {} 变为 {head}", pending.head);
+        }
+        Ok(())
+    };
+    check().map_err(|error| {
+        if ctx.control.is_cancelled() {
+            return stopped_push(unconfirmed);
+        }
+        tracing::error!(
+            event = "git_pending_verification_failed",
+            stage,
+            branch = ctx.branch,
+            expected_head = %pending.head,
+            target = %pending.branch,
+            "待推送提交或推送目标核验失败，停止且不清除记录"
+        );
+        StepOutcome::Fatal(format!(
+            "停止推送：{error:#}；未清除待推送记录，请核对仓库后重新开始"
+        ))
+    })
+}
+
 /// push 当前分支（G-08~G-11）：NeedMerge 时自动 fetch+merge 后重试 push（不 rebase），
 /// 可重试失败按退避无限重试；供 process_change 的单文件流程、冲突续接的合并提交与
 /// 只推送补推流程（F12）共用。
 pub(super) fn push_with_retry(
     git: &dyn GitRunner,
     root: &Path,
-    remote: &str,
-    upstream_branch: &str,
+    pending: &mut Pending,
     ctx: &Ctx<'_>,
     attempt: &mut u64,
 ) -> StepOutcome {
@@ -107,7 +190,14 @@ pub(super) fn push_with_retry(
             return stopped_push(unconfirmed);
         }
         ctx.shared.start_attempt("push", *attempt);
-        match try_push(git, root, remote, upstream_branch, ctx.log, ctx.control) {
+        if let Err(outcome) = verify_pending(git, root, pending, ctx, unconfirmed) {
+            return outcome;
+        }
+        match try_push(git, root, &pending.remote, &pending.branch, ctx.log, ctx.control) {
+            PushOutcome::Unverified => return StepOutcome::Fatal(format!(
+                "未收到上游分支「{}/{}」的推送成功记录，已停止并保留待推送记录，请核对远端",
+                pending.remote, pending.branch
+            )),
             PushOutcome::Ok => {
                 Pending::clear(git, root);
                 return StepOutcome::Done;
@@ -116,8 +206,14 @@ pub(super) fn push_with_retry(
                 let mut fetched = false;
                 let mut attempts = MergeAttempts::default();
                 loop {
-                    match fetch_and_merge(git, root, remote, upstream_branch, ctx, &mut fetched, &attempts) {
+                    match fetch_and_merge(git, root, &pending.remote, &pending.branch, ctx, &mut fetched, &attempts) {
                         MergeOutcome::Merged => {
+                            if let Err(error) = refresh_pending_head(git, root, ctx.control, pending) {
+                                if ctx.control.is_cancelled() {
+                                    return stopped_push(unconfirmed);
+                                }
+                                return StepOutcome::Fatal(format!("无法保存已合并的待推送状态：{error:#}"));
+                            }
                             *attempt = 0;
                             break;
                         }
@@ -152,6 +248,9 @@ pub(super) fn push_with_retry(
                             (ctx.log)(&format!("fetch/merge 失败：{reason}"));
                             if !ctx.wait_retry(count) {
                                 return stopped_push(unconfirmed);
+                            }
+                            if let Err(outcome) = verify_pending(git, root, pending, ctx, unconfirmed) {
+                                return outcome;
                             }
                         }
                     }

@@ -24,6 +24,14 @@ pub(super) fn invalidate_idle_directory(state: &State) -> u64 {
     generation
 }
 
+fn idle_directory(ui: &impl PumpView, tool: Tool) -> slint::SharedString {
+    match tool {
+        Tool::Md => ui.get_md_input_dir(),
+        Tool::Git => ui.get_git_repo(),
+        _ => ui.get_directory(),
+    }
+}
+
 fn start_idle_directory_probe(ui: &impl PumpView, state: &State, generation: u64) {
     ui.set_status("正在检查目录…".into());
     {
@@ -33,7 +41,7 @@ fn start_idle_directory_probe(ui: &impl PumpView, state: &State, generation: u64
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queued.pending = Some(IdleDirectoryRequest {
             generation,
-            directory: ui.get_directory().to_string(),
+            directory: idle_directory(ui, state.tool).to_string(),
             tool: state.tool,
         });
         if queued.running {
@@ -90,10 +98,16 @@ pub(super) fn apply_idle_directory_messages(ui: &impl PumpView, state: &State) {
         if ui.get_busy()
             || ui.get_status() != "正在检查目录…"
             || request.generation != state.idle_directory_generation.get()
-            || request.directory != ui.get_directory().as_str()
             || request.tool != state.tool
             || (state.tool == Tool::Organizer && ui.get_has_task())
         {
+            continue;
+        }
+        if request.directory != idle_directory(ui, state.tool).as_str() {
+            // 独立输入不走共享目录的编辑回调；旧检查结束时按最新输入收尾。
+            if matches!(state.tool, Tool::Md | Tool::Git) {
+                invalidate(ui, state);
+            }
             continue;
         }
         if message.exists && request.tool == Tool::Organizer {
@@ -139,7 +153,7 @@ pub(super) fn invalidate(ui: &impl PumpView, state: &State) {
     // U-11/C-11：MD 整理与 Git 工具没有「分析→计划→执行」流程，状态栏必须用本工具
     // 中性文案，不得串用目录整理的流程词（分析/整理/规则）误导用户。
     if matches!(tool, Tool::Md | Tool::Git) {
-        if ui.get_directory().is_empty() {
+        if idle_directory(ui, tool).is_empty() {
             ui.set_status(
                 if tool == Tool::Git {
                     "请选择要提交推送的 Git 仓库目录"

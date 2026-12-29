@@ -151,13 +151,7 @@ pub(super) fn fetch_and_merge(
     // autostash 的恢复可能留下冲突而 merge 仍退出 0；索引确认无冲突后才允许 push。
     if out.success {
         match fetched_is_ancestor(git, root, ctx.control) {
-            Ok(true) => {
-                return match refresh_pending_head(git, root, ctx.control) {
-                    Ok(()) => MergeOutcome::Merged,
-                    Err(_) if ctx.control.is_cancelled() => MergeOutcome::Cancelled,
-                    Err(error) => MergeOutcome::Fatal(format!("无法保存已合并的待推送状态：{error:#}")),
-                };
-            }
+            Ok(true) => return MergeOutcome::Merged,
             Ok(false) => return MergeOutcome::Fatal(
                 "自动合并未完成：本地 HEAD 尚未包含上游提交（例如 mergeOptions 配置了 --no-commit 或 --squash）；已保留现场，请在 Git 中检查并手动处理，未再次推送".into(),
             ),
@@ -231,14 +225,15 @@ fn record_conflict(
     pending.save(git, root)
 }
 
-pub(super) fn refresh_pending_head(git: &dyn GitRunner, root: &Path, control: &Control) -> Result<()> {
-    control.check_cancelled()?;
-    if let Some(mut pending) = Pending::load(git, root)? {
-        pending.head = head_id(git, root, control)?;
-        pending.conflict = None;
-        pending.save(git, root)?;
-    }
-    Ok(())
+pub(super) fn refresh_pending_head(
+    git: &dyn GitRunner,
+    root: &Path,
+    control: &Control,
+    pending: &mut Pending,
+) -> Result<()> {
+    pending.head = head_id(git, root, control)?;
+    pending.conflict = None;
+    pending.save(git, root)
 }
 
 fn git_status_flag(git: &dyn GitRunner, root: &Path, args: &[&str], control: &Control) -> Result<bool> {
@@ -256,7 +251,11 @@ fn fetched_is_ancestor(git: &dyn GitRunner, root: &Path, control: &Control) -> R
     git_status_flag(git, root, &["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"], control)
 }
 
-fn autostash_would_lose_staging(git: &dyn GitRunner, root: &Path, control: &Control) -> Result<bool> {
+fn autostash_would_lose_staging(
+    git: &dyn GitRunner,
+    root: &Path,
+    control: &Control,
+) -> Result<bool> {
     if git_status_flag(git, root, &["diff", "--cached", "--quiet", "--exit-code"], control)? {
         return Ok(false);
     }
@@ -265,9 +264,9 @@ fn autostash_would_lose_staging(git: &dyn GitRunner, root: &Path, control: &Cont
     if enabled {
         return Ok(true);
     }
-    let branch = git.run_ok(root, &["symbolic-ref", "--short", "HEAD"])?;
+    let branch = super::status::current_branch(git, root)?;
     control.check_cancelled()?;
-    let options = config_get_opt(git, root, &format!("branch.{}.mergeOptions", branch.trim()));
+    let options = config_get_opt(git, root, &format!("branch.{branch}.mergeOptions"));
     control.check_cancelled()?;
     // Git 自己解析合并选项。拼接引号、反斜杠也能拼出 --autostash；
     // 有暂存内容时，无法排除这种配置形态便安全停止。

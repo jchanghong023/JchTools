@@ -8,7 +8,12 @@ use std::{
 };
 
 use chrono::Local;
-use jchtools_foundation::{app_exit, app_paths, logging};
+use jchtools_foundation::{
+    app_exit, app_paths,
+    background_runtime::{publish, Status as BackgroundStatus},
+    logging,
+    tool_catalog::CapabilityKey,
+};
 use jchtools_welink_forwarding::greene_trans::{
     ClipboardFailure, ClipboardTransfer, CLIPBOARD_ZIP,
 };
@@ -82,6 +87,7 @@ impl Controller {
         }
         let lifetime = register(&self.run)?;
         state.status.phase = Phase::Starting;
+        state.failed = false;
         state.status.error = None;
         state.publish_status();
         state.stop_at = None;
@@ -121,13 +127,14 @@ struct State {
     schedule: Schedule,
     stop_at: Option<Instant>,
     watch: Option<Watch>,
+    failed: bool,
 }
 
 impl State {
-    fn publish_status(&self) {
-        use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey};
-        let (status, reason) = match self.status.phase {
-            Phase::Stopped if self.status.error.is_some() => (Status::Failed, Some("红区监听已异常停止")),
+    fn background_status(&self) -> (BackgroundStatus, Option<&str>) {
+        use BackgroundStatus as Status;
+        match self.status.phase {
+            Phase::Stopped if self.failed => (Status::Failed, Some("红区监听已异常停止")),
             Phase::Stopped => (Status::Pending, None),
             Phase::Starting => (Status::Starting, None),
             Phase::Listening | Phase::Waiting => (Status::Ready, self.status.error.as_deref()),
@@ -137,7 +144,11 @@ impl State {
                 Status::Failed,
                 self.status.error.as_deref().or(Some("红区监听已暂停，请在专页查看原因")),
             ),
-        };
+        }
+    }
+
+    fn publish_status(&self) {
+        let (status, reason) = self.background_status();
         publish(CapabilityKey::RedZoneClipboard, status, reason);
     }
 
@@ -240,12 +251,18 @@ impl Run {
     fn finish(&self, result: Result<End, String>) {
         let mut state = self.lock();
         state.schedule = Schedule::default();
+        let result = if state.failed && result.is_ok() {
+            Err("剪贴板监听意外退出，请重新启动监听".into())
+        } else {
+            result
+        };
         state.status.phase = match result {
             Ok(End::Stopped) => Phase::Stopped,
             Ok(End::Suspended) if state.stop_at.is_some() => Phase::Stopped,
             Ok(End::Suspended) => Phase::Suspended,
             Err(error) => {
                 tracing::warn!(event = "red_clipboard_stopped_with_error", %error, "红区粘贴板后台停止");
+                state.failed = true;
                 state.status.error = Some(error);
                 Phase::Stopped
             }
@@ -352,11 +369,30 @@ impl Run {
         )
     }
 
-    fn change_handler(run: &Arc<Self>) -> impl Fn(u32) + Send + 'static {
+    fn change_handler(run: &Arc<Self>) -> impl Fn(source::Event) + Send + 'static {
         let owner = Arc::downgrade(run);
-        move |sequence| {
-            if let Some(run) = owner.upgrade() {
-                run.on_change(sequence);
+        move |event| {
+            let Some(run) = owner.upgrade() else {
+                return;
+            };
+            match event {
+                source::Event::Changed(sequence) => run.on_change(sequence),
+                source::Event::Failed => {
+                    // 监听线程不能调用 stop 等待自身，交给被唤醒的工作线程回收。
+                    let mut state = run.lock();
+                    if state.stop_at.is_none() {
+                        tracing::error!(
+                            event = "red_clipboard_listener_failed",
+                            "剪贴板监听异常退出，停止接收并等待已发起的上传"
+                        );
+                        state.failed = true;
+                        state.stop_at = Some(Instant::now());
+                        state.status.phase = Phase::Stopping;
+                        state.schedule = Schedule::default();
+                        state.publish_status();
+                        run.wake.notify_all();
+                    }
+                }
             }
         }
     }
@@ -517,7 +553,7 @@ impl Run {
             spawn()
         });
         let mut state = self.lock();
-        if superseded {
+        if superseded && matches!(result, Err(ClipboardFailure::NotStarted(_))) {
             state.reflect_pending();
             return AfterUpload::Listen;
         }

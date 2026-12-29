@@ -408,6 +408,26 @@ fn send_reports_remote_size_rejection_without_replaying_or_leaving_its_cache() {
 }
 
 #[test]
+fn push_reports_stale_lease_from_porcelain_without_exposing_output() {
+    let git = fixture(|_, _, _, _| {
+        Ok(output(
+            1,
+            b"To https://private.invalid/repo\n!\tHEAD:refs/heads/jch-clipboard\t[rejected] (stale info)\r\nDone\n",
+            b"error: failed to push some refs to 'https://private.invalid/repo'",
+            false,
+        ))
+    });
+    let result = with_git(git, || {
+        let cancel = AtomicBool::new(false);
+        session(&cancel, false).push_once(&mut Command::new("git"))
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        "发送内容失败：远端分支已变化，本次未覆盖，请检查后重新发送。"
+    );
+}
+
+#[test]
 fn push_without_confirmation_is_not_retried_or_reported_as_rejected() {
     let git = fixture(|_, _, _, _| Err("已按超时处理".into()));
     let result = with_git(git, || {

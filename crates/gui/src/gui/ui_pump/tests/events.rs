@@ -387,6 +387,40 @@ fn md_conflict_ignores_late_results_and_terminal_preserves_actual_counts_and_err
 }
 
 #[test]
+fn md_terminal_without_planned_work_replaces_running_metrics() {
+    for (planned, event, outcome) in [
+        (
+            Some(0),
+            Event::MdDone("输入文件为空".into()),
+            "输入文件为空",
+        ),
+        (None, Event::MdDone("没有 .md 文件".into()), "没有 .md 文件"),
+        (None, Event::Failed("无法读取目录".into()), "失败"),
+    ] {
+        let (pump, ui) = fixture();
+        let control = Arc::new(Control::default());
+        if let Some(total) = planned {
+            control.set_planned(total);
+        }
+        {
+            let mut state = pump.state.borrow_mut();
+            state.control = Some(control);
+            state.runtime = RuntimeMode::Md;
+            state.tool = Tool::Md;
+        }
+        ui.set_active_page(PageKey::Md);
+        ui.set_busy(true);
+        pump.refresh_runtime(&ui);
+        dispatch(&pump, &ui, event);
+        assert!(ui.get_status().contains(outcome));
+        assert!(!ui.get_metrics().contains("正在"));
+        assert!(ui.get_metrics().contains("耗时"));
+        assert!(ui.progress_note.borrow().is_empty());
+        assert!(!ui.get_busy());
+    }
+}
+
+#[test]
 fn runtime_progress_uses_only_real_counts_and_selected_pending_denominator() {
     let (pump, ui) = fixture();
     ui.set_busy(true);

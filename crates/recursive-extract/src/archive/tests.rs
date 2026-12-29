@@ -31,6 +31,10 @@ mod protocol_cases;
 mod staging_cases;
 mod volume_cases;
 
+fn volume_set(archive: &Path) -> anyhow::Result<VolumeSet> {
+    VolumeIndex::default().resolve(archive, &Control::default())
+}
+
 fn plan_test_directories(stage: &Path, root: &Path) -> anyhow::Result<HashMap<String, String>> {
     plan_directory_renames(
         &Control::default(), stage, root, root, &mut DestinationParents::default(),
@@ -60,7 +64,7 @@ fn quarantine_git_container_case(kind: &str) {
         db: Database::create(&temp.path().join("state")).unwrap(),
         summary: jchtools_file_core::model::Summary::default(),
     };
-    let error = quarantine(&mut job, "pack.zip", "测试：无法解开的包").unwrap_err();
+    let error = quarantine(&mut job, "pack.zip", "测试：无法解开的包", &mut VolumeIndex::default()).unwrap_err();
     let text = format!("{error:#}");
     assert!(
         text.contains("Git"),

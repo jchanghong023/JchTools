@@ -383,51 +383,49 @@ fn office_override_extension<R: Read + Seek>(
     office_member: &str,
     main_index: usize,
 ) -> Option<&'static str> {
-    let mut detected = None;
+    let mut main_mime = None;
     for node in root
         .children()
         .filter(|node| node.has_tag_name((namespace, "Override")))
     {
-        let mime = node.attribute("ContentType")?;
-        let extension = match mime {
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" => "docx",
-            "application/vnd.ms-word.document.macroEnabled.main+xml" => "docm",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => "xlsx",
-            "application/vnd.ms-excel.sheet.macroEnabled.main+xml" => "xlsm",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" => "pptx",
-            "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml" => "pptm",
-            _ => continue,
-        };
         let member = node.attribute("PartName")?.strip_prefix('/')?;
         if !member.eq_ignore_ascii_case(office_member) {
             continue;
         }
-        // 必须有可解析的主部件，而不只是声称某 MIME 的空 ZIP 目录项。
-        let main_xml = zip_text_by_index(archive, main_index)?;
-        let main_document = roxmltree::Document::parse(&main_xml).ok()?;
-        let (family, root_name) = match extension {
-            "docx" | "docm" => ("wordprocessingml", "document"),
-            "xlsx" | "xlsm" => ("spreadsheetml", "workbook"),
-            "pptx" | "pptm" => ("presentationml", "presentation"),
-            _ => return None,
-        };
-        let namespace = format!("http://schemas.openxmlformats.org/{family}/2006/main");
-        let strict_namespace = format!("http://purl.oclc.org/ooxml/{family}/main");
-        if !main_document
-            .root_element()
-            .has_tag_name((namespace.as_str(), root_name))
-            && !main_document
-                .root_element()
-                .has_tag_name((strict_namespace.as_str(), root_name))
-        {
+        // 先核对同一部件的全部声明，不能跳过无法识别的冲突类型。
+        let mime = node.attribute("ContentType")?;
+        if main_mime.is_some_and(|previous| previous != mime) {
             return None;
         }
-        if detected.is_some_and(|previous| previous != extension) {
-            return None;
-        }
-        detected = Some(extension);
+        main_mime = Some(mime);
     }
-    detected
+    let extension = match main_mime? {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" => {
+            "docx"
+        }
+        "application/vnd.ms-word.document.macroEnabled.main+xml" => "docm",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => "xlsx",
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml" => "xlsm",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" => {
+            "pptx"
+        }
+        "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml" => "pptm",
+        _ => return None,
+    };
+    let main_xml = zip_text_by_index(archive, main_index)?;
+    let main_document = roxmltree::Document::parse(&main_xml).ok()?;
+    let (family, root_name) = match extension {
+        "docx" | "docm" => ("wordprocessingml", "document"),
+        "xlsx" | "xlsm" => ("spreadsheetml", "workbook"),
+        "pptx" | "pptm" => ("presentationml", "presentation"),
+        _ => return None,
+    };
+    let namespace = format!("http://schemas.openxmlformats.org/{family}/2006/main");
+    let strict_namespace = format!("http://purl.oclc.org/ooxml/{family}/main");
+    let main = main_document.root_element();
+    (main.has_tag_name((namespace.as_str(), root_name))
+        || main.has_tag_name((strict_namespace.as_str(), root_name)))
+    .then_some(extension)
 }
 
 // 成熟官方引擎只解析档案头；不做解压或全体 payload test。排除成员输出使捕获量

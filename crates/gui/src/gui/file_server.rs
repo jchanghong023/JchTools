@@ -54,19 +54,21 @@ impl From<&Config> for Draft {
 }
 
 impl Draft {
+    fn parsed_port(&self) -> Option<u16> {
+        self.port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0 && self.port.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+
     fn matches(&self, config: &Config) -> bool {
         self.revision == config.revision
-            && self.port.parse::<u16>().ok() == Some(config.port)
+            && self.parsed_port() == Some(config.port)
             && self.items == config.items
     }
 
     fn candidate(&self) -> Reply<Config> {
-        let port = self
-            .port
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0 && self.port.bytes().all(|byte| byte.is_ascii_digit()))
-            .ok_or("端口须为 1 至 65535 的整数")?;
+        let port = self.parsed_port().ok_or("端口须为 1 至 65535 的整数")?;
         Ok(Config {
             revision: self.revision,
             port,
@@ -156,7 +158,10 @@ fn submit(
         }
         Err(ControlRequestError::Rejected(error)) => {
             tracing::error!(event = "file_server_config_delivery_finished", stage_id = id, result = "rejected", reason = %logging::safe_error(&error), "后台拒绝发布配置");
-            Receipt::Rejected(error)
+            Receipt::Rejected(match discard_stage(&id) {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}；{cleanup}"),
+            })
         }
         Err(ControlRequestError::Indeterminate(error)) => {
             tracing::warn!(event = "file_server_config_delivery_finished", stage_id = id, result = "indeterminate", reason = %logging::safe_error(&error), "提交结果待确认，不自动重新发送");
@@ -533,7 +538,7 @@ impl PageState {
             toolbox: preset(PRESETS[0]),
             omp: preset(PRESETS[1]),
             update_warning: if self.center && self.draft.as_ref().is_some_and(|draft| {
-                draft.port.parse::<u16>().ok() != Some(UPDATE_PORT)
+                draft.parsed_port() != Some(UPDATE_PORT)
             }) {
                 update_port_hint().into()
             } else {
@@ -563,7 +568,6 @@ impl PageState {
             file_status: self.file_status(&item.file).into(),
         }
     }
-
 }
 
 fn observing(ui: &AppWindow) -> bool {

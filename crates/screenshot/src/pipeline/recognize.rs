@@ -1,7 +1,9 @@
 use std::sync::atomic::AtomicBool;
 
+use crate::geometry::{intersection_area, quad_bounds};
+use crate::layout::line_starts;
 use crate::orientation::{additional_rotations, select_best, RecognitionAttempt};
-use crate::types::RecognizedSpan;
+use crate::types::{Quad, RecognizedSpan};
 
 use super::backend::{CropRecord, OcrBackend, PipelineError};
 use super::cancelled;
@@ -241,10 +243,136 @@ fn recognize_rotations<B: OcrBackend>(
     Ok(())
 }
 
-/// 对全部记录执行识别编排（对应 `ocr.py` 的三个 `_recognize_*` 阶段）。
-///
-/// 顺序与 Python 一致：小裁剪增强（源高 < [`SMALL_TEXT_CROP_HEIGHT`]，在送
-/// 识别前原地替换裁剪）→ 初始批 8 flush → 密集代码拉伸重试 → 方向重试。
+const MIN_TEXT_SCORE: f64 = 0.7;
+
+/// 按检测框左边界向外扩展；即使邻框未识别出文字也不能侵入它的区域。
+fn punctuation_area<I>(records: &[CropRecord<I>], index: usize) -> Option<Quad> {
+    let record = &records[index];
+    let best = select_best(&record.attempts);
+    if best.rotation_degrees != 0 || best.text.is_empty() {
+        return None;
+    }
+    let original = record.candidate.quad();
+    let (left, top, right, bottom) = quad_bounds(original);
+    let height = bottom - top;
+    if left <= 0.0 || right - left > 20.0 * height {
+        return None;
+    }
+    // 取中点最靠左的边，保留透视裁剪的原顶点顺序和绕向。
+    let edge_x = |i: usize| f64::midpoint(original[i].0, original[(i + 1) % 4].0);
+    let first = (0..4).min_by(|&a, &b| edge_x(a).total_cmp(&edge_x(b)))?;
+    let second = (first + 1) % 4;
+    let mut expanded = *original;
+    for corner in [first, second] {
+        expanded[corner].0 = (expanded[corner].0 - 1.5 * height).max(0.0);
+    }
+    let margin = [
+        expanded[first],
+        original[first],
+        original[second],
+        expanded[second],
+    ];
+    let (start, _, end, _) = quad_bounds(&margin);
+    for (other, neighbor) in records.iter().enumerate() {
+        if other == index {
+            continue;
+        }
+        let area = neighbor.candidate.quad();
+        let (x1, y1, x2, y2) = quad_bounds(area);
+        if x1 < end
+            && x2 > start
+            && y1 < bottom
+            && y2 > top
+            && intersection_area(&margin, area) > 0.0
+        {
+            return None;
+        }
+    }
+    Some(expanded)
+}
+
+fn accepts_punctuation(best: &RecognitionAttempt, text: &str, score: f64) -> bool {
+    if score < best.score - 0.02 {
+        return false;
+    }
+    let Some(extra) = text
+        .strip_suffix(&best.text)
+        .or_else(|| text.strip_prefix(&best.text))
+    else {
+        return false;
+    };
+    // 端部完整匹配且至少多出两个标点，已保证严格更长。
+    let mut count = 0;
+    for ch in extra.chars().filter(|ch| !ch.is_whitespace()) {
+        if !ch.is_ascii_punctuation() && !"·—–「」『』，。：；、".contains(ch) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn recognize_punctuation<B: OcrBackend>(
+    backend: &B,
+    canvas: &B::Image,
+    records: &mut [CropRecord<B::Image>],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), PipelineError> {
+    let starts = line_starts(records, |record| record.candidate.quad());
+    let mut pending = starts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, first)| first.then_some(index));
+    let mut images = Vec::new();
+    let mut indices = Vec::new();
+    loop {
+        for index in pending.by_ref() {
+            if cancelled(cancel) {
+                return Err(PipelineError::Cancelled);
+            }
+            let Some(area) = punctuation_area(records, index) else {
+                continue;
+            };
+            let (_, height) = super::validate_perspective(&area)?;
+            let crop = backend.perspective_crop(canvas, &area)?;
+            images.push(if height < f64::from(SMALL_TEXT_CROP_HEIGHT) {
+                backend.enhance_small_crop(&crop)
+            } else {
+                crop
+            });
+            indices.push(index);
+            if indices.len() == RECOGNITION_BATCH_SIZE {
+                break;
+            }
+        }
+        if cancelled(cancel) {
+            return Err(PipelineError::Cancelled);
+        }
+        if images.is_empty() {
+            return Ok(());
+        }
+        let outputs = predict_recognition(backend, &images)?;
+        if cancelled(cancel) {
+            return Err(PipelineError::Cancelled);
+        }
+        for (index, (text, score)) in indices.drain(..).zip(outputs) {
+            let attempts = &mut records[index].attempts;
+            if accepts_punctuation(select_best(attempts), &text, score) {
+                // 这是方向决胜后的定稿替换，不能再让分数略高的旧方向胜出。
+                attempts.clear();
+                attempts.push(RecognitionAttempt {
+                    text,
+                    score,
+                    rotation_degrees: 0,
+                });
+            }
+        }
+        images.clear();
+    }
+}
+
+/// 对全部记录执行识别编排：小裁剪增强 → 初始批 8 → 密集代码拉伸重试
+/// → 方向重试 → 从原始选区 `canvas` 重裁并重试行首标点。
 /// 完成后每条记录的 `attempts` 至少含一个 0° 尝试；最终文本用
 /// [`assemble_spans`] 定稿。
 ///
@@ -253,6 +381,7 @@ fn recognize_rotations<B: OcrBackend>(
 /// [`PipelineError::Cancelled`]（用户取消不是故障，由上层映射）。
 pub fn recognize_records<B: OcrBackend>(
     backend: &B,
+    canvas: &B::Image,
     records: &mut [CropRecord<B::Image>],
     cancel: Option<&AtomicBool>,
 ) -> Result<(), PipelineError> {
@@ -264,11 +393,10 @@ pub fn recognize_records<B: OcrBackend>(
     recognize_initial(backend, records, cancel)?;
     recognize_dense_code_retries(backend, records, cancel)?;
     recognize_rotations(backend, records, cancel)?;
-    Ok(())
+    recognize_punctuation(backend, canvas, records, cancel)
 }
 
-/// span 组装（`ocr.py:558-584`）：每条记录用 [`select_best`] 定稿，只丢弃
-/// 恰为空串的文本；全部为空时若已取消，取消优先于「无文字」结果。
+/// 定稿时丢弃空串及分数低于 0.7 的文本；全部被过滤时取消优先于「无文字」结果。
 /// 不调用后端，因此只按记录的图像类型泛化。
 ///
 /// # Errors
@@ -281,7 +409,7 @@ pub fn assemble_spans<I>(
     let mut spans: Vec<RecognizedSpan> = Vec::new();
     for record in records {
         let attempt = select_best(&record.attempts);
-        if attempt.text.is_empty() {
+        if attempt.text.is_empty() || attempt.score < MIN_TEXT_SCORE {
             continue;
         }
         spans.push(RecognizedSpan::new(

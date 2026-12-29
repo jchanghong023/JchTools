@@ -3,16 +3,25 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 #[test]
 fn stop_background_retries_are_bounded_on_error() {
     let mut calls = 0;
-    let result = super::stop_background_with_retry(|| {
-        calls += 1;
-        Err("代理不可用".to_string())
-    });
+    let mut waits = Vec::new();
+    let result = super::stop_background_retrying(
+        || {
+            calls += 1;
+            Err("代理不可用".to_string())
+        },
+        |delay| waits.push(delay),
+    );
     assert_eq!(result, Err("代理不可用".into()));
     assert_eq!(calls, super::WORKER_STOP_ATTEMPTS);
+    assert_eq!(
+        waits,
+        [Duration::from_millis(200); super::WORKER_STOP_ATTEMPTS - 1]
+    );
 }
 
 #[test]
@@ -130,25 +139,39 @@ fn reload_plan_reuses_only_ready_engine() {
 fn stop_background_succeeds_when_confirmed_stopped() {
     use serde_json::json;
     let mut calls = 0;
-    let result = super::stop_background_with_retry(|| {
-        calls += 1;
-        Ok(json!({"ok": true, "running": false}))
-    });
+    let result = super::stop_background_retrying(
+        || {
+            calls += 1;
+            Ok(json!({"ok": true, "running": false}))
+        },
+        |_| panic!("已经停止，不应等待"),
+    );
     assert_eq!(result, Ok(()));
     assert_eq!(calls, 1);
     // 先报仍在运行、再确认停止：重试后成功。
     let mut calls = 0;
-    let result = super::stop_background_with_retry(|| {
-        calls += 1;
-        Ok(json!({"ok": true, "running": calls < 2}))
-    });
+    let mut waits = Vec::new();
+    let result = super::stop_background_retrying(
+        || {
+            calls += 1;
+            Ok(json!({"ok": true, "running": calls < 2}))
+        },
+        |delay| waits.push(delay),
+    );
     assert_eq!(result, Ok(()));
     assert_eq!(calls, 2);
+    assert_eq!(waits, [Duration::from_millis(200)]);
     // ok:false 响应按错误计次，耗尽返回该错误文案。
-    let result = super::stop_background_with_retry(|| {
-        Ok(json!({"ok": false, "error_kind": "internal", "error": "代理故障"}))
-    });
+    waits.clear();
+    let result = super::stop_background_retrying(
+        || Ok(json!({"ok": false, "error_kind": "internal", "error": "代理故障"})),
+        |delay| waits.push(delay),
+    );
     assert!(result.unwrap_err().contains("代理故障"));
+    assert_eq!(
+        waits,
+        [Duration::from_millis(200); super::WORKER_STOP_ATTEMPTS - 1]
+    );
 }
 
 #[test]

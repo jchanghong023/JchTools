@@ -95,6 +95,21 @@ impl GitOutput {
     }
 }
 
+/// 只读检查可由多个 Git 命令组成；停止后不再启动下一条探测。
+pub(super) struct Probe<'a>(pub(super) &'a dyn GitRunner, pub(super) &'a Control);
+
+impl GitRunner for Probe<'_> {
+    fn run(&self, cwd: &Path, args: &[&str]) -> Result<GitOutput> {
+        self.1.check_cancelled()?;
+        self.0.run(cwd, args)
+    }
+
+    fn recovery_file(&self, cwd: &Path) -> Result<PathBuf> {
+        self.1.check_cancelled()?;
+        self.0.recovery_file(cwd)
+    }
+}
+
 /// Git 命令执行接缝：生产实现是真实子进程，测试替换为脚本化应答。
 pub(super) trait GitRunner {
     fn run(&self, cwd: &Path, args: &[&str]) -> Result<GitOutput>;

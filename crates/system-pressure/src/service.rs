@@ -2,6 +2,7 @@ use crate::{collector, output_path, window::Window, Snapshot};
 use fs2::FileExt;
 use jchtools_foundation::app_exit::{self, Phase};
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -58,7 +59,23 @@ fn try_service_lock(root: &Path, failure: &str) -> Result<Option<File>> {
 }
 
 fn active(root: &Path) -> Result<bool> {
-    Ok(try_service_lock(root, "无法查询系统压力后台锁")?.is_none())
+    // Windows 读取独占锁覆盖的范围会返回锁冲突；探测本身不申请任何锁。
+    let path = root.join(SERVICE_LOCK);
+    tracing::debug!(event = "system_pressure_probe_started", path = %path.display(), "查询系统压力后台锁");
+    let held = match File::open(&path).and_then(|mut file| file.read(&mut [0])) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) if contended(&error) => true,
+        Err(error) => {
+            tracing::error!(event = "system_pressure_probe_failed", path = %path.display(), error = %error, "无法查询系统压力后台锁");
+            return Err(format!(
+                "无法打开系统压力锁或读取其状态 {}：{error}",
+                path.display()
+            ));
+        }
+    };
+    tracing::debug!(event = "system_pressure_probe_completed", path = %path.display(), held, "已查询系统压力后台锁");
+    Ok(held)
 }
 
 fn read_if_present(path: &Path) -> Result<Option<String>> {
@@ -341,14 +358,16 @@ fn serve_at<L>(
         return Ok(());
     };
     publish_status(Status::Starting, None);
-    remove_if_present(&root.join(READY))?;
-    remove_if_present(&root.join(ERROR))?;
-    let stopping = Arc::new(AtomicBool::new(false));
-    let _lifetime = listen(Arc::clone(&stopping))?;
-    tracing::info!(event = "system_pressure_output_selected", output = %output.display(), "已选定系统压力记录文件");
-    // 先回传选定路径，首次写入失败时也能在页面上显示；停止后仍指向保留的 CSV。
-    let result = publish(root, OUTPUT, &output.to_string_lossy())
-        .and_then(|()| record(root, output, &stopping));
+    let result = (|| {
+        remove_if_present(&root.join(READY))?;
+        remove_if_present(&root.join(ERROR))?;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let _lifetime = listen(Arc::clone(&stopping))?;
+        tracing::info!(event = "system_pressure_output_selected", output = %output.display(), "已选定系统压力记录文件");
+        // 先回传选定路径，首次写入失败时也能在页面上显示；停止后仍指向保留的 CSV。
+        publish(root, OUTPUT, &output.to_string_lossy())?;
+        record(root, output, &stopping)
+    })();
     // 先撤销就绪，再发布错误；持锁到停止采样、所有输出写入和状态清理完成。
     let cleanup = remove_if_present(&root.join(READY));
     let result = result.and(cleanup);
@@ -392,6 +411,14 @@ fn record_with(
                 .try_exists()
                 .map_err(|error| format!("无法读取系统压力停止请求：{error}"))?
         {
+            if retrying {
+                let warning = format!(
+                    "系统压力记录已停止。文件 {} 被占用或锁定，未补写的样本未保存，已有数据保留。",
+                    path.display()
+                );
+                publish(root, ERROR, &warning)?;
+                tracing::warn!(event = "system_pressure_stopped_unsaved", output = %path.display(), "{warning}");
+            }
             return Ok(());
         }
         let now = clock.now();

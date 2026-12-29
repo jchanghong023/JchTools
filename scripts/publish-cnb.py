@@ -37,7 +37,7 @@ from scripts.release_cnb import (
     read_index,
     release_file,
 )
-from scripts.release_evidence import confirm_delivery
+from scripts.release_evidence import SummaryError, confirm_delivery
 from scripts.release_record import (
     CNB_LOCAL_ORIGIN,
     INSTALLER_PREFIX,
@@ -577,5 +577,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
+    except SummaryError as error:
+        sys.exit(str(error))
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"CNB 发布未完成：{error}")

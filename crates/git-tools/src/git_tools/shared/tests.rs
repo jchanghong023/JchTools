@@ -98,6 +98,8 @@ fn wait_retry_updates_shared_and_logs_once() {
     let logs = collect_logs();
     let log = logs_fn(&logs);
     let ctx = Ctx {
+        branch: "main",
+        push_url: crate::git_tools::testing::URL,
         control: &control,
         shared: &shared,
         log: &log,
@@ -129,6 +131,8 @@ fn wait_retry_stops_when_log_callback_cancels() {
         control.cancel();
     };
     let ctx = Ctx {
+        branch: "main",
+        push_url: crate::git_tools::testing::URL,
         control: &control,
         shared: &shared,
         log: &log,

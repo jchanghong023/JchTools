@@ -643,6 +643,7 @@ impl Run {
 struct Source<'a, H = history::History> {
     key: &'a str,
     history: Option<H>,
+    last_error: Option<String>,
     account: PathBuf,
     group: String,
     next_check: Instant,
@@ -656,6 +657,7 @@ impl<'a, D: history::ReadRows> Source<'a, history::History<D>> {
             account: history.account.clone(),
             group: history.group.clone(),
             history: Some(history),
+            last_error: None,
             next_check: io.now() + CLIENT_POLL,
         })
     }
@@ -682,23 +684,34 @@ impl<H> Source<'_, H> {
             self.next_check = now + CLIENT_POLL;
             self.history = None;
             // 同一进程可以换号或改群名，PID 不代表账号或群身份没变。
-            if client_pid()?.is_some() {
-                let source = open(self.key)?;
-                let (account, group) = binding(&source);
-                if !self
-                    .account
-                    .as_os_str()
-                    .eq_ignore_ascii_case(account.as_os_str())
-                    || self.group != group
-                {
-                    return Err("WeLink 账号或群已变更，等待原账号和群恢复".into());
+            let probe = client_pid().and_then(|pid| pid.map(|_| open(self.key)).transpose());
+            match probe {
+                Ok(Some(source)) => {
+                    let (account, group) = binding(&source);
+                    if self
+                        .account
+                        .as_os_str()
+                        .eq_ignore_ascii_case(account.as_os_str())
+                        && self.group == group
+                    {
+                        self.history = Some(source);
+                        self.last_error = None;
+                    } else {
+                        self.last_error =
+                            Some("WeLink 账号或群已变更，等待原账号和群恢复".into());
+                    }
                 }
-                self.history = Some(source);
+                Err(error) => self.last_error = Some(error),
+                // 客户端仍未出现时保留上次已知的失败原因。
+                Ok(None) => {}
             }
         }
-        self.history
-            .as_ref()
-            .ok_or_else(|| "等待 WeLink 恢复".to_string())
+        self.history.as_ref().ok_or_else(|| {
+            self.last_error
+                .as_deref()
+                .unwrap_or("等待 WeLink 恢复")
+                .to_owned()
+        })
     }
 }
 

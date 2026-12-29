@@ -209,6 +209,90 @@ fn preview_is_only_used_before_the_first_recording() {
 }
 
 #[test]
+fn observation_does_not_require_exclusive_access_or_create_a_service_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    publish(root, READY, "旧就绪").unwrap();
+    assert!(!snapshot(root).unwrap().running);
+    assert!(!root.join(SERVICE_LOCK).exists());
+
+    let reader = lock_file(root, SERVICE_LOCK).unwrap();
+    FileExt::try_lock_shared(&reader).unwrap();
+    assert!(
+        !snapshot(root).unwrap().running,
+        "共享读取不代表后台持有独占锁"
+    );
+}
+
+#[test]
+fn hosted_start_reports_listener_failure_without_waiting_for_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let clock = clock();
+    let failure = "正在退出，无法登记系统压力记录";
+    let result = start_at(
+        root,
+        None,
+        &clock,
+        || false,
+        || {
+            let error = serve_at::<()>(
+                root,
+                &root.join("pressure.csv"),
+                |_| Err(failure.into()),
+                |_, _, _| panic!("登记失败不得采样"),
+            )
+            .unwrap_err();
+            assert_eq!(error, failure);
+            Ok(())
+        },
+        no_spawn,
+    );
+    assert_eq!(result.unwrap_err(), failure);
+    assert_eq!(clock.elapsed.get(), Duration::ZERO);
+    assert!(!active(root).unwrap());
+}
+
+#[test]
+fn stopping_while_output_is_locked_reports_unsaved_samples_without_retrying() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = root.join("pressure.csv");
+    let blocker = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let ticker = ManualClock::new(|_| {
+        let live = snapshot(root).unwrap();
+        assert!(live.running);
+        assert!(live.error.unwrap().contains("自动重试"));
+        std::fs::write(root.join(STOP), b"stop").unwrap();
+    });
+    serve_at(
+        root,
+        &path,
+        |_| Ok(()),
+        |root, path, stopping| record_with(root, path, stopping, &ticker, fake_sample),
+    )
+    .unwrap();
+    drop(blocker);
+    let stopped = snapshot(root).unwrap();
+    assert!(!stopped.running);
+    let message = stopped.error.unwrap();
+    assert!(
+        message.contains("未保存") && message.contains("pressure.csv"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("继续采样") && !message.contains("自动重试"),
+        "{message}"
+    );
+    assert!(std::fs::read(path).unwrap().is_empty());
+}
+
+#[test]
 fn snapshot_requires_lock_and_ready_and_reports_error_file() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

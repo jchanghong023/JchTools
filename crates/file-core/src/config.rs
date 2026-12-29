@@ -272,7 +272,11 @@ impl Config {
         }
         format!(
             "重复副本：{}；系统附属文件：{}；临时与备份文件：{}；零字节文件：{}；空目录：永久删除（不可关闭）；Git 项目：整体移入「Git项目集合」（固定行为）。\n删除一律为永久删除，不经回收站、不可由本软件恢复；用户取消不会触发任何删除。没有自动回滚；请确认目录和规则。",
-            label(self.global_delete),
+            category(
+                self.dedup_same_name || self.dedup_copy_names || self.dedup_other_names,
+                DeleteChoice::Global,
+                self.global_delete,
+            ),
             category(self.clean_junk, self.junk_delete, self.global_delete),
             category(self.clean_temp, self.temp_delete, self.global_delete),
             category(self.clean_zero, self.zero_delete, self.global_delete),
@@ -528,6 +532,27 @@ mod tests {
         assert!(large.validate_organizer().is_err());
         large.large_threshold_bytes = 1;
         assert!(large.validate_organizer().is_ok());
+    }
+
+    #[test]
+    fn duplicate_warning_requires_at_least_one_matching_rule() {
+        let mut cfg = Config {
+            dedup_same_name: false,
+            dedup_copy_names: false,
+            dedup_other_names: false,
+            global_delete: DeleteMode::Permanent,
+            ..Config::default()
+        };
+        let text = cfg.destructive_warning();
+        assert!(text.contains("重复副本：不清理"), "{text}");
+        assert!(!text.contains("重复副本：永久删除"), "{text}");
+        assert!(text.contains("空目录：永久删除"), "{text}");
+        for (same, copy, other) in [(true, false, false), (false, true, false), (false, false, true)] {
+            cfg.dedup_same_name = same;
+            cfg.dedup_copy_names = copy;
+            cfg.dedup_other_names = other;
+            assert!(cfg.destructive_warning().contains("重复副本：永久删除"));
+        }
     }
 
     #[test]

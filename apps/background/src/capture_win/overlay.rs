@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::{
     error, gdi_replaced_ok, interpret_message_result, wide, BgrImage, CaptureFrame, CaptureGdi,
@@ -21,10 +21,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
-    PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
-    HCURSOR, HMENU, IDC_CROSS, MSG, SW_SHOW, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_TOPMOST, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow,
+    TranslateMessage, HCURSOR, HMENU, IDC_CROSS, MSG, SW_SHOW, WM_APP, WM_CLOSE, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_DONE: u32 = WM_APP + 18;
@@ -69,9 +69,16 @@ impl<G: CaptureGdi> Drop for BackBuffer<'_, G> {
     }
 }
 
+enum Completion {
+    Posted,
+    Local(bool),
+}
+
 struct Overlay<'a, G: CaptureGdi> {
     frame: CaptureFrame,
     drag: Drag,
+    painted: Result<(), &'static str>,
+    completion: Option<Completion>,
     buffer_size: (i32, i32),
     shade: BackBuffer<'a, G>,
     buffer: BackBuffer<'a, G>,
@@ -157,7 +164,7 @@ fn paint_overlay(
     outline: Option<RECT>,
     width: i32,
     height: i32,
-) {
+) -> Result<(), &'static str> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(u32::MAX),
@@ -170,20 +177,21 @@ fn paint_overlay(
         },
         ..BITMAPINFO::default()
     };
-    canvas.draw_frozen(&frame.bgra, &info);
+    canvas.draw_frozen(&frame.bgra, &info)?;
     canvas.shade(BLENDFUNCTION {
         BlendOp: AC_SRC_OVER.to_le_bytes()[0],
         BlendFlags: 0,
         SourceConstantAlpha: 0x50,
         AlphaFormat: 0,
-    });
+    })?;
     if let Some(outline) = outline {
         if outline.right > outline.left && outline.bottom > outline.top {
             let saved = canvas.save_clip();
             if saved != 0 {
                 canvas.clip(outline);
-                canvas.draw_frozen(&frame.bgra, &info);
+                let result = canvas.draw_frozen(&frame.bgra, &info);
                 canvas.restore_clip(saved);
+                result?;
             }
         }
         let brush = canvas.brush(0x0000_ffff);
@@ -192,7 +200,7 @@ fn paint_overlay(
             canvas.delete_brush(brush);
         }
     }
-    canvas.present();
+    canvas.present()
 }
 
 struct DesktopCanvas<'a> {
@@ -205,9 +213,9 @@ struct DesktopCanvas<'a> {
 }
 
 impl DesktopCanvas<'_> {
-    fn draw_frozen(&self, pixels: &[u8], info: &BITMAPINFO) {
+    fn draw_frozen(&self, pixels: &[u8], info: &BITMAPINFO) -> Result<(), &'static str> {
         // SAFETY: 离屏 DC 属于当前遮罩；存活的 BGRA 缓冲由 info 完整描述。
-        unsafe {
+        let lines = unsafe {
             (self.calls.stretch)(
                 self.dc,
                 0,
@@ -224,11 +232,12 @@ impl DesktopCanvas<'_> {
                 SRCCOPY,
             )
         };
+        (lines > 0).then_some(()).ok_or("StretchDIBits")
     }
 
-    fn shade(&self, blend: BLENDFUNCTION) {
+    fn shade(&self, blend: BLENDFUNCTION) -> Result<(), &'static str> {
         // SAFETY: shade 是已涂黑的 1×1 兼容位图 DC。
-        unsafe {
+        let blended = unsafe {
             (self.calls.alpha_blend)(
                 self.dc,
                 0,
@@ -243,6 +252,7 @@ impl DesktopCanvas<'_> {
                 blend,
             )
         };
+        (blended != 0).then_some(()).ok_or("AlphaBlend")
     }
 
     fn save_clip(&self) -> i32 {
@@ -275,9 +285,9 @@ impl DesktopCanvas<'_> {
         unsafe { (self.calls.delete_object)(brush) };
     }
 
-    fn present(&self) {
+    fn present(&self) -> Result<(), &'static str> {
         // SAFETY: 两个 DC 均在本帧期间有效；一次性提交完整离屏帧。
-        unsafe {
+        let presented = unsafe {
             (self.calls.bit_blt)(
                 self.target,
                 0,
@@ -290,6 +300,7 @@ impl DesktopCanvas<'_> {
                 SRCCOPY,
             )
         };
+        (presented != 0).then_some(()).ok_or("BitBlt")
     }
 }
 
@@ -349,22 +360,17 @@ fn process_message<G: CaptureGdi>(
             return 1;
         }
         WM_PAINT => {
-            if let Some(state) = slot.borrow().as_ref() {
-                // Overlay 只在尺寸可表示为 i32 时才会建立；帧在整个绘制期间存活。
-                let width = state.buffer_size.0;
-                let height = state.buffer_size.1;
-                if let Some(canvas) =
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                let (width, height) = state.buffer_size;
+                state.painted = if let Some(canvas) =
                     output.begin_paint(hwnd, state.buffer.dc, state.shade.dc, width, height)
                 {
-                    paint_overlay(
-                        &canvas,
-                        &state.frame,
-                        state.drag.outline(),
-                        width,
-                        height,
-                    );
+                    let result = paint_overlay(&canvas, &state.frame, state.drag.outline(), width, height);
                     output.end_paint(hwnd, &canvas);
-                }
+                    result
+                } else {
+                    Err("GetDC")
+                };
             }
             output.validate(hwnd);
             return 0;
@@ -388,7 +394,15 @@ fn process_message<G: CaptureGdi>(
         Some(InputEffect::Capture) => output.capture(hwnd),
         Some(InputEffect::Redraw) => output.redraw(hwnd),
         Some(InputEffect::Done(submit)) => {
-            output.post_end(hwnd, submit);
+            let completion = if output.post_end(hwnd, submit) {
+                Completion::Posted
+            } else {
+                Completion::Local(submit)
+            };
+            // 仅首个决定投递失败时才在分发后直接结束，不能越过先入队的取消。
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.completion.get_or_insert(completion);
+            }
         }
         Some(InputEffect::Consumed) => {}
         None => return output.default_message(hwnd, msg, w, l),
@@ -399,7 +413,11 @@ fn process_message<G: CaptureGdi>(
 /// 展示冻结全屏框选；用户取消或任一边小于八像素返回 None。
 /// 返回裁剪后的 BGR 与选区所属显示器工作区。
 pub type SelectedImage = Option<(BgrImage, (i32, i32, i32, i32))>;
-pub fn select(frame: CaptureFrame, perf_parent: &tracing::Span) -> Result<SelectedImage, String> {
+pub fn select(
+    frame: CaptureFrame,
+    perf_parent: &tracing::Span,
+    cancelled: &AtomicBool,
+) -> Result<SelectedImage, String> {
     OVERLAY.with(|slot| {
         select_with(
             frame,
@@ -408,6 +426,7 @@ pub fn select(frame: CaptureFrame, perf_parent: &tracing::Span) -> Result<Select
             &ACTIVE_OVERLAY,
             &DesktopGdi,
             &WINDOWS_OVERLAY,
+            cancelled,
         )
     })
 }
@@ -419,6 +438,7 @@ fn select_with<'a, G: CaptureGdi>(
     active: &AtomicUsize,
     gdi: &'a G,
     window: &OverlayCalls,
+    cancelled: &AtomicBool,
 ) -> Result<SelectedImage, String> {
     // 显式父关联使等待期间无需 enter 任务根；关闭性能特性时不产生额外工作。
     #[cfg(not(feature = "perf-tracing"))]
@@ -449,9 +469,14 @@ fn select_with<'a, G: CaptureGdi>(
     let (Some(shade), Some(buffer)) = (shade, buffer) else {
         return Err(error("无法创建框选遮罩"));
     };
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     *slot.borrow_mut() = Some(Overlay {
         frame,
         drag: Drag::default(),
+        painted: Err("WM_PAINT"),
+        completion: None,
         buffer_size: (frame_width, frame_height),
         shade,
         buffer,
@@ -462,10 +487,31 @@ fn select_with<'a, G: CaptureGdi>(
         return Err(error("无法创建冻结框选窗口"));
     }
     active.store(hwnd as usize, Ordering::Release);
-    window.show(hwnd);
-    // 系统可能拒绝激活；即使如此，也不能推迟冻结帧的首次绘制。
-    window.try_foreground(hwnd);
-    window.paint_now(hwnd);
+    let first_paint = if cancelled.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        window.show(hwnd);
+        // 系统可能拒绝激活；即使如此，也不能推迟冻结帧的首次绘制。
+        window.try_foreground(hwnd);
+        if window.paint_now(hwnd) {
+            let status = || {
+                slot.borrow()
+                    .as_ref()
+                    .map_or(Err("WM_PAINT"), |state| state.painted)
+            };
+            if let Err(api) = status() {
+                tracing::warn!(
+                    event = "ocr_overlay_paint_retry",
+                    stage = api,
+                    "冻结框选首次绘制未完成，立即重绘"
+                );
+                process_message(slot, window, hwnd, WM_PAINT, 0, 0);
+            }
+            status()
+        } else {
+            Err("UpdateWindow")
+        }
+    };
     #[cfg(feature = "perf-tracing")]
     drop(show_perf_guard);
     // 不 enter：消息循环墙钟是用户停留，不计入计算耗时。
@@ -474,7 +520,17 @@ fn select_with<'a, G: CaptureGdi>(
         target: "perf", parent: perf_parent, "snap_selection_wait",
         submitted = tracing::field::Empty, message_failed = tracing::field::Empty
     );
-    let submitted = selection_loop(hwnd, |msg| window.next(msg), |msg| window.dispatch(msg));
+    let submitted = match first_paint {
+        Ok(()) => selection_loop(hwnd, window, slot, cancelled),
+        Err(api) => {
+            tracing::error!(
+                event = "ocr_overlay_paint_failed",
+                stage = api,
+                "冻结框选绘制失败，关闭遮罩"
+            );
+            Err(error("无法绘制冻结框选窗口"))
+        }
+    };
     #[cfg(feature = "perf-tracing")]
     {
         wait_perf_span.record("submitted", matches!(submitted, Ok(true)));
@@ -499,10 +555,32 @@ fn select_with<'a, G: CaptureGdi>(
 
 struct OverlayCalls {
     stretch: unsafe extern "system" fn(
-        HDC, i32, i32, i32, i32, i32, i32, i32, i32, *const c_void, *const BITMAPINFO, u32, u32,
+        HDC,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *const c_void,
+        *const BITMAPINFO,
+        u32,
+        u32,
     ) -> i32,
     alpha_blend: unsafe extern "system" fn(
-        HDC, i32, i32, i32, i32, HDC, i32, i32, i32, i32, BLENDFUNCTION,
+        HDC,
+        i32,
+        i32,
+        i32,
+        i32,
+        HDC,
+        i32,
+        i32,
+        i32,
+        i32,
+        BLENDFUNCTION,
     ) -> i32,
     save_dc: unsafe extern "system" fn(HDC) -> i32,
     intersect_clip: unsafe extern "system" fn(HDC, i32, i32, i32, i32) -> i32,
@@ -525,12 +603,24 @@ struct OverlayCalls {
     get_module: unsafe extern "system" fn(*const u16) -> HMODULE,
     register_class: unsafe extern "system" fn(*const WNDCLASSW) -> u16,
     create_window: unsafe extern "system" fn(
-        u32, *const u16, *const u16, u32, i32, i32, i32, i32, HWND, HMENU, HINSTANCE, *const c_void,
+        u32,
+        *const u16,
+        *const u16,
+        u32,
+        i32,
+        i32,
+        i32,
+        i32,
+        HWND,
+        HMENU,
+        HINSTANCE,
+        *const c_void,
     ) -> HWND,
     show_window: unsafe extern "system" fn(HWND, i32) -> i32,
     foreground: unsafe extern "system" fn(HWND) -> i32,
     update_window: unsafe extern "system" fn(HWND) -> i32,
     get_message: unsafe extern "system" fn(*mut MSG, HWND, u32, u32) -> i32,
+    post_quit: unsafe extern "system" fn(i32),
     translate_message: unsafe extern "system" fn(*const MSG) -> i32,
     dispatch_message: unsafe extern "system" fn(*const MSG) -> isize,
     destroy_window: unsafe extern "system" fn(HWND) -> i32,
@@ -564,6 +654,7 @@ const WINDOWS_OVERLAY: OverlayCalls = OverlayCalls {
     foreground: SetForegroundWindow,
     update_window: UpdateWindow,
     get_message: GetMessageW,
+    post_quit: PostQuitMessage,
     translate_message: TranslateMessage,
     dispatch_message: DispatchMessageW,
     destroy_window: DestroyWindow,
@@ -624,7 +715,18 @@ impl OverlayCalls {
 
     fn post_end(&self, hwnd: HWND, submit: bool) -> bool {
         // SAFETY: HWND 来自当前过程或活动遮罩槽；只投递值类型的完成标志。
-        unsafe { (self.post_message)(hwnd, WM_DONE, usize::from(submit), 0) != 0 }
+        let sent = unsafe { (self.post_message)(hwnd, WM_DONE, usize::from(submit), 0) != 0 };
+        if !sent {
+            let reason = std::io::Error::last_os_error();
+            tracing::warn!(
+                event = "ocr_overlay_post_failed",
+                stage = "PostMessageW",
+                submit,
+                error_code = reason.raw_os_error(),
+                "框选结束消息投递失败"
+            );
+        }
+        sent
     }
 
     fn default_message(&self, hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -688,9 +790,9 @@ impl OverlayCalls {
         unsafe { (self.foreground)(hwnd) };
     }
 
-    fn paint_now(&self, hwnd: HWND) {
+    fn paint_now(&self, hwnd: HWND) -> bool {
         // SAFETY: 同一有效窗口；请求一次立即重绘。
-        unsafe { (self.update_window)(hwnd) };
+        unsafe { (self.update_window)(hwnd) != 0 }
     }
 
     fn next(&self, msg: &mut MSG) -> i32 {
@@ -711,20 +813,46 @@ impl OverlayCalls {
     }
 }
 
-fn selection_loop(
+fn selection_loop<G: CaptureGdi>(
     hwnd: HWND,
-    mut next: impl FnMut(&mut MSG) -> i32,
-    mut dispatch: impl FnMut(&MSG),
+    window: &OverlayCalls,
+    slot: &RefCell<Option<Overlay<'_, G>>>,
+    cancelled: &AtomicBool,
 ) -> Result<bool, String> {
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if let Some(Completion::Local(submit)) = slot
+            .borrow()
+            .as_ref()
+            .and_then(|state| state.completion.as_ref())
+        {
+            tracing::info!(
+                event = "ocr_overlay_completed_locally",
+                submit,
+                "框选按本地决定结束"
+            );
+            return Ok(*submit);
+        }
         let mut msg = MSG::default();
-        if !interpret_message_result(next(&mut msg))? {
+        if !interpret_message_result(window.next(&mut msg))? {
+            // WM_QUIT 属于外层托盘循环，保留原退出码的低 32 位。
+            let [a, b, c, d, ..] = msg.wParam.to_le_bytes();
+            let code = i32::from_le_bytes([a, b, c, d]);
+            // SAFETY: 向本线程的外层消息循环交还退出请求，无借用参数。
+            unsafe { (window.post_quit)(code) };
+            tracing::info!(
+                event = "ocr_overlay_quit_forwarded",
+                code,
+                "结束框选并将退出请求交还托盘"
+            );
             return Ok(false);
         }
         if msg.hwnd == hwnd && msg.message == WM_DONE {
-            return Ok(msg.wParam == 1);
+            return Ok(msg.wParam == 1 && !cancelled.load(Ordering::Acquire));
         }
-        dispatch(&msg);
+        window.dispatch(&msg);
     }
 }
 

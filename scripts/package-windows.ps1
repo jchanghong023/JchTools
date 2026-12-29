@@ -28,8 +28,7 @@ $previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
 $formal = $Official -or $CnbOfficial
 $absoluteDestination = $DestinationRoot -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/])'
 if ($DestinationRoot) {
-    if (-not [IO.Path]::IsPathRooted($DestinationRoot)) {$DestinationRoot = Join-Path $root $DestinationRoot}
-    $DestinationRoot = [IO.Path]::GetFullPath($DestinationRoot)
+    $DestinationRoot = Resolve-WindowsBuildPath $DestinationRoot
 } elseif ($VerifyCnbGroup) {
     $DestinationRoot = Join-Path $root "dist\$VerifyCnbGroup"
 } else {
@@ -128,9 +127,13 @@ function Get-OfficialSource([string]$RepositoryRoot, [string]$ExpectedCommit) {
     return $head
 }
 
+Initialize-PackageTiming -RepositoryRoot $root
+# 计时记录留在上层；仅本轮打包使用的装配目录在退出时整体清理。
+$workspace = Join-Path (Split-Path -Parent $script:packageTiming.path) 'work'
+New-Item -ItemType Directory -Path $workspace | Out-Null
+try {
 Push-Location -LiteralPath $root
 try {
-    Initialize-PackageTiming -RepositoryRoot $root
     $debugBuild = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
     if ([bool]$CnbOfficial -ne $PSBoundParameters.ContainsKey('CnbPreviousIndex')) {
         throw '仅本机 CNB 正式构建必须提供预检核对的 CNB 前序索引身份。'
@@ -158,7 +161,6 @@ try {
         }
         if (Test-Path -LiteralPath $DestinationRoot) {throw "本次正式运行的输出已存在：$DestinationRoot"}
     }
-    $workspace = Split-Path -Parent $script:packageTiming.path
     $inno = New-PinnedInnoCompiler -RepositoryRoot $root -Workspace $workspace -Offline:$Offline
     if ($Offline) {$env:RUSTUP_AUTO_INSTALL = '0'}
     $toolchain = Get-WindowsBuildTools -InnoCompiler $inno
@@ -189,11 +191,7 @@ try {
     Invoke-InstallerCompiler -CompilerPath $inno.path -SourceDirectory $payload.directory -OutputDirectory $workerDir -Version $version -PackageSuffix $suffix -RepositoryRoot $root
     $worker = Join-Path $workerDir $setupName
     $pendingSetup = Join-Path $pendingDir $setupName
-    try {
-        Invoke-InstallerHostBuild -RepositoryRoot $root -Workspace $workerDir -Worker $worker -OutputPath $pendingSetup -Version $version
-    } finally {
-        Remove-Item -LiteralPath $workerDir -Recurse
-    }
+    Invoke-InstallerHostBuild -RepositoryRoot $root -Workspace $workerDir -Worker $worker -OutputPath $pendingSetup -Version $version
     if (-not (Test-Path -LiteralPath $pendingSetup -PathType Leaf) -or (Get-Item -LiteralPath $pendingSetup).Length -le 0) {
         throw "本轮编译未生成有效安装包：$setupName"
     }
@@ -235,8 +233,16 @@ try {
         [IO.File]::Move($pendingSetup, $setup)
     }
 } finally {
-    if (Test-Path -LiteralPath $pendingDir -PathType Container) {
+    if ($CnbOfficial -and (Test-Path -LiteralPath $pendingDir -PathType Container)) {
         Remove-Item -LiteralPath $pendingDir -Recurse
+    }
+}
+} finally {
+    try {
+        Remove-Item -LiteralPath (ConvertTo-WindowsFileSystemPath $workspace) -Recurse -Force
+        Write-Host "已清理本轮打包装配目录：$workspace"
+    } catch {
+        Write-Warning "清理本轮打包装配目录失败：$workspace；$($_.Exception.Message)"
     }
 }
 Complete-PackageTiming

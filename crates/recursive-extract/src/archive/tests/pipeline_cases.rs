@@ -339,6 +339,63 @@ fn git_root_archive_is_skipped_before_decode() {
 }
 
 #[test]
+fn excluded_nested_archive_is_not_renamed_around_exclusion() {
+    let (temp, root) = temp_root();
+    fs::write(root.join("outer.7z"), b"archive").unwrap();
+    fs::write(root.join("inner.zip"), b"existing").unwrap();
+    let (fake, engine) = fake_harness();
+    fake.register(
+        "outer.7z",
+        fake_spec(
+            &[("inner.zip", 3), ("ok.txt", 2)],
+            &[("inner.zip", b"new"), ("ok.txt", b"ok")],
+        ),
+    );
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    job.config.exclusions = "inner.zip".into();
+    assert!(!engine.extract_one(&mut job, "outer.7z", 0).unwrap());
+    assert_eq!(fs::read(root.join("inner.zip")).unwrap(), b"existing");
+    assert!(!root.join("inner (1).zip").exists());
+    assert_eq!(fs::read(root.join("ok.txt")).unwrap(), b"ok");
+}
+
+#[test]
+fn excluded_nested_volume_blocks_recursion_even_after_group_rename() {
+    for (excluded, allowed, renamed) in [
+        ("pack.7z.002", "pack.7z.001", "pack (1).7z.001"),
+        ("pack.7z.001", "pack.7z.002", "pack (1).7z.002"),
+    ] {
+        let (temp, root) = temp_root();
+        fs::write(root.join("outer.7z"), b"archive").unwrap();
+        fs::write(root.join(allowed), b"existing").unwrap();
+        let (fake, engine) = fake_harness();
+        fake.register(
+            "outer.7z",
+            fake_spec(
+                &[(allowed, 3), (excluded, 3), ("other.zip", 2)],
+                &[(allowed, b"new"), (excluded, b"out"), ("other.zip", b"ok")],
+            ),
+        );
+        let mut job = review_job(&root, &temp.path().join("state"), 0);
+        job.config.exclusions = excluded.into();
+        assert!(!engine.extract_one(&mut job, "outer.7z", 0).unwrap());
+        assert_eq!(fs::read(root.join(allowed)).unwrap(), b"existing");
+        assert_eq!(fs::read(root.join(renamed)).unwrap(), b"new");
+        assert!(!root.join(excluded).exists());
+        let pending: String = job
+            .db
+            .conn
+            .query_row(
+                "SELECT group_concat(rel) FROM archives WHERE state='pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, "other.zip");
+    }
+}
+
+#[test]
 fn excluded_members_do_not_create_parent_chains() {
     let (temp, root) = temp_root();
     fs::write(root.join("pack.zip"), b"archive").unwrap();
@@ -835,7 +892,36 @@ fn engine_resolution_failure_is_loud_and_preserves_source() {
     enqueue_archive(&job, &root.join("pack.zip"), 0).unwrap();
     let error = extract_queued(&mut job, || Err(anyhow::anyhow!("no engine"))).unwrap_err();
     assert!(format!("{error:#}").contains("no engine"), "{error:#}");
+    let state: String = job
+        .db
+        .conn
+        .query_row(
+            "SELECT state FROM archives WHERE rel='pack.zip'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "failed");
     assert!(root.join("pack.zip").is_file());
+    assert!(!root.join(QUARANTINE_DIR_NAME).exists());
+}
+
+#[test]
+fn volume_directory_read_failure_settles_archive_without_isolation() {
+    let (temp, root) = temp_root();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("pack.zip"), b"archive").unwrap();
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    enqueue_archive(&job, &sub.join("pack.zip"), 0).unwrap();
+    fs::rename(&sub, root.join("saved")).unwrap();
+    extract_queued(&mut job, || panic!("分卷检查失败不得解析引擎")).unwrap_err();
+    let state: String = job
+        .db
+        .conn
+        .query_row("SELECT state FROM archives", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(state, "failed");
     assert!(!root.join(QUARANTINE_DIR_NAME).exists());
 }
 
@@ -922,6 +1008,32 @@ fn nested_member_in_subdirectory_is_not_recursed_when_recursive_disabled() {
     );
     assert_eq!(fake.call_count("decode", "inner.zip"), 0);
     assert_eq!(job.summary.skipped, 1);
+}
+
+#[test]
+fn unreadable_owner_preserves_workspace_and_reports_read_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let (sender, receiver) = jchtools_file_core::control::event_channel();
+    let context = TaskContext {
+        events: Some(sender),
+        ..TaskContext::default()
+    };
+    let stage = Staging::new(temp.path(), &context).unwrap();
+    let directory = stage.directory.clone();
+    fs::write(stage.content.join("keep.txt"), b"keep").unwrap();
+    let marker = directory.join("OWNER");
+    fs::write(&marker, [0xff]).unwrap();
+    let reason = fs::read_to_string(&marker).unwrap_err().to_string();
+    drop(stage);
+    assert_eq!(
+        fs::read(directory.join("content/keep.txt")).unwrap(),
+        b"keep"
+    );
+    let jchtools_file_core::control::Event::Error(text) = receiver.try_recv().unwrap() else {
+        panic!("工作区归属读取失败必须提示用户");
+    };
+    assert!(text.contains(&directory.display().to_string()) && text.contains("OWNER"));
+    assert!(text.contains(&reason), "{text}");
 }
 
 #[test]
@@ -1065,7 +1177,9 @@ fn occupancy_and_unique_target_respect_reserved_directories() {
     let error = member_unique_target(&root, &root.join(long_name), &parents).unwrap_err();
     assert!(format!("{error:#}").contains("扩展名过长"), "{error:#}");
 
-    let targets = quarantine_targets(&root, &[]).unwrap().unwrap();
+    let targets = quarantine_targets(&root, &[], &mut VolumeIndex::default(), &Control::default())
+        .unwrap()
+        .unwrap();
     assert!(targets.is_empty());
 }
 
@@ -1104,7 +1218,7 @@ fn quarantine_refuses_scope_blocked_volume_group() {
     fs::write(root.join("pack.zip"), b"archive").unwrap();
     let mut job = review_job(&root, &temp.path().join("state"), 0);
     job.config.exclusions = "pack.zip".to_string();
-    assert!(quarantine(&mut job, "pack.zip", "测试").is_err());
+    assert!(quarantine(&mut job, "pack.zip", "测试", &mut VolumeIndex::default()).is_err());
     assert!(root.join("pack.zip").is_file());
     assert!(!root.join(QUARANTINE_DIR_NAME).exists());
 }

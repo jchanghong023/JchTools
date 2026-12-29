@@ -30,6 +30,17 @@ pub trait OcrBackend {
     /// 后端持有的图像句柄（检测输入、裁剪与变体的统一类型）。
     type Image: Clone;
 
+    /// 按全局四边形从原始选区透视重裁，使用三次插值和边界复制。
+    /// 目标尺寸遵循附录 B 的透视校验与半偶舍入。
+    ///
+    /// # Errors
+    /// 原图不可用或重裁失败时返回 [`PipelineError`]。
+    fn perspective_crop(
+        &self,
+        canvas: &Self::Image,
+        area: &Quad,
+    ) -> Result<Self::Image, PipelineError>;
+
     /// 小裁剪增强：2× INTER_CUBIC 等比放大。
     fn enhance_small_crop(&self, image: &Self::Image) -> Self::Image;
 
@@ -66,7 +77,7 @@ pub trait OcrBackend {
 /// 由管线按增强规则推导：源高 < [`SMALL_TEXT_CROP_HEIGHT`] 时宽高各乘
 /// [`SMALL_TEXT_SCALE_FACTOR`]，否则保持不变（`ocr.py:530-538`）。
 /// 调用方须从原始选区按合并、去重后的全局四边形做透视重裁，不能传入
-/// 瓦片片段或拼接文字。本模块只消费已裁剪的图像句柄，不执行或验证重裁。
+/// 瓦片片段或拼接文字。行首扩展重试另由后端从同一原图重裁。
 pub struct CropRecord<I> {
     /// 该裁剪来源的检测候选（span 组装时提供全局四边形与检测分）。
     pub candidate: DetectionCandidate,

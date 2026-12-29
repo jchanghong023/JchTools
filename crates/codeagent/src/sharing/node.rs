@@ -34,7 +34,6 @@ struct State {
     // 只有确实收到认证拒绝并恢复成功的同一请求，才可在移除模型后继续原机重试。
     retries: HashMap<(Uuid, Uuid), Retry>,
     recovery: Arc<Recovery>,
-    storage_failed_day: Option<i32>,
     validation: Validation,
     credential_check: Option<Instant>,
     probe_refresh_after: Option<Instant>,
@@ -105,7 +104,6 @@ impl Node {
                 active: HashMap::new(),
                 retries: HashMap::new(),
                 recovery: Arc::default(),
-                storage_failed_day: None,
                 validation: Validation::default(),
                 credential_check: None,
                 probe_refresh_after: None,
@@ -352,10 +350,7 @@ impl Node {
         let Some(limit) = state.config.daily_limit else {
             return Ok(());
         };
-        if state
-            .storage_failed_day
-            .is_some_and(|failed| failed >= today)
-        {
+        if self.ledger.local_write_failed(today) {
             return Err(Fault::Offline);
         }
         let (used, _) = self.ledger.today(today).map_err(|_| Fault::Offline)?;
@@ -427,12 +422,27 @@ impl Node {
         ))
     }
 
+    fn start_day(&self, prepared: i32, services: &impl Services) -> Result<i32, Fault> {
+        // 网关连接可能跨日，发送前按当前日期和配置重新准入，之后不再改日。
+        let state = lock(&self.state);
+        let day = date_code(services.now().date());
+        let result = self.check_limit(&state, day);
+        if prepared != day || result.is_err() {
+            tracing::info!(
+                event = "codeagent_send_admission",
+                prepared,
+                day,
+                ?result,
+                "发送上游请求前复核本机共享额度"
+            );
+        }
+        result.map(|()| day)
+    }
+
     fn settle(&self, attempt: Uuid, today: i32, usage: Option<Totals>) {
         // 与取得许可串行；用量到达后不可再根据较旧的账目接单。
-        let mut state = lock(&self.state);
-        if self.ledger.local(attempt, today, usage).is_err() {
-            state.storage_failed_day = state.storage_failed_day.max(Some(today));
-        }
+        let _state = lock(&self.state);
+        let _ = self.ledger.local(attempt, today, usage);
     }
 
     fn execute(
@@ -479,12 +489,17 @@ impl Node {
             return Err(fault);
         }
 
+        let mut send_day = Ok(today);
         let (sample, mut fault) = services.call(
             &job.body,
             &token,
             deadline,
             &mut |event| match event {
                 Event::Started => {
+                    send_day = self.start_day(today, services);
+                    let Ok(today) = send_day else {
+                        return false;
+                    };
                     if !emit(Event::StartedOn(today)) {
                         return false;
                     }
@@ -492,7 +507,10 @@ impl Node {
                     true
                 }
                 Event::Usage(usage) => {
-                    self.settle(job.attempt, today, Some(usage));
+                    let Ok(day) = send_day else {
+                        return false;
+                    };
+                    self.settle(job.attempt, day, Some(usage));
                     emit(Event::Usage(usage))
                 }
                 event => emit(event),
@@ -500,6 +518,7 @@ impl Node {
             &stop,
         );
 
+        send_day?;
         if let Some(reason @ (Fault::Forbidden | Fault::UnknownModel)) = fault {
             lock(&self.state)
                 .validation
@@ -573,21 +592,35 @@ impl Automatic {
         let attempt = Uuid::new_v4();
         let _span = tracing::info_span!("codeagent_automatic_probe", %attempt).entered();
         let attempt_started = Instant::now();
+        let mut send_day = Ok(today);
         let result = services.probe(
             &self.ticket.model,
             token,
             Instant::now() + super::REQUEST_LIMIT,
             &mut |event| {
                 match event {
-                    Event::Started => self.node.settle(attempt, today, None),
-                    Event::Usage(usage) => self.node.settle(attempt, today, Some(usage)),
+                    Event::Started => {
+                        send_day = self.node.start_day(today, services);
+                        let Ok(day) = send_day else {
+                            return false;
+                        };
+                        self.node.settle(attempt, day, None);
+                    }
+                    Event::Usage(usage) => {
+                        let Ok(day) = send_day else {
+                            return false;
+                        };
+                        self.node.settle(attempt, day, Some(usage));
+                    }
                     _ => (),
                 }
                 true
             },
             &|| !lock(&self.node.state).validation.checking(&self.ticket),
         );
-        if result == Err(Fault::Auth) {
+        if send_day.is_err() {
+            lock(&self.node.state).validation.defer(&self.ticket);
+        } else if result == Err(Fault::Auth) {
             self.recover_auth(attempt_started, services);
         } else {
             Node::apply_probe(&mut lock(&self.node.state), &self.ticket, result, services);

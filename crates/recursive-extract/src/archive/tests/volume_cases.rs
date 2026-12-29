@@ -175,7 +175,7 @@ fn stream_names_restore_only_one_container_suffix() {
                 "应报告 {expected_reason}：{error:#}"
             );
             let mut job = review_job(&root, &temp.path().join("state"), 0);
-            quarantine(&mut job, entry, &error.to_string()).unwrap();
+            quarantine(&mut job, entry, &error.to_string(), &mut VolumeIndex::default()).unwrap();
             assert_eq!(job.summary.archives_quarantined, members.len() as u64);
             for name in members {
                 let suffix = name.strip_prefix("pack").unwrap();
@@ -212,8 +212,9 @@ fn stream_names_restore_only_one_container_suffix() {
             &HashMap::new(),
             &DestinationParents::default(),
             &mut GitBoundaries::default(),
+            &mut VolumeIndex::default(),
         )
-        .unwrap();
+        .unwrap().renames;
         assert_eq!(targets.len(), members.len());
         let mut parents = DestinationParents::default();
         for name in members {
@@ -259,7 +260,7 @@ fn stream_names_restore_only_one_container_suffix() {
             members.insert(name.to_string(), path);
         }
         let mut job = review_job(&root, &temp.path().join("state"), 0);
-        enqueue_nested_groups(&mut job, BTreeMap::from([(nested, members)]), 3, &HashSet::new()).unwrap();
+        enqueue_nested_groups(&mut job, BTreeMap::from([(nested, members)]), 3, &HashSet::new(), &HashSet::new()).unwrap();
         let queued: (i64, String, u32) = job
             .db
             .conn
@@ -418,6 +419,50 @@ fn stream_names_restore_only_one_container_suffix() {
             b"independent"
         );
     }
+
+#[test]
+fn mixed_rar_tail_is_not_a_part_family_member() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("a.part1.rar");
+    let second = temp.path().join("a.part2.rar");
+    let tail = temp.path().join("a.part2.r00");
+    for path in [&first, &second, &tail] {
+        fs::write(path, b"volume").unwrap();
+    }
+    assert_eq!(volume_set(&first).unwrap().paths, vec![first, second]);
+    let named = volume_set(&tail).unwrap();
+    assert_eq!(named.paths, vec![tail.clone()]);
+    let error = x10_volume_precheck("a.part2.r00", &tail, &named).unwrap_err();
+    assert!(error.to_string().contains("缺主包"));
+}
+
+#[test]
+fn family_index_tracks_published_and_removed_siblings_and_cancellation() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = temp.path().join("a.zip");
+    let tail = temp.path().join("a.z01");
+    fs::write(&main, b"main").unwrap();
+    let mut index = VolumeIndex::default();
+    let control = Control::default();
+    assert_eq!(
+        index.resolve(&main, &control).unwrap().paths,
+        vec![main.clone()]
+    );
+    fs::write(&tail, b"tail").unwrap();
+    index.published(&tail);
+    assert_eq!(
+        index.resolve(&main, &control).unwrap().paths,
+        vec![main.clone(), tail.clone()]
+    );
+    fs::remove_file(&tail).unwrap();
+    index.removed(&tail);
+    assert_eq!(
+        index.resolve(&main, &control).unwrap().paths,
+        vec![main.clone()]
+    );
+    control.cancel();
+    assert!(VolumeIndex::default().resolve(&main, &control).is_err());
+}
 
 // X-10：Unicode 小写扩展不是 Windows 序数等价，独立族不得参与彼此删源。
 #[test]

@@ -26,12 +26,14 @@ enum Member {
     Database(&'static str),
     FileEntry(&'static str),
     Folder(&'static str, fn(&Path) -> bool),
+    TaskFolder,
 }
 
 impl Member {
     fn name(&self) -> &'static str {
         match self {
             Database(name) | FileEntry(name) | Folder(name, _) => name,
+            Self::TaskFolder => "tasks",
         }
     }
 }
@@ -74,7 +76,7 @@ impl Group {
                     .is_some_and(|name| matches!(name, "pending.json" | "summary.json")
                         || (name.starts_with("omp_welink_") && name.ends_with(".zip")))),
             ],
-            Self::FileTasks => &[Folder("tasks", |path| path.join("task.sqlite3").is_file())],
+            Self::FileTasks => &[Member::TaskFolder],
         }
     }
 
@@ -110,22 +112,12 @@ pub fn read_group_dir(root: &Path, group: Group) -> Result<PathBuf, String> {
 
 /// 普通前台或显式业务操作使用；入口之间按组串行提交。
 pub fn group_dir(root: &Path, group: Group) -> Result<PathBuf, String> {
-    group_dir_with(root, group, || Ok(()))
+    select(root, group, |from, to| fs::rename(from, to))
 }
 
-/// 业务有额外旧版写者租约时，持有它完成快照及提交。
-pub fn group_dir_with<T>(
+fn select(
     root: &Path,
     group: Group,
-    legacy_writer: impl FnOnce() -> Result<T, String>,
-) -> Result<PathBuf, String> {
-    select(root, group, legacy_writer, |from, to| fs::rename(from, to))
-}
-
-fn select<T>(
-    root: &Path,
-    group: Group,
-    legacy_writer: impl FnOnce() -> Result<T, String>,
     publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<PathBuf, String> {
     let destination = root.join(group.destination());
@@ -151,13 +143,20 @@ fn select<T>(
     }
     let lease = lock_file(&lease_path, true)?;
     let result = match lease.try_lock() {
-        Ok(()) => migrate(root, &destination, group, legacy_writer, publish),
-        Err(fs::TryLockError::WouldBlock) => Err("旧业务数据仍有使用者".into()),
+        Ok(()) => migrate(root, &destination, group, publish),
+        Err(fs::TryLockError::WouldBlock) => Err(MigrationError::Deferred("旧业务数据仍有使用者".into())),
         Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
     };
-    let Err(error) = result else {
-        tracing::info!(event = "state_migration_committed", group = ?group, version = 1, "业务数据选择已提交");
-        return Ok(destination);
+    let error = match result {
+        Ok(()) => {
+            tracing::info!(event = "state_migration_committed", group = ?group, version = 1, "业务数据选择已提交");
+            return Ok(destination);
+        }
+        Err(MigrationError::TaskDatabase(error)) => {
+            tracing::error!(event = "state_migration_task_failed", group = ?group, reason = %crate::logging::safe_error(&error), "无法核实旧任务数据库，未提交迁移，保留原件");
+            return Err(error);
+        }
+        Err(MigrationError::Deferred(error)) => error,
     };
     // 无旧成员时没有可回退的来源；不要在旧位置新建空库。
     if !has_source(root, group)? || !source_has_primary(root, group)? {
@@ -276,8 +275,8 @@ fn has_source(root: &Path, group: Group) -> Result<bool, String> {
         let name = member.name();
         let expected = metadata(&root.join(name))?;
         if let Some(meta) = expected {
-            if (matches!(member, Folder(..)) && !meta.is_dir())
-                || (!matches!(member, Folder(..)) && !meta.is_file())
+            let folder = matches!(member, Folder(..) | Member::TaskFolder);
+            if (folder && !meta.is_dir()) || (!folder && !meta.is_file())
             {
                 return Err(failed("原数据路径类型不符"));
             }
@@ -293,20 +292,28 @@ fn has_source(root: &Path, group: Group) -> Result<bool, String> {
     Ok(found)
 }
 
-fn migrate<T>(
+enum MigrationError {
+    Deferred(String),
+    TaskDatabase(String),
+}
+
+impl From<String> for MigrationError {
+    fn from(error: String) -> Self {
+        Self::Deferred(error)
+    }
+}
+
+fn migrate(
     root: &Path,
     destination: &Path,
     group: Group,
-    legacy_writer: impl FnOnce() -> Result<T, String>,
     publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> Result<(), String> {
-    let mut writer = None;
+) -> Result<(), MigrationError> {
     let mut legacy_lock = None;
     if has_source(root, group)? {
         if !source_has_primary(root, group)? {
-            return Err(failed("发现历史关联文件但缺少业务数据库，未创建空库"));
+            return Err(failed("发现历史关联文件但缺少业务数据库，未创建空库").into());
         }
-        writer = Some(legacy_writer()?);
         if let Some(path) = group.legacy_lock().map(|name| root.join(name)) {
             // 即使尚无旧锁文件也要抢占，禁止旧版在快照期间进入。
             let guard = lock_file(&path, true)?;
@@ -322,11 +329,11 @@ fn migrate<T>(
     if let Some(existing) = metadata(&stage)? {
         let marker = stage.join(MARKER);
         if !existing.is_dir() || !metadata(&marker)?.is_some_and(|meta| meta.is_file()) {
-            return Err(failed("迁移暂存目录归属不明，未移除原目录"));
+            return Err(failed("迁移暂存目录归属不明，未移除原目录").into());
         }
         let record = fs::read_to_string(&marker).map_err(failed)?;
         if record != preparing && !record.starts_with(&marker_header(group)) {
-            return Err(failed("迁移暂存记录无效，未移除原目录"));
+            return Err(failed("迁移暂存记录无效，未移除原目录").into());
         }
         fs::remove_dir_all(&stage).map_err(failed)?;
     }
@@ -356,22 +363,33 @@ fn migrate<T>(
                     for entry in fs::read_dir(&original).map_err(failed)? {
                         let entry = entry.map_err(failed)?;
                         let source = entry.path();
-                        if group == Group::FileTasks && !entry.file_type().map_err(failed)?.is_dir() {
+                        if include(&source) {
+                            copy(&source, &target.join(entry.file_name()))?;
+                        }
+                    }
+                }
+                Member::TaskFolder => {
+                    fs::create_dir(&target).map_err(failed)?;
+                    for entry in fs::read_dir(&original).map_err(failed)? {
+                        let entry = entry.map_err(failed)?;
+                        if !entry.file_type().map_err(failed)?.is_dir() {
                             continue;
                         }
-                        if !include(&source) {
+                        let task = entry.path();
+                        let source = task.join("task.sqlite3");
+                        let inaccessible = |error: String| {
+                            MigrationError::TaskDatabase(format!("旧任务数据库 {}：{error}", source.display()))
+                        };
+                        if !metadata(&task).map_err(inaccessible)?.is_some_and(|meta| meta.is_dir()) {
+                            return Err(inaccessible(failed("任务数据路径不是普通目录")));
+                        }
+                        if metadata(&source).map_err(inaccessible)?.is_none() {
                             continue;
                         }
                         let target = target.join(entry.file_name());
-                        if group == Group::FileTasks {
-                            if !metadata(&source)?.is_some_and(|meta| meta.is_dir()) {
-                                return Err(failed("任务数据路径不是普通目录"));
-                            }
-                            fs::create_dir(&target).map_err(failed)?;
-                            databases.push(snapshot(&source.join("task.sqlite3"), &target.join("task.sqlite3"), group, "task.sqlite3")?);
-                        } else {
-                            copy(&source, &target)?;
-                        }
+                        fs::create_dir(&target).map_err(failed)?;
+                        databases.push(snapshot(&source, &target.join("task.sqlite3"), group, "task.sqlite3")
+                            .map_err(inaccessible)?);
                     }
                 }
             }
@@ -389,7 +407,7 @@ fn migrate<T>(
             tracing::debug!(event = "state_migration_staging_retained", kind = ?cause.kind(), "下次迁移时清除未提交暂存");
         }
     }
-    drop((legacy_lock, writer));
+    drop(legacy_lock);
     result
 }
 

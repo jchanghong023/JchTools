@@ -55,6 +55,7 @@ fn make_roles(root: &Path, config: Config, network: MemoryNetwork) -> Roles<Memo
         local_retry: None,
         node_status: Arc::default(),
         center_status: String::new(),
+        role_pending: false,
         draining: Vec::new(),
     }
 }
@@ -147,6 +148,62 @@ fn center_requires_a_working_listener_and_advertises_local_node_after_recovery()
     assert!(report.nodes[0].online);
     assert!(!roles.poll_address(&c, Some(TARGET)));
     assert_binds(&roles, binds_before_loss + 1);
+}
+
+#[test]
+fn address_loss_retries_settings_and_restores_remote_sharing() {
+    let root = tempfile::tempdir().unwrap();
+    let c = settings::open(root.path()).unwrap();
+    let config = Config {
+        sharing: true,
+        ..Config::default()
+    };
+    settings::apply(&c, &config, settings::Section::All, true).unwrap();
+    let (_keep, done) = mpsc::channel();
+    let mut roles = make_roles(
+        root.path(),
+        config,
+        MemoryNetwork {
+            remote: Some(Mutex::new(Some(done))),
+            ..MemoryNetwork::default()
+        },
+    );
+    assert!(roles.poll_address(&c, Some(TARGET)));
+    assert!(roles.report().center);
+
+    let unavailable = rusqlite::Connection::open_in_memory().unwrap();
+    assert!(roles.recheck(&unavailable, None).is_err());
+    assert!(!roles.report().center);
+    assert!(roles.local.is_none());
+    assert!(roles.poll_address(&unavailable, None));
+    assert!(roles.poll_address(&c, None));
+    until(|| matches!(roles.node_status(), NodeStatus::Connected { .. }).then_some(()));
+    assert!(roles.rt.config().models.is_empty());
+    assert!(!roles.poll_address(&c, None));
+}
+
+#[test]
+fn losing_address_clears_bind_failure_until_address_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let c = settings::open(root.path()).unwrap();
+    let mut roles = make_roles(
+        root.path(),
+        Config::default(),
+        MemoryNetwork {
+            bind_error: Some(io::ErrorKind::AddrInUse),
+            ..MemoryNetwork::default()
+        },
+    );
+    assert!(roles.poll_address(&c, Some(TARGET)));
+    assert!(roles.report().center_status.contains("无法监听"));
+    roles.network.bind_error = None;
+    assert!(!roles.poll_address(&c, Some(TARGET)));
+    assert!(roles.poll_address(&c, None));
+    assert!(roles.report().center_status.is_empty());
+    assert!(!roles.poll_address(&c, None));
+    assert!(roles.poll_address(&c, Some(TARGET)));
+    assert!(roles.report().center);
+    assert_eq!(roles.network.bind_attempts.lock().unwrap().len(), 2);
 }
 
 #[test]

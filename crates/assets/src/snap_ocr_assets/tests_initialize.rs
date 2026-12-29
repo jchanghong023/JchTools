@@ -171,51 +171,6 @@ fn initialize_cancellation_before_notice_install_preserves_existing_notice() {
     );
 }
 
-// ── B-1/B-2：staging 清理降级与残留兜底清理（与 markdown 侧同口径）──
-
-// 覆盖 B-1：staging 清理失败时，已成功的关键变更不得被误报为失败（生产
-// 触发：防护软件/索引器短暂持有 staging 内文件句柄，如推理组件包
-// download.zip 约 291MB 长下载后解包阶段的句柄）。注入方式：staging
-// 路径本身是普通文件时 remove_dir_all 确定性失败，无需平台句柄。
-#[test]
-fn finalize_staging_cleanup_failure_downgrades_to_warning() {
-    let root = tempfile::tempdir().expect("创建测试目录");
-    let staging = root.path().join(".staging-fake");
-    fs::write(&staging, b"not-a-dir").expect("把 staging 预置为文件");
-    let mut warnings = Vec::new();
-    let mut progress = |message: String| warnings.push(message);
-
-    let result = super::finalize_staging(Ok(()), &staging, &mut progress);
-
-    assert!(result.is_ok(), "清理失败不得吞掉成功结果：{result:?}");
-    assert_eq!(
-        warnings
-            .iter()
-            .filter(|message| message.contains("警告：清理初始化临时目录失败"))
-            .count(),
-        1,
-        "应恰好发出一条清理失败警告：{warnings:?}"
-    );
-}
-
-// 覆盖 B-1 配套不变量：主结果失败时，清理失败不得覆盖原始错误
-//（本用例为守护性断言，修复前后都应通过）。
-#[test]
-fn finalize_staging_keeps_original_error_over_cleanup_failure() {
-    let root = tempfile::tempdir().expect("创建测试目录");
-    let staging = root.path().join(".staging-fake");
-    fs::write(&staging, b"not-a-dir").expect("把 staging 预置为文件");
-    let mut progress = |_message: String| {};
-
-    let result = super::finalize_staging(Err("原始失败".to_string()), &staging, &mut progress);
-
-    assert_eq!(
-        result.expect_err("原始错误必须保留"),
-        "原始失败",
-        "清理失败不得覆盖原始错误"
-    );
-}
-
 // 覆盖 B-2：历史残留的 .staging-* 目录必须在 initialize 入口被兜底清理。
 // 残留来源：readiness 提前返回、取消后清理失败、进程崩溃——修复前仅当次
 // 收尾清理，入口不清理任何残留（download.zip 残留可达约 291MB）。
@@ -475,7 +430,7 @@ fn initialize_staged_installs_file_and_zip_assets_then_notice() {
             "file-asset",
             "https://fixtures.invalid/file.bin",
             "file",
-            Some("data.bin"),
+            Some("licenses/extra.txt"),
             &file_payload,
             vec![],
         ),
@@ -525,7 +480,7 @@ fn initialize_staged_installs_file_and_zip_assets_then_notice() {
     result.expect("工作进程及显式组件完整，文件、归档与许可证已落位");
     assert_eq!(downloader.calls, 2, "文件与 zip 资产各下载一次");
     assert_eq!(
-        fs::read(root.join("data.bin")).expect("文件资产已落位"),
+        fs::read(root.join("licenses/extra.txt")).expect("发布声明后仍保留补充许可证"),
         file_payload
     );
     assert_eq!(
@@ -537,7 +492,7 @@ fn initialize_staged_installs_file_and_zip_assets_then_notice() {
         b"member-b"
     );
     let notice = fs::read_to_string(root.join("licenses/THIRD_PARTY_NOTICES.md"))
-        .expect("许可证 notice 应在最终 readiness 前原子落位");
+        .expect("许可证声明应在最终就绪检查后落位");
     assert!(notice.contains("测试组件"), "{notice}");
 }
 
@@ -663,6 +618,23 @@ fn initialization_cleans_staging_after_success_and_reuses_completed_install() {
         &mut downloader,
     )
     .expect("就绪状态不重复下载");
+    assert_eq!(downloader.calls, 1);
+
+    let original = fs::read(&notices).expect("读取已发布声明");
+    fs::remove_file(&notices).expect("模拟声明缺失");
+    check_ready().expect("组件仍就绪");
+    assert!(!notices.exists(), "普通就绪检查不写入声明");
+    super::initialize_with(
+        &cancel,
+        &mut |_| {},
+        || root.to_owned(),
+        || Ok(manifest()),
+        check_ready,
+        |_| panic!("补齐声明不重新安装组件"),
+        &mut downloader,
+    )
+    .expect("就绪时补齐声明");
+    assert_eq!(fs::read(notices).expect("读取补齐的声明"), original);
     assert_eq!(downloader.calls, 1);
 }
 

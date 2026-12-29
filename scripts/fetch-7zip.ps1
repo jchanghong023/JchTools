@@ -8,14 +8,15 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'windows-download.ps1')
 . (Join-Path $PSScriptRoot 'windows-build-tools.ps1')
+. (Join-Path $PSScriptRoot 'windows-paths.ps1')
 if (-not $Version) {$Version = Get-Windows7ZipVersion}
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 if ($env:OS -ne 'Windows_NT') { throw 'This packaging helper requires Windows.' }
 if ($Version -notmatch '^\d{2}\.\d{2}$') { throw 'Invalid 7-Zip release version.' }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $cache = Join-Path $repo ".tmp\7zip-$Version"
+$Destination = Resolve-WindowsBuildPath $Destination
 New-Item -ItemType Directory -Force -Path $cache,$Destination | Out-Null
-$Destination = [IO.Path]::GetFullPath($Destination)
 $headers = @{ 'User-Agent'='JchTools-Builder'; 'Accept'='application/vnd.github+json' }
 if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
 $releaseUrl = "https://api.github.com/repos/ip7z/7zip/releases/tags/$Version"

@@ -52,7 +52,14 @@ fn happy_prefix() -> Vec<Entry> {
 
 fn run_preflight(entries: Vec<Entry>, repo_info: &RepoInfo) -> (Result<()>, FakeGit) {
     let git = FakeGit::new(entries);
-    let result = push_target_preflight(&git, Path::new("C:\\repo"), repo_info);
+    let result = push_target_preflight(
+        &git,
+        Path::new("C:\\repo"),
+        &repo_info.branch,
+        &repo_info.upstream_remote,
+        &repo_info.upstream_branch,
+    )
+    .map(|_| ());
     (result, git)
 }
 

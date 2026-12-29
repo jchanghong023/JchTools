@@ -12,7 +12,7 @@ fn listener_only_forwards_changes_to_valid_new_sequences_and_stops_before_tail()
     let notifications = Arc::clone(&seen);
     let (done, result) = mpsc::channel();
     let watch = Watch::start_with(
-        move |seq| notifications.lock().unwrap().push(seq),
+       move |event| notifications.lock().unwrap().push(event),
         move |operation, stop, ready, on_change| {
             let ((), desktop) = native::using(
                 Desktop {
@@ -39,7 +39,10 @@ fn listener_only_forwards_changes_to_valid_new_sequences_and_stops_before_tail()
     .unwrap();
     drop(watch);
     let (dispatches, teardown, ignored) = result.try_recv().unwrap();
-    assert_eq!(*seen.lock().unwrap(), [42, 43]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [Event::Changed(42), Event::Changed(43)]
+    );
     assert_eq!(dispatches, 1);
     assert_eq!(teardown, ["unsubscribe", "destroy"]);
     assert_eq!(ignored, 1);
@@ -63,7 +66,7 @@ fn copy_during_subscription_is_not_absorbed_into_the_initial_baseline() {
     )
     .unwrap();
     drop(watch);
-    assert_eq!(observed.try_iter().collect::<Vec<_>>(), [2]);
+    assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Event::Changed(2)]);
 }
 
 #[test]
@@ -126,8 +129,9 @@ fn watch_releases_subscription_on_message_loop_failure_and_quit() {
         [(Tick::Quit, true, true), (Tick::FailedWait, false, false)]
     {
         let (done, result) = mpsc::channel();
+        let (events, observed) = mpsc::channel();
         let watch = Watch::start_with(
-            |_| panic!("must not forward after closure"),
+            move |event| events.send(event).unwrap(),
             move |id, stop, ready, on_change| {
                 let ((), desktop) = native::using(
                     Desktop {
@@ -143,6 +147,7 @@ fn watch_releases_subscription_on_message_loop_failure_and_quit() {
         )
         .unwrap();
         drop(watch);
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Event::Failed]);
         assert_eq!(
             result.try_recv().unwrap(),
             (vec!["unsubscribe", "destroy"], 1)

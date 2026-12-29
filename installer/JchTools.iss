@@ -73,7 +73,7 @@ DefaultGroupName=秒启工具箱
 UsePreviousGroup=no
 ; 不继承旧版卸载日志中无条件清理 WindowsApps 和递归删除资源的记录。
 UninstallLogMode=overwrite
-; 整包未核验落位时保留旧卸载登记，外层才可安全地改用其他位置。
+; 整包、新启动入口和活动目录均核实后，才允许 Inno 切换卸载登记。
 CreateUninstallRegKey=PrepareUninstallRegistration
 ; P-05：个人使用，安装到当前用户目录，全程不弹 UAC。
 PrivilegesRequired=lowest

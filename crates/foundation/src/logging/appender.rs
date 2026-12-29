@@ -1,4 +1,6 @@
 use super::*;
+use std::borrow::Cow;
+use std::collections::BinaryHeap;
 use std::fmt::Write as _;
 use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -265,12 +267,18 @@ impl BoundedAppender {
             if self.last_cleanup.elapsed() >= Duration::from_secs(3600) {
                 self.maintain()?;
             }
+            let cutoff = cutoff()?;
+            // 队列可能跨过保留期限；普通批次直接借用，不扫描已有文件。
+            let bytes = retained_batch(bytes, &cutoff);
+            if bytes.is_empty() {
+                return Ok(());
+            }
             let path = self.directory.join(LOG_FILES[index]);
             let (mut file, size) = open_level(&path, index)?;
             if size + bytes.len() as u64 > FILE_LIMIT {
-                compact(&path, file, size - FILE_LIMIT * 3 / 4, &cutoff(), bytes)
+                compact(&path, file, size - FILE_LIMIT * 3 / 4, &cutoff, &bytes)
             } else {
-                file.write_all(bytes)
+                file.write_all(&bytes)
             }
         })();
         let unlock = self.lock.unlock();
@@ -279,16 +287,12 @@ impl BoundedAppender {
 
     fn maintain(&mut self) -> io::Result<u64> {
         let removed = retain_owned(&self.directory)?;
-        let cutoff = cutoff();
+        let cutoff = cutoff()?;
         for (index, name) in LOG_FILES.iter().enumerate() {
             let path = self.directory.join(name);
-            let (mut file, size) = open_level(&path, index)?;
+            let (file, size) = open_level(&path, index)?;
             if size > 0 {
-                let mut stamp = [0; 27];
-                file.read_exact(&mut stamp)?;
-                if stamp.as_slice() < cutoff.as_bytes() {
-                    compact(&path, file, 0, &cutoff, &[])?;
-                }
+                compact(&path, file, 0, &cutoff, &[])?;
             }
         }
         self.last_cleanup = Instant::now();
@@ -296,16 +300,40 @@ impl BoundedAppender {
     }
 }
 
-fn cutoff() -> String {
+// 与事件头相同的固定宽度 UTC 微秒时间，字节序即时间序。
+type Stamp = [u8; 27];
+
+fn cutoff() -> io::Result<Stamp> {
     let utc = time::OffsetDateTime::now_utc() - Duration::from_secs(RETENTION_DAYS * 86400);
-    format!(
+    let mut stamp = [0; 27];
+    write!(
+        &mut stamp[..],
         "{}T{:02}:{:02}:{:02}.{:06}Z",
         utc.date(),
         utc.hour(),
         utc.minute(),
         utc.second(),
         utc.microsecond()
-    )
+    )?;
+    Ok(stamp)
+}
+
+fn retained_batch<'a>(bytes: &'a [u8], cutoff: &Stamp) -> Cow<'a, [u8]> {
+    let mut lines = bytes.split_inclusive(|byte| *byte == b'\n');
+    let mut offset = 0;
+    while let Some(line) = lines.next() {
+        if line < cutoff.as_slice() {
+            let mut kept = bytes[..offset].to_vec();
+            for rest in lines {
+                if rest >= cutoff.as_slice() {
+                    kept.extend_from_slice(rest);
+                }
+            }
+            return Cow::Owned(kept);
+        }
+        offset += line.len();
+    }
+    Cow::Borrowed(bytes)
 }
 
 fn open_level(path: &Path, index: usize) -> io::Result<(File, u64)> {
@@ -378,30 +406,73 @@ fn has_other_links(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.nlink() > 1)
 }
 
-// 容量淘汰只复制最近约 15 MiB；保留期清理按行判断，不依赖文件修改时间。
+// 只在启动、定期维护和容量溢出时扫描。容量淘汰用最大堆保留够腾出空间的
+// 最旧一批行的索引，不缓存正文；时间相同时先淘汰先落盘的行。
 fn compact(
     path: &Path,
-    mut file: File,
-    skip: u64,
-    cutoff: &str,
+    file: File,
+    reclaim: u64,
+    cutoff: &Stamp,
     incoming: &[u8],
 ) -> io::Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    file.seek(SeekFrom::Start(skip.saturating_sub(1)))?;
     let mut input = BufReader::with_capacity(RECORD_LIMIT, file);
-    if skip > 0 {
-        input.skip_until(b'\n')?;
-    }
-    let mut output = io::BufWriter::with_capacity(RECORD_LIMIT, temp.as_file_mut());
     let mut line = Vec::new();
+    let mut oldest = BinaryHeap::new();
+    let mut selected = 0;
+    let mut offset = 0;
     loop {
         line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
+        let len = input.read_until(b'\n', &mut line)? as u64;
+        if len == 0 {
+            if reclaim == 0 {
+                return Ok(());
+            }
             break;
         }
-        if line.as_slice() >= cutoff.as_bytes() {
+        if reclaim == 0 {
+            if line.as_slice() < cutoff.as_slice() {
+                break;
+            }
+            continue;
+        }
+        let stamp = *line
+            .first_chunk::<27>()
+            .ok_or_else(|| io::Error::other("日志缺少完整时间戳"))?;
+        let entry = (stamp, offset, len);
+        offset += len;
+        if selected >= reclaim && oldest.peek().is_some_and(|newest| entry > *newest) {
+            continue;
+        }
+        oldest.push(entry);
+        selected += len;
+        while let Some(&(_, _, newest_len)) = oldest.peek() {
+            if selected - newest_len < reclaim {
+                break;
+            }
+            oldest.pop();
+            selected -= newest_len;
+        }
+    }
+    let boundary = oldest.peek().copied();
+    drop(oldest);
+    input.rewind()?;
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut output = io::BufWriter::with_capacity(RECORD_LIMIT, temp.as_file_mut());
+    offset = 0;
+    loop {
+        line.clear();
+        let len = input.read_until(b'\n', &mut line)? as u64;
+        if len == 0 {
+            break;
+        }
+        let stamp = line
+            .first_chunk::<27>()
+            .ok_or_else(|| io::Error::other("日志缺少完整时间戳"))?;
+        let evicted = boundary.is_some_and(|(time, pos, _)| (stamp, offset) <= (&time, pos));
+        if stamp >= cutoff && !evicted {
             output.write_all(&line)?;
         }
+        offset += len;
     }
     output.write_all(incoming)?;
     output.flush()?;

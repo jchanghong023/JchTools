@@ -146,6 +146,8 @@ pub(super) enum StepOutcome {
 
 /// 逐文件处理的公共上下文：任务控制、界面共享状态、日志回调与退避基准。
 pub(super) struct Ctx<'a> {
+    pub(super) branch: &'a str,
+    pub(super) push_url: &'a str,
     pub(super) control: &'a Control,
     pub(super) shared: &'a GitShared,
     pub(super) log: &'a dyn Fn(&str),

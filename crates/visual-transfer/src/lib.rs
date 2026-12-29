@@ -20,7 +20,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub use matrix::{Image, MATRIX_SIZE};
+pub use matrix::{Image, MATRIX_SIZE, MIN_DECODE_SIZE};
 pub use packet::PAYLOAD_BYTES;
 pub use save::{Cancellation, VerifiedFile};
 

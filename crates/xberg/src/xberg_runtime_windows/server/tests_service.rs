@@ -198,6 +198,65 @@ fn request(id: &str, command: &str) -> Vec<u8> {
 }
 
 #[test]
+fn timed_out_host_rejects_late_first_pipe_and_releases_session() {
+    let root = tempfile::tempdir().unwrap();
+    let (queue, incoming) = mpsc::channel();
+    let registration = OnceLock::new();
+    let (stopped, stopped_listening) = mpsc::channel();
+    let broker = MemoryBroker {
+        root: root.path().to_owned(),
+        incoming,
+        saturated: Cell::new(false),
+        stopped_listening: Some(stopped),
+    };
+    assert!(launch_host(&registration, Duration::ZERO, broker).is_err());
+    let client = queue_client(&queue, request("late", "broker-state"), false, false);
+    drop(queue);
+    stopped_listening.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        client.entered.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(ownership(registration.get()), Some(false));
+    wait_for_stop(registration.get(), WAIT).unwrap();
+}
+
+#[test]
+fn failed_listener_revokes_readiness_and_keeps_lock_through_pending_delivery() {
+    let root = tempfile::tempdir().unwrap();
+    let (queue, incoming) = mpsc::channel();
+    let client = queue_client(&queue, request("status", "broker-state"), false, true);
+    let registration = OnceLock::new();
+    let (stopped, stopped_listening) = mpsc::channel();
+    launch_host(
+        &registration,
+        WAIT,
+        MemoryBroker {
+            root: root.path().to_owned(),
+            incoming,
+            saturated: Cell::new(false),
+            stopped_listening: Some(stopped),
+        },
+    )
+    .unwrap();
+    assert_eq!(client.response()["ok"], true);
+    drop(queue);
+    let host = registration.get().unwrap();
+    let deadline = Instant::now() + WAIT;
+    while ownership(Some(host)) == Some(true) && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(ownership(Some(host)), Some(false));
+    assert!(wait_for_stop(Some(host), Duration::ZERO).is_err());
+    let lock = File::open(root.path().join("xberg-isolated.lock")).unwrap();
+    assert!(FileExt::try_lock_exclusive(&lock).is_err());
+    client.drain.unwrap().send(()).unwrap();
+    stopped_listening.recv_timeout(WAIT).unwrap();
+    wait_for_stop(Some(host), Duration::ZERO).unwrap();
+    FileExt::try_lock_exclusive(&lock).unwrap();
+}
+
+#[test]
 fn hosted_listener_isolates_bad_clients_and_waits_for_stopping_response_to_drain() {
     let root = tempfile::tempdir().unwrap();
     let (queue, incoming) = mpsc::channel();

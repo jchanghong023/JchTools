@@ -2,17 +2,13 @@ use jchtools_foundation::{
     download_http::{self, Download, Settings},
     system_proxy::{self, SystemProxy},
 };
-use jchtools_xberg::xberg_runtime::MAX_MESSAGE_BYTES;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use ureq::{http, Body};
 
-use super::{cancel, cli::Failure};
-
-// 为共享协议 envelope 的有界元数据预留 256 KiB，其余预算覆盖 Base64 的 4:3 扩张。
-pub(super) const MAX_DOWNLOADED_IMAGE_BYTES: u64 = ((MAX_MESSAGE_BYTES - 256 * 1024) / 4) * 3;
+use super::{cancel, cli::Failure, MAX_IMAGE_BYTES};
 
 // 图片 URL 的路径可能包含签名或访问令牌，仅记录来源。
 pub(super) fn url_origin(value: &str) -> String {
@@ -87,7 +83,7 @@ pub(super) fn download_image(
             url,
             select_proxy,
             |request, id| get(request, id, stop),
-            MAX_DOWNLOADED_IMAGE_BYTES,
+            MAX_IMAGE_BYTES,
             stop,
         )
     })

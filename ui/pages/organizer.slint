@@ -245,6 +245,7 @@ export component OrganizerPage inherits VerticalLayout {
         }
     }
 
+    changed plans => { root.plan-detail = ""; }
     changed has-task => {
         if !root.has-task { root.plan-detail = ""; }
     }

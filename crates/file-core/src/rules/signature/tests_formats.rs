@@ -292,6 +292,8 @@ fn ooxml_content_type_must_describe_the_linked_main_xml() {
             )
         };
         probe(types.as_bytes(), relations, xml.as_bytes(), Some(extension));
+        let unsupported = types.replace("/other.xml", "/MAIN.xml");
+        probe(unsupported.as_bytes(), relations, xml.as_bytes(), None);
         probe(types.as_bytes(), relations, b"<unrelated/>", None);
         probe(types.as_bytes(), b"<Relationships/>", xml.as_bytes(), None);
         probe(b"<Types/>", relations, xml.as_bytes(), None);
@@ -378,6 +380,35 @@ fn wav_extensible_requires_compatible_sample_layout_and_complete_chunks() {
         (b"fmt ", &format),
         (b"JUNK", &[42]),
         (b"data", &[0; 4])
+    ])));
+    // 单声道 Microsoft ADPCM，每块 256 字节，含 500 个采样和七组预测系数声明。
+    let mut adpcm = vec![
+        2, 0, 1, 0, 0x40, 0x1f, 0, 0, 0, 0x10, 0, 0, 0, 1, 4, 0, 32, 0, 0xf4, 1, 7, 0,
+    ];
+    for coefficient in [
+        256i16, 0, 512, -256, 0, 0, 192, 64, 240, 0, 460, -208, 392, -232,
+    ] {
+        adpcm.extend(coefficient.to_le_bytes());
+    }
+    let check_adpcm = |fmt: &[u8]| {
+        validates(wav(&[
+            (b"fmt ", fmt),
+            (b"fact", &500u32.to_le_bytes()),
+            (b"data", &[0; 256]),
+        ]))
+    };
+    assert!(check_adpcm(&adpcm));
+    assert!(!check_adpcm(&adpcm[..16]));
+    assert!(!check_adpcm(&adpcm[..48]));
+    for (offset, byte) in [(14, 16), (18, 0), (20, 8), (23, 0), (0, 0x99)] {
+        let mut bad = adpcm.clone();
+        bad[offset] = byte;
+        assert!(!check_adpcm(&bad));
+    }
+    assert!(!validates(wav(&[
+        (b"fmt ", &format),
+        (b"fmt ", &adpcm),
+        (b"data", &[0; 256]),
     ])));
     for (offset, byte) in [
         (4, 0),

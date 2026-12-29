@@ -40,13 +40,29 @@ enum Container {
     List(usize),
 }
 
-fn quote_prefix(body: &[u8]) -> Option<&[u8]> {
-    let indent = leading_spaces(body);
-    let quoted = (indent <= 3).then_some(&body[indent..])?.strip_prefix(b">")?;
-    Some(quoted.strip_prefix(b" ").or_else(|| quoted.strip_prefix(b"\t")).unwrap_or(quoted))
+fn padding_width(byte: u8, column: usize) -> Option<usize> {
+    match byte {
+        b' ' => Some(1),
+        b'\t' => Some(4 - column % 4),
+        _ => None,
+    }
 }
 
-fn list_prefix(body: &[u8]) -> Option<usize> {
+fn quote_prefix(body: &[u8], column: usize) -> Option<(&[u8], usize)> {
+    let indent = leading_spaces(body);
+    let quoted = (indent <= 3)
+        .then_some(&body[indent..])?
+        .strip_prefix(b">")?;
+    let next = column + indent + 1;
+    if let Some(width) = quoted.first().and_then(|&byte| padding_width(byte, next)) {
+        Some((&quoted[1..], next + width))
+    } else {
+        Some((quoted, next))
+    }
+}
+
+// 制表位从行首计算，切片按字节、续行缩进按列，嵌套时不能混用。
+fn list_prefix(body: &[u8], column: usize) -> Option<(&[u8], usize)> {
     let indent = leading_spaces(body);
     if indent > 3 {
         return None;
@@ -64,33 +80,38 @@ fn list_prefix(body: &[u8]) -> Option<usize> {
         _ => return None,
     };
     let tail = &rest[marker_len..];
+    let marker_end = column + indent + marker_len;
     if tail.is_empty() {
-        return Some(indent + marker_len);
+        return Some((tail, marker_end + 1));
     }
-    let spaces = leading_spaces(tail);
-    if spaces == 0 {
-        return None;
+    let mut padding = 0;
+    let mut bytes = 0;
+    for &byte in tail {
+        let Some(width) = padding_width(byte, marker_end + padding) else {
+            break;
+        };
+        padding += width;
+        bytes += 1;
+        if padding > 4 {
+            // 超过四列是缩进代码，不把其中的围栏当成列表围栏。
+            return Some((&[], marker_end + 1));
+        }
     }
-    let padding = if spaces <= 4 { spaces } else { 1 };
-    Some(indent + marker_len + padding)
+    (bytes > 0).then_some((&tail[bytes..], marker_end + padding))
 }
 
-fn in_container(body: &[u8], container: Container) -> Option<&[u8]> {
+fn in_container(body: &[u8], container: Container, column: usize) -> Option<(&[u8], usize)> {
     match container {
-        Container::Quote => quote_prefix(body),
+        Container::Quote => quote_prefix(body, column),
         Container::List(indent) => {
             if is_blank(body) {
-                return Some(&[]);
+                return Some((&[], column + indent));
             }
             let mut columns = 0;
-            for (index, byte) in body.iter().enumerate() {
-                columns += match byte {
-                    b' ' => 1,
-                    b'\t' => 4 - columns % 4,
-                    _ => break,
-                };
+            for (index, &byte) in body.iter().enumerate() {
+                columns += padding_width(byte, column + columns)?;
                 if columns >= indent {
-                    return Some(&body[index + 1..]);
+                    return Some((&body[index + 1..], column + columns));
                 }
             }
             None
@@ -152,7 +173,7 @@ fn is_fence_close(body: &[u8], fence: (u8, usize)) -> bool {
 }
 
 fn trim_trailing_spaces(mut bytes: &[u8]) -> &[u8] {
-    while bytes.last() == Some(&b' ') {
+    while matches!(bytes.last(), Some(b' ' | b'\t')) {
         bytes = &bytes[..bytes.len() - 1];
     }
     bytes
@@ -238,12 +259,14 @@ impl HeadingShift {
     pub(super) fn feed(&mut self, raw: &[u8], out: &mut impl Write) -> Result<()> {
         let (body, ending) = split_ending(raw);
         let mut nested = body;
+        let mut column = 0;
         let mut continued = 0;
         for &container in &self.containers {
-            let Some(rest) = in_container(nested, container) else {
+            let Some((rest, next)) = in_container(nested, container, column) else {
                 break;
             };
             nested = rest;
+            column = next;
             continued += 1;
         }
 
@@ -272,12 +295,14 @@ impl HeadingShift {
             self.ended_newline = !pending_ending.is_empty();
         }
         while !nested.is_empty() {
-            if let Some(rest) = quote_prefix(nested) {
+            if let Some((rest, next)) = quote_prefix(nested, column) {
                 self.containers.push(Container::Quote);
                 nested = rest;
-            } else if let Some(prefix) = list_prefix(nested) {
-                self.containers.push(Container::List(prefix + usize::from(prefix == nested.len())));
-                nested = &nested[prefix..];
+                column = next;
+            } else if let Some((rest, next)) = list_prefix(nested, column) {
+                self.containers.push(Container::List(next - column));
+                nested = rest;
+                column = next;
             } else {
                 break;
             }

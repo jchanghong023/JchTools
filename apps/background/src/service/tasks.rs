@@ -81,9 +81,16 @@ impl Service {
             self.hide_old();
         }
         if trigger(&self.tray, self.task_span()).is_err() {
-            self.handle(Command::CaptureFailed(
-                "托盘服务不可用，截图请求未交付".into(),
-            ));
+            let reason = "托盘服务不可用，截图请求未交付";
+            tracing::error!(
+                event = "ocr_capture_dispatch_failed",
+                generation,
+                copy,
+                error = reason,
+                "截图请求交付失败"
+            );
+            self.handle(Command::CaptureFailed(reason.into()));
+            return Err(reason.into());
         }
         self.refresh_settings();
         Ok(())
@@ -494,11 +501,20 @@ mod tests {
         service.handle(Command::Image(pixel(), MONITOR));
         assert_eq!(service.phase, ActivityPhase::Idle);
         assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        service
-            .request_screenshot_with(false, || panic!("OCR 不读取剪贴板"), |_, _| Err(()))
-            .unwrap();
-        assert_eq!(service.phase, ActivityPhase::Idle);
-        assert!(service.diagnostic_task.is_none());
+        for copy in [false, true] {
+            let result = service.request_screenshot_with(
+                copy,
+                || {
+                    assert!(copy, "OCR 不读取剪贴板");
+                    58
+                },
+                |_, _| Err(()),
+            );
+            assert_eq!(result, Err("托盘服务不可用，截图请求未交付".into()));
+            assert_eq!(service.phase, ActivityPhase::Idle);
+            assert!(service.diagnostic_task.is_none());
+            assert!(service.copy_task.is_none());
+        }
         assert_ne!(service.cancel_generation.load(Ordering::Acquire), first);
         Ok(())
     }
@@ -987,7 +1003,11 @@ mod tests {
         let state = service.pipe_with_autostart(&json!({"command":"retry-load"}), autostart);
         assert_eq!(state["model"], "loading");
         assert!(matches!(work.try_recv(), Ok(Work::Load(_))));
-        let state = service.pipe_with_autostart(&json!({"command":"capture"}), autostart);
+        let rejected = service.pipe_with_autostart(&json!({"command":"capture"}), autostart);
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["error"], "托盘服务不可用，截图请求未交付");
+        let state = service.pipe_with_autostart(&json!({"command":"get-state"}), autostart);
+        assert_eq!(state["ok"], true);
         assert_eq!(
             state["task"], "idle",
             "托盘已退出不能留下等待框选的悬挂任务"
@@ -1105,5 +1125,4 @@ mod tests {
         assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
         Ok(())
     }
-
 }

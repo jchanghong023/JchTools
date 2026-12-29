@@ -245,9 +245,26 @@ impl From<Status> for Observation {
 
 struct VerifiedDisplay {
     directory: PathBuf,
-    index_stamp: std::time::SystemTime,
-    progress_stamp: Option<std::time::SystemTime>,
-    version: Option<String>,
+    index_stamp: FileStamp,
+    result: DisplayResult,
+}
+
+type FileStamp = (u64, std::time::SystemTime);
+
+fn file_stamp(meta: &fs::Metadata) -> Option<FileStamp> {
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+enum DisplayResult {
+    Ready {
+        progress: Option<FileStamp>,
+        version: Option<String>,
+    },
+    Corrupt {
+        package: PathBuf,
+        stamp: FileStamp,
+        error: String,
+    },
 }
 
 type DisplayCache = std::sync::Mutex<Option<VerifiedDisplay>>;
@@ -298,27 +315,61 @@ fn observe_with(
     Ok(Observation { status, installable })
 }
 
-fn display_package(dir: &Path, cache: &DisplayCache, working: bool) -> Result<Option<String>, String> {
+fn display_package(
+    dir: &Path,
+    cache: &DisplayCache,
+    working: bool,
+) -> Result<Option<String>, String> {
     // 页面只缓存显示；启动安装一律重验。轮询进行中的下载时不重复散列旧包。
-    let stamp = |name| fs::metadata(dir.join(name)).and_then(|m| m.modified()).ok();
-    let index = stamp(transfer::READY_INDEX);
-    let progress = stamp("progress.json");
+    let stamp_at = |path: &Path| {
+        fs::symlink_metadata(path)
+            .ok()
+            .and_then(|meta| file_stamp(&meta))
+    };
+    let index = stamp_at(&dir.join(transfer::READY_INDEX));
+    let progress = stamp_at(&dir.join("progress.json"));
     let mut saved = cache.lock().map_err(|_| "更新状态不可用")?;
     if let Some(saved) = saved.as_ref() {
-        if saved.directory == dir && Some(saved.index_stamp) == index
-            && (working || saved.progress_stamp == progress)
-        {
-            return Ok(saved.version.clone());
+        if saved.directory == dir && Some(saved.index_stamp) == index {
+            match &saved.result {
+                DisplayResult::Ready { progress: last, version } if working || *last == progress => {
+                    return Ok(version.clone());
+                }
+                DisplayResult::Corrupt { package, stamp, error } if stamp_at(package) == Some(*stamp) => {
+                    return Err(error.clone());
+                }
+                _ => (),
+            }
         }
     }
-    let version = transfer::ready(dir)?;
-    *saved = index.map(|index_stamp| VerifiedDisplay {
-        directory: dir.to_owned(),
-        index_stamp,
-        progress_stamp: progress,
-        version: version.clone(),
+    let mut damaged = None;
+    let result = transfer::ready_for_display(dir, |package, meta| {
+        damaged = file_stamp(meta).map(|stamp| (package, stamp));
     });
-    Ok(version)
+    *saved = index.and_then(|index_stamp| {
+        let result = match &result {
+            Ok(version) => DisplayResult::Ready {
+                progress,
+                version: version.clone(),
+            },
+            Err(error) => {
+                let (package, stamp) = damaged?;
+                tracing::warn!(event = "update_corrupt_package", path = %package.display(), %error,
+                    "安装包校验失败，文件或清单变化后重新检查");
+                DisplayResult::Corrupt {
+                    package,
+                    stamp,
+                    error: error.clone(),
+                }
+            }
+        };
+        Some(VerifiedDisplay {
+            directory: dir.to_owned(),
+            index_stamp,
+            result,
+        })
+    });
+    result
 }
 
 /// 仅在后台线程调用。跨进程恢复就绪包时需要读取文件并重新验摘要。

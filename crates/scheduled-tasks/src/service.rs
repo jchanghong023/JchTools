@@ -429,6 +429,7 @@ fn run(
     let mut next_retry = Instant::now();
     #[cfg(windows)]
     let mut exceed = crate::exceed::Monitor::default();
+    let mut db = storage::PollDb::default();
     let mut last_poll_error: Option<Instant> = None;
     let stop = root.join("scheduled-tasks-service.stop");
     let mut check_update = Instant::now();
@@ -472,7 +473,7 @@ fn run(
         if dispatch {
             #[cfg(windows)]
             exceed.poll();
-            match storage::poll() {
+            match db.poll() {
                 Ok(starts) => {
                     last_poll_error = None;
                     for start in starts {

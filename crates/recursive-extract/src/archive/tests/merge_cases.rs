@@ -145,8 +145,9 @@ fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
             &names.renamed,
             &DestinationParents::default(),
             &mut GitBoundaries::default(),
+            &mut VolumeIndex::default(),
         )
-        .unwrap();
+        .unwrap().renames;
         let mut parents = DestinationParents::default();
         for entry in staged_files(&content, &names.renamed, &job.context.control) {
             let (entry, relative) = entry.unwrap();
@@ -304,7 +305,7 @@ fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
         job.config.include_hidden = false;
         enqueue_nested_groups(&mut job, BTreeMap::from([(dir, BTreeMap::from([
             ("deep-hidden.zip".to_string(), file.clone()),
-        ]))]), 1, &HashSet::new()).unwrap();
+        ]))]), 1, &HashSet::new(), &HashSet::new()).unwrap();
         let pending: u64 = job.db.conn.query_row("SELECT COUNT(*) FROM archives", [], |row| row.get(0)).unwrap();
         assert_eq!(pending, 0);
         assert_eq!(job.summary.archives_skipped, 1);

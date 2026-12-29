@@ -142,9 +142,22 @@ fn failed_exit_registration_leaves_controller_stopped_and_worker_panic_is_report
 
 fn watch_with_initial_change(run: &Arc<Run>, seq: u32) -> Result<Watch, String> {
     Watch::start_with(Run::change_handler(run), move |_, _, ready, change| {
-        change(seq);
+        change(source::Event::Changed(seq));
         ready.send(Ok(())).unwrap();
     })
+}
+
+#[test]
+fn listener_failure_ends_idle_worker_and_reports_failure() {
+    let run = Arc::new(Run::default());
+    run.lock().status.phase = Phase::Listening;
+    let worker = drive_in_thread(Arc::clone(&run), tempdir().unwrap(), |_| Read::Stale, || 0);
+    Run::change_handler(&run)(source::Event::Failed);
+    assert_eq!(run.status().phase, Phase::Stopping);
+    run.finish(Ok(worker.join().unwrap()));
+    assert_eq!(run.status().phase, Phase::Stopped);
+    assert!(run.status().error.is_some());
+    assert_eq!(run.lock().background_status().0, BackgroundStatus::Failed);
 }
 
 #[test]
@@ -546,6 +559,10 @@ fn drive_stale_same_sequence_is_consumed_and_skipped_is_discarded() {
     run.finish(Ok(end));
     assert!(run.status().records.is_empty());
     assert_eq!(run.status().error.as_deref(), Some("已跳过文件或目录列表"));
+    assert_eq!(
+        run.lock().background_status(),
+        (BackgroundStatus::Pending, None)
+    );
 }
 
 #[test]
@@ -709,6 +726,25 @@ fn send_notstarted_without_launch_keeps_listening_but_after_attempt_fails() {
     assert!(matches!(result, AfterUpload::Listen));
     assert_eq!(run.status().records[0].outcome, Outcome::Failed);
     assert_eq!(run.status().records[0].reason.as_deref(), Some("启动失败"));
+}
+
+#[test]
+fn superseded_launch_suspends_when_pending_marker_cleanup_is_unconfirmed() {
+    let (run, _tmp, packet) = waiting_packet();
+    let result = run.send::<()>(13, &packet, &mut || 99, &mut |_, launch| {
+        assert_eq!(
+            launch(&mut unexpected_launch).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        Err(ClipboardFailure::Unconfirmed("无法清除待确认标记".into()))
+    });
+    assert!(matches!(result, AfterUpload::Suspend));
+    run.finish(Ok(End::Suspended));
+    let status = run.status();
+    assert_eq!(status.phase, Phase::Suspended);
+    assert_eq!(status.error.as_deref(), Some("无法清除待确认标记"));
+    assert!(status.records.is_empty());
+    assert!(run.lock().schedule.next().is_none());
 }
 
 #[test]

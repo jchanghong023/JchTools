@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 
 use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -76,6 +77,7 @@ trait TrayPlatform {
         &self,
         frame: Self::Frame,
         span: &tracing::Span,
+        cancelled: &AtomicBool,
     ) -> Result<capture_win::SelectedImage, String>;
     fn cancel_selection(&self);
     fn destroy(&self, hwnd: HWND) -> bool;
@@ -143,8 +145,9 @@ impl TrayPlatform for WindowsTray {
         &self,
         frame: Self::Frame,
         span: &tracing::Span,
+        cancelled: &AtomicBool,
     ) -> Result<capture_win::SelectedImage, String> {
-        capture_win::select(frame, span)
+        capture_win::select(frame, span, cancelled)
     }
 
     fn cancel_selection(&self) {
@@ -271,7 +274,7 @@ fn cleanup_tray_state(platform: &impl TrayPlatform, hwnd: HWND, failure: Option<
 pub(super) type HotkeyPersistence = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 enum Control {
-    Trigger(super::QueuedTaskSpan),
+    Trigger(super::QueuedTaskSpan, Arc<AtomicBool>),
     Replace {
         name: String,
         copy: bool,
@@ -319,6 +322,7 @@ impl Drop for CopySuccessNotice {
 
 #[derive(Default)]
 struct ControlQueue {
+    selection_cancelled: Option<Arc<AtomicBool>>,
     pending: VecDeque<Control>,
     busy_hint: Option<&'static str>,
     registered_copy_hotkey: Option<(u32, u32)>,
@@ -343,6 +347,7 @@ fn capture_selected(
     platform: &impl TrayPlatform,
     state: &mpsc::Sender<Command>,
     task_span: &tracing::Span,
+    cancelled: &AtomicBool,
 ) {
     let started = std::time::Instant::now();
     tracing::info!(event = "ocr_capture_started", "开始截图与选区");
@@ -352,9 +357,16 @@ fn capture_selected(
     let outcome = {
         #[cfg(feature = "perf-tracing")]
         let _entered = task_span.enter();
-        platform.capture()
+        if cancelled.load(Ordering::Acquire) {
+            Ok(None)
+        } else {
+            platform.capture().map(Some)
+        }
     }
     .and_then(|frame| {
+        let Some(frame) = frame.filter(|_| !cancelled.load(Ordering::Acquire)) else {
+            return Ok(None);
+        };
         tracing::debug!(
             event = "ocr_screen_capture_completed",
             elapsed_ms = crate::logging::elapsed_ms(started),
@@ -362,7 +374,7 @@ fn capture_selected(
         );
         capture_phase = "selection";
         tracing::debug!(event = "ocr_selection_started", "开始截图框选");
-        platform.select(frame, task_span)
+        platform.select(frame, task_span, cancelled)
     });
     match outcome {
         Ok(Some((image, work))) => {
@@ -698,7 +710,7 @@ fn dispatch(
                         break;
                     };
                     match control {
-                        Control::Trigger(context) => {
+                        Control::Trigger(context, cancelled) => {
                             #[cfg(feature = "perf-tracing")]
                             let diagnostic_span = context.diagnostic.clone();
                             let task_span = context.dequeue();
@@ -709,7 +721,7 @@ fn dispatch(
                             let sender = STATE
                                 .with(|slot| slot.borrow().as_ref().map(|s| s.commands.clone()));
                             if let Some(sender) = sender {
-                                capture_selected(platform, &sender, &task_span);
+                                capture_selected(platform, &sender, &task_span, &cancelled);
                             }
                         }
                         Control::Replace { name, copy, persist, response, span } => {
@@ -907,11 +919,31 @@ impl TrayHandle {
             let _ = queue.pending.pop_back();
             return Err(());
         }
+        // 在释放队列锁前发布本次任务的取消标志，覆盖排队、抓图和建窗。
+        if let Some(Control::Trigger(_, cancelled)) = queue.pending.back() {
+            queue.selection_cancelled = Some(Arc::clone(cancelled));
+        }
         Ok(())
     }
     /// 成功仅表示已投递；终止由 TrayStopped 通知，不为合法框选设置时限。
     pub(crate) fn trigger(&self, span: tracing::Span) -> Result<(), ()> {
-        self.send(Control::Trigger(super::QueuedTaskSpan::new(span, "tray")))
+        self.send(Control::Trigger(
+            super::QueuedTaskSpan::new(span, "tray"),
+            Arc::new(AtomicBool::new(false)),
+        ))
+    }
+
+    pub(super) fn mark_selection_cancelled(&self) {
+        let slot = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cancelled) = slot
+            .as_ref()
+            .and_then(|queue| queue.selection_cancelled.as_ref())
+        {
+            cancelled.store(true, Ordering::Release);
+        }
     }
     /// 请求当前冻结框选结束；服务取消/退出路径可在不阻塞托盘线程的情况下调用。
     pub(crate) fn cancel_selection() -> bool {
@@ -1016,6 +1048,7 @@ impl TrayHandle {
             .is_some()
     }
     pub(super) fn stop(&self) -> Result<(), String> {
+        self.mark_selection_cancelled();
         let _ = Self::cancel_selection();
         self.stop_with(std::time::Duration::from_secs(2))
     }
@@ -1556,6 +1589,7 @@ mod lifecycle_tests {
         key_in_use: Cell<Option<u32>>,
         keys: RefCell<std::collections::BTreeMap<i32, (u32, u32)>>,
         capture_unavailable: bool,
+        cancel_during_capture: Option<Arc<AtomicBool>>,
         select_unavailable: bool,
         selection: RefCell<capture_win::SelectedImage>,
         notice: RefCell<Option<Result<String, std::string::FromUtf16Error>>>,
@@ -1616,6 +1650,9 @@ mod lifecycle_tests {
         fn kill_retry_timer(&self, _: HWND) {}
 
         fn capture(&self) -> Result<Self::Frame, String> {
+            if let Some(cancelled) = &self.cancel_during_capture {
+                cancelled.store(true, Ordering::Release);
+            }
             if self.capture_unavailable {
                 Err("画面不可用".into())
             } else {
@@ -1623,7 +1660,12 @@ mod lifecycle_tests {
             }
         }
 
-        fn select(&self, (): (), _: &tracing::Span) -> Result<capture_win::SelectedImage, String> {
+        fn select(
+            &self,
+            (): (),
+            _: &tracing::Span,
+            _: &AtomicBool,
+        ) -> Result<capture_win::SelectedImage, String> {
             if self.select_unavailable {
                 Err("选区不可用".into())
             } else {
@@ -2074,6 +2116,22 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn cancellation_during_capture_skips_selection_and_finishes_once() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let platform = Lifecycle {
+            cancel_during_capture: Some(Arc::clone(&cancelled)),
+            select_unavailable: true,
+            ..Lifecycle::default()
+        };
+        let (commands, replies) = mpsc::channel();
+        capture_selected(&platform, &commands, &tracing::Span::none(), &cancelled);
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Command::CancelledSelection)
+        ));
+        assert!(replies.try_recv().is_err());
+    }
+    #[test]
     fn operator_diagnostics_distinguish_screen_and_selection_failures_without_logging_pixels() {
         let (commands, replies) = mpsc::channel();
         for (platform, stage, reason) in [
@@ -2095,7 +2153,7 @@ mod lifecycle_tests {
             ),
         ] {
             let (_, trace) = observed_trace::observe(|| {
-                capture_selected(&platform, &commands, &tracing::Span::none())
+                capture_selected(&platform, &commands, &tracing::Span::none(), &AtomicBool::new(false))
             });
             assert!(
                 matches!(replies.try_recv(), Ok(Command::CaptureFailed(cause)) if cause == reason)
@@ -2121,7 +2179,7 @@ mod lifecycle_tests {
             ..Lifecycle::default()
         };
         let (_, trace) = observed_trace::observe(|| {
-            capture_selected(&platform, &commands, &tracing::Span::none())
+            capture_selected(&platform, &commands, &tracing::Span::none(), &AtomicBool::new(false))
         });
         assert!(
             matches!(replies.try_recv(), Ok(Command::Image(got, work)) if got == image && work == bounds)

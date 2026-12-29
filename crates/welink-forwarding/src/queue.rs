@@ -5,7 +5,7 @@ use jchtools_foundation::logging;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -301,8 +301,11 @@ impl Queue {
 pub(super) fn replace_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut tmp, value)?;
-    tmp.flush()?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|error| error.error)?;
     Ok(())

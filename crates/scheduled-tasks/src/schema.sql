@@ -1,5 +1,12 @@
 PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, config TEXT NOT NULL, enabled INTEGER NOT NULL, next_run INTEGER, running_run INTEGER, manual INTEGER NOT NULL DEFAULT 0, stop INTEGER NOT NULL DEFAULT 0);
+-- 兼容旧表及其外键：删除时保留已用编号上界，包括升级时退役的任务。
+CREATE TABLE IF NOT EXISTS deleted_task_id(singleton INTEGER PRIMARY KEY, highest INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS remember_deleted_task AFTER DELETE ON tasks
+BEGIN
+    INSERT INTO deleted_task_id VALUES(1, OLD.id)
+    ON CONFLICT(singleton) DO UPDATE SET highest=max(highest, OLD.id);
+END;
         CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, started INTEGER NOT NULL, ended INTEGER, duration INTEGER, trigger TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, command TEXT NOT NULL, directory TEXT NOT NULL, config TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS scheduled_runs_task ON runs(task_id, id DESC);
 CREATE TABLE IF NOT EXISTS run_launch_failures(

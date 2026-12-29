@@ -4,7 +4,7 @@
 //! 输出唯一的布局忠实文本与非内容统计。字符宽度属性取自
 //! `crate::ucd_tables`（Python 3.13 unicodedata / Unicode 15.1 生成，与
 //! oracle 同源）。本模块内联了 `src/textsnap/geometry.py` 中 layout 所需的
-//! 三个几何辅助（`quad_bounds` / `quad_dimensions` / `quad_baseline`），
+//! 两个几何辅助（`quad_bounds` / `quad_baseline`），
 //! 语义与源码逐行一致，避免跨模块耦合。
 //! 坐标排序使用浮点数值比较：正负零视为平局，再按次键及稳定输入序决胜，
 //! 避免在原点附近改变同一行的文字顺序。
@@ -94,20 +94,19 @@ fn median_sorted(sorted: &[f64]) -> f64 {
 }
 
 /// 任意切片的中位数：排序后按 [`median_sorted`] 取值。
-fn median_of(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    median_sorted(&sorted)
+fn median_of(values: &mut [f64]) -> f64 {
+    values.sort_unstable_by(f64::total_cmp);
+    median_sorted(values)
 }
 
 /// Python `_trimmed_median`：只取正值；n≥5 时两端各去 max(1, floor(n×0.1))
 /// 项（仅当 trim×2 < n 才裁）再取中位数；无正值返回 0.0（调用点回退）。
-fn trimmed_median(values: &[f64]) -> f64 {
-    let mut positive: Vec<f64> = values.iter().copied().filter(|v| *v > 0.0).collect();
+fn trimmed_median(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut positive: Vec<f64> = values.into_iter().filter(|v| *v > 0.0).collect();
     if positive.is_empty() {
         return 0.0;
     }
-    positive.sort_by(f64::total_cmp);
+    positive.sort_unstable_by(f64::total_cmp);
     let len = positive.len();
     let window: &[f64] = if len >= 5 {
         // Python int(len*0.1)：0.1 存储略大于真值，乘积严格 ≥ len/10 且
@@ -151,72 +150,81 @@ fn quad_bounds(quad: &Quad) -> (f64, f64, f64, f64) {
     (min_x, min_y, max_x, max_y)
 }
 
-/// 框尺寸（宽, 高），负值截为 0（geometry.py `quad_dimensions`）。
-fn quad_dimensions(quad: &Quad) -> (f64, f64) {
-    let (left, top, right, bottom) = quad_bounds(quad);
-    ((right - left).max(0.0), (bottom - top).max(0.0))
-}
 
 /// 基线近似：取最高两顶点 y 的均值（geometry.py `quad_baseline`：降序排序
 /// 后前两项的中位数，即两项均值）。
 fn quad_baseline(quad: &Quad) -> f64 {
-    let mut ys: Vec<f64> = quad.iter().map(|point| point.1).collect();
+    let mut ys = quad.map(|point| point.1);
     ys.sort_by(f64::total_cmp);
     f64::midpoint(ys[ys.len() - 1], ys[ys.len() - 2])
 }
 
-/// 参与行聚类的单框条目（Python `_LayoutItem`；span 以 quad 保留）。
-#[derive(Debug, Clone)]
-struct LayoutItem {
-    text: String,
+/// 识别重试携带检测下标，排版携带文字，两者共用同一套行归属规则。
+struct LayoutItem<T = String> {
+    payload: T,
     left: f64,
     top: f64,
     right: f64,
     bottom: f64,
     baseline: f64,
-    quad: Quad,
 }
 
-impl LayoutItem {
+impl<T> LayoutItem<T> {
+    fn new(quad: &Quad, payload: T) -> Self {
+        let (left, top, right, bottom) = quad_bounds(quad);
+        Self {
+            payload,
+            left,
+            top,
+            right,
+            bottom,
+            baseline: quad_baseline(quad),
+        }
+    }
+
     fn height(&self) -> f64 {
         self.bottom - self.top
     }
 }
 
-/// 一条输出行（Python `_TextLine`）：top/bottom/baseline 取成员中位数。
-#[derive(Debug, Clone)]
-struct TextLine {
-    items: Vec<LayoutItem>,
+/// 行成员改变时才更新中位数；所有行共用一个排序缓冲区。
+struct TextLine<T = String> {
+    items: Vec<LayoutItem<T>>,
+    top: f64,
+    bottom: f64,
+    baseline: f64,
 }
 
-impl TextLine {
-    fn top(&self) -> f64 {
-        median_of(&self.collect_key(|item| item.top))
+impl<T> TextLine<T> {
+    fn new(item: LayoutItem<T>) -> Self {
+        Self {
+            top: item.top,
+            bottom: item.bottom,
+            baseline: item.baseline,
+            items: vec![item],
+        }
     }
 
-    fn bottom(&self) -> f64 {
-        median_of(&self.collect_key(|item| item.bottom))
-    }
-
-    fn baseline(&self) -> f64 {
-        median_of(&self.collect_key(|item| item.baseline))
+    fn push(&mut self, item: LayoutItem<T>, scratch: &mut Vec<f64>) {
+        self.items.push(item);
+        let mut median = |key: fn(&LayoutItem<T>) -> f64| {
+            scratch.clear();
+            scratch.extend(self.items.iter().map(key));
+            median_of(scratch)
+        };
+        self.top = median(|item| item.top);
+        self.bottom = median(|item| item.bottom);
+        self.baseline = median(|item| item.baseline);
     }
 
     fn center_y(&self) -> f64 {
-        // f64::midpoint 与 Python `(top + bottom) * 0.5` 逐位一致（除以 2
-        // 精确；仅当相加溢出为 inf 时不同，坐标域内不可达）。
-        f64::midpoint(self.top(), self.bottom())
-    }
-
-    fn collect_key(&self, key: impl Fn(&LayoutItem) -> f64) -> Vec<f64> {
-        self.items.iter().map(key).collect()
+        f64::midpoint(self.top, self.bottom)
     }
 }
 
-/// 条目与行的垂直重叠比；分母 = min(条目高, 行高)（`_line_overlap`）。
-fn line_overlap(item: &LayoutItem, line: &TextLine) -> f64 {
-    let overlap = (item.bottom.min(line.bottom()) - item.top.max(line.top())).max(0.0);
-    let smaller_height = item.height().min(line.bottom() - line.top());
+fn line_overlap<T>(item: &LayoutItem<T>, line: &TextLine<T>) -> f64 {
+    let overlap = (item.bottom.min(line.bottom) - item.top.max(line.top)).max(0.0);
+    let smaller_height = item.height().min(line.bottom - line.top);
     if smaller_height <= 0.0 {
         return 0.0;
     }
@@ -227,7 +235,7 @@ fn line_overlap(item: &LayoutItem, line: &TextLine) -> f64 {
 /// 归入候选行——候选条件为垂直重叠 ≥ [`LINE_VERTICAL_OVERLAP`] 或基线差
 /// ≤ 正文字高 × [`BASELINE_HEIGHT_FACTOR`]；先取重叠更大者、再取基线差
 /// 更小者。行按（中心 y、最左 x）排序，行内按（左边、右边）排序。
-fn cluster_lines(mut items: Vec<LayoutItem>, body_height: f64) -> Vec<TextLine> {
+fn group_lines<T>(mut items: Vec<LayoutItem<T>>, body_height: f64) -> Vec<TextLine<T>> {
     // 坐标已校验有限；用数值比较保持 Python 的 +0.0 == -0.0 平局语义。
     items.sort_by(|a, b| {
         a.top
@@ -240,31 +248,34 @@ fn cluster_lines(mut items: Vec<LayoutItem>, body_height: f64) -> Vec<TextLine> 
             })
             .then_with(|| a.left.partial_cmp(&b.left).unwrap_or(Ordering::Equal))
     });
-    let mut lines: Vec<TextLine> = Vec::new();
+    let mut lines: Vec<TextLine<T>> = Vec::new();
+    let mut scratch = Vec::new();
     for item in items {
-        let mut matches: Vec<(f64, f64, usize)> = Vec::new();
+        // 只在严格更优时替换，完整平局仍保留最先遇到的行。
+        let mut best = None;
+        let mut best_rank = (-1.0, f64::NEG_INFINITY);
         for (index, line) in lines.iter().enumerate() {
             let overlap = line_overlap(&item, line);
-            let baseline_difference = (item.baseline - line.baseline()).abs();
-            if overlap >= LINE_VERTICAL_OVERLAP
-                || baseline_difference <= body_height * BASELINE_HEIGHT_FACTOR
+            let difference = (item.baseline - line.baseline).abs();
+            let rank = (overlap, -difference);
+            if (overlap >= LINE_VERTICAL_OVERLAP || difference <= body_height * BASELINE_HEIGHT_FACTOR)
+                && rank > best_rank
             {
-                matches.push((overlap, -baseline_difference, index));
+                best_rank = rank;
+                best = Some(index);
             }
         }
-        // Python `sort(key=(重叠, -基线差), reverse=True)`：重叠更大优先，
-        // 其次基线差更小；稳定排序保持平局时的既有顺序。
-        matches.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
-        });
-        if let Some(&(_, _, best)) = matches.first() {
-            lines[best].items.push(item);
+        if let Some(index) = best {
+            lines[index].push(item, &mut scratch);
         } else {
-            lines.push(TextLine { items: vec![item] });
+            lines.push(TextLine::new(item));
         }
     }
+    lines
+}
+
+fn cluster_lines(items: Vec<LayoutItem>, body_height: f64) -> Vec<TextLine> {
+    let mut lines = group_lines(items, body_height);
     lines.sort_by(|a, b| {
         a.center_y()
             .partial_cmp(&b.center_y())
@@ -289,18 +300,18 @@ fn cluster_lines(mut items: Vec<LayoutItem>, body_height: f64) -> Vec<TextLine> 
 /// 横向半宽网格估算（`_estimate_grid_width`）：框宽 ÷ 显示格数取正值样本的
 /// 截尾中位数，无有效值回退 1.0。
 fn estimate_grid_width(items: &[LayoutItem]) -> f64 {
-    let mut estimates: Vec<f64> = Vec::new();
-    for item in items {
-        let cell_count = display_cell_width(&item.text);
+    let estimates = items.iter().filter_map(|item| {
+        let cell_count = display_cell_width(&item.payload);
         let width = item.right - item.left;
         if cell_count > 0 && width > 0.0 {
             // 格数为显示单元数（≤ 文本长度量级），转 f64 不损失精度。
             // [quality-baseline approved 2026-10-03] 冻结规格镜像豁免，经用户裁定保留
             #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-            estimates.push(width / cell_count as f64);
+            return Some(width / cell_count as f64);
         }
-    }
-    or_fallback(trimmed_median(&estimates), 1.0)
+        None
+    });
+    or_fallback(trimmed_median(estimates), 1.0)
 }
 
 /// 纵向行距回退：正文高 × 1.4，无有效正文高时 1.0。
@@ -318,19 +329,11 @@ fn estimate_row_step(lines: &[TextLine], body_height: f64) -> f64 {
     if lines.len() < 2 {
         return row_step_fallback(body_height);
     }
-    let differences: Vec<f64> = lines
+    let typical = lines
         .windows(2)
-        .filter_map(|pair| {
-            let (previous, current) = (&pair[0], &pair[1]);
-            (current.baseline() > previous.baseline())
-                .then(|| current.baseline() - previous.baseline())
-        })
-        .collect();
-    let typical: Vec<f64> = differences
-        .into_iter()
-        .filter(|difference| body_height <= 0.0 || *difference <= body_height * 3.0)
-        .collect();
-    or_fallback(trimmed_median(&typical), row_step_fallback(body_height))
+        .map(|pair| pair[1].baseline - pair[0].baseline)
+        .filter(|difference| body_height <= 0.0 || *difference <= body_height * 3.0);
+    or_fallback(trimmed_median(typical), row_step_fallback(body_height))
 }
 
 /// 渲染单行（`_render_line`）：绝对位置、与前框的物理间隔、不覆盖已输出
@@ -353,8 +356,8 @@ fn render_line(line: &TextLine, left_origin: f64, grid_width: f64) -> String {
             out.push_str(&spaces);
             cursor = target_column;
         }
-        out.push_str(&item.text);
-        cursor += display_cell_width(&item.text);
+        out.push_str(&item.payload);
+        cursor += display_cell_width(&item.payload);
         occupied_right = Some(match occupied_right {
             Some(occupied) => occupied.max(item.right),
             None => item.right,
@@ -377,20 +380,10 @@ pub fn build_layout(spans: &[RecognizedSpan]) -> LayoutResult {
         if span.text().is_empty() {
             continue;
         }
-        let text = sanitize_ocr_text(span.text());
-        let (left, top, right, bottom) = quad_bounds(span.quad());
-        if right <= left || bottom <= top {
-            continue;
+        let item = LayoutItem::new(span.quad(), sanitize_ocr_text(span.text()));
+        if item.right > item.left && item.bottom > item.top {
+            items.push(item);
         }
-        items.push(LayoutItem {
-            quad: *span.quad(),
-            text,
-            left,
-            top,
-            right,
-            bottom,
-            baseline: quad_baseline(span.quad()),
-        });
     }
 
     let input_spans = spans.len();
@@ -408,11 +401,7 @@ pub fn build_layout(spans: &[RecognizedSpan]) -> LayoutResult {
         };
     }
 
-    let heights: Vec<f64> = items
-        .iter()
-        .map(|item| quad_dimensions(&item.quad).1)
-        .collect();
-    let body_height = or_fallback(trimmed_median(&heights), 1.0);
+    let body_height = body_height_of(&items);
     let grid_width = estimate_grid_width(&items);
     let lines = cluster_lines(items, body_height);
     let row_step = estimate_row_step(&lines, body_height);
@@ -422,7 +411,7 @@ pub fn build_layout(spans: &[RecognizedSpan]) -> LayoutResult {
     let mut output_rows: Vec<String> = Vec::new();
     let mut previous_baseline: Option<f64> = None;
     for line in &lines {
-        let baseline = line.baseline();
+        let baseline = line.baseline;
         // 附录 B「纵向间距」：行号 = 上一行号 + max(1, floor(Δ/中位行距+0.5))，
         // 按相邻基线差逐间隙推进，不相对首行累计取整；空行数即推进量减一。
         let blanks = match previous_baseline {
@@ -450,7 +439,7 @@ pub fn build_layout(spans: &[RecognizedSpan]) -> LayoutResult {
 
 /// 单行的最左 x（`min(item.left for item in line.items)`）；空行以 +∞ 参与
 /// （min 以 +∞ 为单位元，不影响跨行结果）。
-fn min_left(line: &TextLine) -> f64 {
+fn min_left<T>(line: &TextLine<T>) -> f64 {
     line.items
         .iter()
         .map(|item| item.left)
@@ -460,6 +449,28 @@ fn min_left(line: &TextLine) -> f64 {
 /// 逐行求 min 再跨行求 min 与一次遍历等价（min 可结合，坐标已校验有限）。
 fn items_left_origin(lines: &[TextLine]) -> f64 {
     lines.iter().map(min_left).fold(f64::INFINITY, f64::min)
+}
+
+fn body_height_of<T>(items: &[LayoutItem<T>]) -> f64 {
+    or_fallback(trimmed_median(items.iter().map(LayoutItem::height)), 1.0)
+}
+
+/// 标记检测框中同行无更靠左框的成员；同一左缘允许并列。
+pub(crate) fn line_starts<T>(records: &[T], quad: impl Fn(&T) -> &Quad) -> Vec<bool> {
+    let mut starts = vec![false; records.len()];
+    let items: Vec<_> = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| LayoutItem::new(quad(record), index))
+        .collect();
+    let body_height = body_height_of(&items);
+    for line in group_lines(items, body_height) {
+        let left = min_left(&line);
+        for item in line.items {
+            starts[item.payload] = item.left <= left;
+        }
+    }
+    starts
 }
 
 #[rustfmt::skip]
@@ -692,10 +703,10 @@ mod tests {
 
     #[test]
     fn median_helpers_cover_trimming_and_fallbacks() {
-        assert!((median_of(&[3.0, 1.0, 2.0]) - 2.0).abs() < 1e-9);
-        assert!((median_of(&[4.0, 1.0, 3.0, 2.0]) - 2.5).abs() < 1e-9);
-        assert!(trimmed_median(&[-1.0, 0.0]).abs() < 1e-9);
-        assert!((trimmed_median(&[100.0, 1.0, 2.0, 3.0, 4.0]) - 3.0).abs() < 1e-9);
+        assert!((median_of(&mut [3.0, 1.0, 2.0]) - 2.0).abs() < 1e-9);
+        assert!((median_of(&mut [4.0, 1.0, 3.0, 2.0]) - 2.5).abs() < 1e-9);
+        assert!(trimmed_median([-1.0, 0.0]).abs() < 1e-9);
+        assert!((trimmed_median([100.0, 1.0, 2.0, 3.0, 4.0]) - 3.0).abs() < 1e-9);
         assert_eq!(or_fallback(0.0, 5.0).to_bits(), 5.0_f64.to_bits());
         assert_eq!(or_fallback(-0.0, 5.0).to_bits(), 5.0_f64.to_bits());
         assert_eq!(or_fallback(2.5, 5.0).to_bits(), 2.5_f64.to_bits());
@@ -763,48 +774,26 @@ mod tests {
 
     #[test]
     fn line_overlap_with_zero_height_is_zero() {
-        let flat = LayoutItem {
-            text: "x".to_string(),
-            left: 0.0,
-            top: 10.0,
-            right: 10.0,
-            bottom: 10.0,
-            baseline: 10.0,
-            quad: [(0.0, 10.0), (10.0, 10.0), (10.0, 10.0), (0.0, 10.0)],
-        };
-        let line = TextLine {
-            items: vec![LayoutItem {
-                text: "y".to_string(),
-                left: 0.0,
-                top: 0.0,
-                right: 10.0,
-                bottom: 20.0,
-                baseline: 20.0,
-                quad: [(0.0, 0.0), (10.0, 0.0), (10.0, 20.0), (0.0, 20.0)],
-            }],
-        };
+        let flat = LayoutItem::new(&[(0.0, 10.0), (10.0, 10.0), (10.0, 10.0), (0.0, 10.0)], ());
+        let line = TextLine::new(LayoutItem::new(
+            &[(0.0, 0.0), (10.0, 0.0), (10.0, 20.0), (0.0, 20.0)],
+            (),
+        ));
         assert!(line_overlap(&flat, &line).abs() < 1e-9);
     }
 
     #[test]
     fn row_step_ignores_gaps_beyond_three_body_heights() {
         fn line_at(baseline: f64) -> TextLine {
-            TextLine {
-                items: vec![LayoutItem {
-                    text: "x".to_string(),
-                    left: 0.0,
-                    top: baseline - 10.0,
-                    right: 10.0,
-                    bottom: baseline,
-                    baseline,
-                    quad: [
-                        (0.0, baseline - 10.0),
-                        (10.0, baseline - 10.0),
-                        (10.0, baseline),
-                        (0.0, baseline),
-                    ],
-                }],
-            }
+            TextLine::new(LayoutItem::new(
+                &[
+                    (0.0, baseline - 10.0),
+                    (10.0, baseline - 10.0),
+                    (10.0, baseline),
+                    (0.0, baseline),
+                ],
+                "x".to_string(),
+            ))
         }
         let lines = vec![line_at(10.0), line_at(20.0), line_at(1000.0)];
         assert!((estimate_row_step(&lines, 20.0) - 10.0).abs() < 1e-9);

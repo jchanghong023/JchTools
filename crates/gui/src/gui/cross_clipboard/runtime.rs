@@ -23,6 +23,8 @@ pub(in crate::gui) trait ClipboardView: DraftView {
     fn get_error(&self) -> SharedString;
     fn set_error(&self, value: SharedString);
     fn set_status(&self, value: SharedString);
+    fn get_can_configure(&self) -> bool;
+    fn set_can_configure(&self, value: bool);
     fn get_can_test(&self) -> bool;
     fn set_can_test(&self, value: bool);
     fn set_paused(&self, value: bool);
@@ -42,9 +44,10 @@ macro_rules! forward_properties {
 
 impl ClipboardView for ClipBridge<'_> {
     forward_properties! {
-        get get_repository: SharedString, get_address: SharedString, get_can_send: bool, get_can_test: bool, get_error: SharedString;
+        get get_repository: SharedString, get_address: SharedString, get_can_send: bool,
+            get_can_configure: bool, get_can_test: bool, get_error: SharedString;
         set set_repository: SharedString, set_address: SharedString, set_test_feedback: SharedString,
-            set_preparing: bool, set_can_send: bool, set_error: SharedString,
+            set_preparing: bool, set_can_send: bool, set_can_configure: bool, set_error: SharedString,
             set_status: SharedString, set_can_test: bool, set_paused: bool, set_byte_count: i32, set_too_large: bool;
     }
     fn focus_draft(&self) {
@@ -85,6 +88,7 @@ impl Window for AppWindow {
 
 #[derive(Clone, Copy)]
 pub(in crate::gui) enum Slot {
+    Restore,
     Receive,
     Drop,
 }
@@ -162,6 +166,7 @@ pub(in crate::gui) trait Runtime: 'static {
 pub(in crate::gui) struct SlintRuntime {
     ui: slint::Weak<AppWindow>,
     poll: Timer,
+    restore: Timer,
     drop_timer: Timer,
 }
 
@@ -170,11 +175,13 @@ impl SlintRuntime {
         Self {
             ui: ui.as_weak(),
             poll: Timer::default(),
+            restore: Timer::default(),
             drop_timer: Timer::default(),
         }
     }
     fn timer(&self, slot: Slot) -> &Timer {
         match slot {
+            Slot::Restore => &self.restore,
             Slot::Receive => &self.poll,
             Slot::Drop => &self.drop_timer,
         }

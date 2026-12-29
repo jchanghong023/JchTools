@@ -164,6 +164,37 @@ fn record_task_failure_distinguishes_failed_and_cancelled() {
 }
 
 #[test]
+fn pending_archive_operations_avoid_history_scans_and_queue_sorts() {
+    use rusqlite::StatementStatus;
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(crate::db::SCHEMA).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<256)
+         INSERT INTO archives(rel,fingerprint,depth,state)
+         SELECT 'old.zip', n, 0, 'done' FROM history;
+         INSERT INTO archives(rel,fingerprint,depth) VALUES
+         ('deep.zip','deep',2),('old.zip','replacement',0),('first.zip','first',1),('next.zip','next',1);",
+    )
+    .unwrap();
+    let mut remove = conn
+        .prepare("DELETE FROM archives WHERE rel=?1 AND state='pending'")
+        .unwrap();
+    assert_eq!(remove.execute(["old.zip"]).unwrap(), 1);
+    assert_eq!(remove.get_status(StatementStatus::FullscanStep), 0);
+
+    let mut next = conn
+        .prepare(
+            "SELECT id,rel,depth FROM archives WHERE state='pending' ORDER BY depth,id LIMIT 1",
+        )
+        .unwrap();
+    let rel: String = next.query_row([], |row| row.get(1)).unwrap();
+    assert_eq!(rel, "first.zip");
+    assert_eq!(next.get_status(StatementStatus::FullscanStep), 0);
+    assert_eq!(next.get_status(StatementStatus::Sort), 0);
+}
+
+#[test]
 fn enqueue_archive_dedupes_pending_row_and_rejects_outside_root() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");

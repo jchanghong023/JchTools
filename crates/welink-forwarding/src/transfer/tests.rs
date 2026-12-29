@@ -310,6 +310,41 @@ fn forwarding_confirmation_rejects_other_files_failures_and_incomplete_transfers
 }
 
 #[test]
+fn forwarding_requires_a_fresh_stor_after_interruption() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, "old\n");
+    for interruption in [
+        "STOR other.zip\r\n150 Opening.\r\n",
+        "150 Opening.\r\nMLSD\r\n150 Listing.\r\n",
+        "150 Opening.\r\n426 Transfer aborted.\r\n",
+        "150 Opening.\r\n226 Closing data connection.\r\n",
+    ] {
+        let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+        append(&log, format!("STOR {BATCH}\r\n{interruption}{DONE}"));
+        assert!(not_confirmed(&mut receipt, &log), "{interruption}");
+        append(&log, format!("STOR {BATCH}\r\n125 Opening.\r\n{DONE}"));
+        assert!(confirmed(&mut receipt, &log));
+    }
+}
+
+#[test]
+fn forwarding_keeps_listing_support_after_an_empty_log() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, "");
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    receipt.observe_empty_log(&log);
+    append(
+        &log,
+        format!(
+            "MLSD\r\n150 Listing.\r\n226 Closing data connection.\r\n\
+             STOR {BATCH}\r\n150 Opening.\r\n{DONE}"
+        ),
+    );
+    assert!(confirmed(&mut receipt, &log));
+}
+#[test]
 fn forwarding_confirmation_ignores_an_old_partial_command() {
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
@@ -996,6 +1031,11 @@ fn log_boundary_rejects_visible_open_transactions_only() {
     };
     assert!(check(b""));
     assert!(check(b"226 Transfer complete.\r\n"));
+    assert!(check(
+        b"MLSD\r\n150 Listing.\r\n226 Closing data connection.\r\n"
+    ));
+    assert!(check(b"LIST\r\n125 Listing.\r\n250 Listing complete.\r\n"));
+    assert!(!check(b"MLSD\r\n150 Listing.\r\n226-Closing.\r\n"));
     assert!(check(
         "2026-12-29 16:12:13 7904 1 响应: 226 Transfer complete.\r\n\
          2026-12-29 16:12:13 7904 1 状态: 文件传输成功，传输了 264,125 字节 (用时1 秒)\r\n\

@@ -157,9 +157,11 @@ fn failed_configuration_save_leaves_current_repository_unchanged() {
     };
     let invalid = Ok(dir.path().join("blocked").join("settings.json"));
     std::fs::write(dir.path().join("blocked"), b"not a directory").unwrap();
-    assert!(save_configuration(&invalid, &current, new()).is_err());
+    assert!(save_configuration(&invalid, new())
+        .map(|saved| current.replace(saved))
+        .is_err());
     assert_eq!(receiver_label(&current.borrow()), "未配置仓库");
-    save_configuration(&path, &current, new()).unwrap();
+    current.replace(save_configuration(&path, new()).unwrap());
     assert_eq!(receiver_label(&current.borrow()), "已暂停自动接收");
     assert_eq!(
         Settings::load(&path.unwrap()).unwrap().repository,
@@ -479,6 +481,59 @@ fn history_keeps_original_copy_text_and_collapses_consecutive_failures() {
         entries.iter().map(|entry| entry.at).collect::<Vec<_>>(),
         (6..16).rev().collect::<Vec<_>>()
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn multipart_log_keeps_all_warnings_and_the_remote_copy_target() {
+    let row = ReceiveLog {
+        id: "batch".into(),
+        at: 123,
+        time: "10:00:00".into(),
+        result: "接收部分成功".into(),
+        summary: "有效正文".into(),
+        details: vec!["文件\n\"失败\"".repeat(900), "最后一项".into()],
+        size: "12 B".into(),
+        elapsed: "8 ms".into(),
+        can_copy: true,
+    };
+    let json = serde_json::to_string(&row).unwrap();
+    let (status, rows) = receive_logs(&[], |query| {
+        if query == "clipboard:status" {
+            return Ok(r#"{"status":"完成","error":"","entries":["batch"]}"#.into());
+        }
+        let offset = if query == "clipboard:log:batch" {
+            0
+        } else {
+            query
+                .strip_prefix("clipboard:log:batch@")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let tail = &json[offset..];
+        Ok(if tail.len() > 3000 {
+            format!("+{}", &tail[..tail.floor_char_boundary(3000)])
+        } else {
+            format!("={tail}")
+        })
+    })
+    .unwrap();
+    let mut known = Vec::new();
+    reconcile_remote(&mut known, &mut ReceiveStatus::default(), status, rows, "");
+    assert_eq!(known.len(), 1);
+    let entry = known.pop().unwrap();
+    assert_eq!(entry.row.details.as_str(), row.details.join("\n"));
+    assert!(entry.row.can_copy);
+    copy_record(
+        entry,
+        |command| {
+            assert_eq!(command, "clipboard:copy:batch");
+            Ok(String::new())
+        },
+        |_| panic!("正文由接收端保留"),
+    )
+    .unwrap();
 }
 
 #[cfg(windows)]

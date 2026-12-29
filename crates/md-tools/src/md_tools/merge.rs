@@ -9,7 +9,9 @@ use std::{
 use jchtools_file_core::control::{Control, TaskCancelled};
 
 use super::heading::HeadingShift;
-use super::output::{create_md_temp_output, discard_md_temp, output_entry_exists};
+use super::output::{
+    create_md_temp_output, discard_md_temp, output_entry_exists, publish_md_output,
+};
 use super::progress::{log_md_item_result, MdProgress};
 use super::scan::{reject_output_aliasing_input, MergeEntry};
 
@@ -117,21 +119,12 @@ fn merge_task(
     match write_merge_entries(entries, target, control, on_event) {
         Ok(()) => {
             *stage = "output_commit";
-            tracing::debug!(event = "md_output_commit_started", source = %temp_path.display(), target = %output.display(), "开始发布合并结果");
-            match std::fs::rename(&temp_path, output) {
-                Ok(()) => {
-                    tracing::debug!(event = "md_output_commit_completed", source = %temp_path.display(), target = %output.display(), "合并结果已发布");
-                    Ok(MergeStats {
-                        files: entries.len(),
-                    })
-                }
-                Err(error) => {
-                    tracing::error!(event = "md_output_commit_failed", source = %temp_path.display(), target = %output.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "合并结果发布失败");
-                    let error = anyhow::Error::new(error)
-                        .context(format!("输出文件落盘失败：{}", output.display()));
-                    Err(discard_md_temp(&temp_path, error))
-                }
-            }
+            publish_md_output(&temp_path, output, overwrite)
+                .with_context(|| format!("输出文件落盘失败：{}", output.display()))
+                .map_err(|error| discard_md_temp(&temp_path, error))?;
+            Ok(MergeStats {
+                files: entries.len(),
+            })
         }
         Err(error) => Err(discard_md_temp(&temp_path, error)),
     }

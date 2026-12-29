@@ -3,10 +3,10 @@ use super::job::attach_job_or_reap;
 use super::pipe::executable_kind;
 use crate::control::Control;
 use anyhow::{bail, Result};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::{sync::mpsc, thread};
 use std::time::{Duration, Instant};
+use std::{sync::mpsc, thread};
 
 /// 单流捕获上限：nettest/proxy 等调用方的正常输出很小；
 /// 超过上限说明输出异常膨胀，截断保存并标记 truncated，避免内存无界增长。
@@ -69,7 +69,6 @@ pub(super) trait ChildProcess {
     type Status: ChildStatus;
     type Stdout: Read + Send + 'static;
     type Stderr: Read + Send + 'static;
-    type Stdin: Write + Send + 'static;
 
     fn id(&self) -> u32;
     fn kill(&mut self) -> std::io::Result<()>;
@@ -77,14 +76,12 @@ pub(super) trait ChildProcess {
     fn try_wait(&mut self) -> std::io::Result<Option<Self::Status>>;
     fn take_stdout(&mut self) -> Option<Self::Stdout>;
     fn take_stderr(&mut self) -> Option<Self::Stderr>;
-    fn take_stdin(&mut self) -> Option<Self::Stdin>;
 }
 
 impl ChildProcess for Child {
     type Status = std::process::ExitStatus;
     type Stdout = std::process::ChildStdout;
     type Stderr = std::process::ChildStderr;
-    type Stdin = std::process::ChildStdin;
 
     fn id(&self) -> u32 {
         self.id()
@@ -103,9 +100,6 @@ impl ChildProcess for Child {
     }
     fn take_stderr(&mut self) -> Option<Self::Stderr> {
         self.stderr.take()
-    }
-    fn take_stdin(&mut self) -> Option<Self::Stdin> {
-        self.stdin.take()
     }
 }
 
@@ -154,7 +148,6 @@ impl std::error::Error for SpawnFailure {}
 
 /// 捕获核心的一次调用规格：生产路径填 [`PIPE_DRAIN_GRACE`]，UT 填短宽限。
 pub(super) struct CaptureSpec<'a> {
-    pub(super) stdin_data: Option<&'a [u8]>,
     pub(super) timeout: Option<Duration>,
     pub(super) cancel: Option<&'a CancelSource<'a>>,
     pub(super) capture_limit: usize,
@@ -250,13 +243,13 @@ pub(super) fn reap<C: ChildProcess>(child: &mut C) {
 /// 带宿主侧总超时地运行命令并捕获全部输出。
 /// 超时后回收进程；Windows 下所有后代也归入本次拥有的 kill-on-close Job。
 pub fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<CapturedOutput> {
-    run_with_timeout_ext(command, None, Some(timeout), None, MAX_CAPTURE_BYTES, false)
+    run_with_timeout_ext(command, Some(timeout), None, MAX_CAPTURE_BYTES, false)
 }
 
 /// 有界捕获 stdout/stderr，但不设命令 deadline，也不在等待期间响应取消。
 /// Git 等需要保留正在执行的写操作的调用方应在命令自然结束后自行检查停止标志。
 pub fn run_to_completion(command: &mut Command) -> Result<CapturedOutput> {
-    run_with_timeout_ext(command, None, None, None, MAX_CAPTURE_BYTES, false)
+    run_with_timeout_ext(command, None, None, MAX_CAPTURE_BYTES, false)
 }
 
 /// Same natural-exit policy as [`run_to_completion`]; report bounded raw chunks on the
@@ -268,7 +261,6 @@ pub fn run_to_completion_reporting(
     capture_command(
         command,
         CaptureSpec {
-            stdin_data: None,
             timeout: None,
             cancel: None,
             capture_limit: MAX_CAPTURE_BYTES,
@@ -298,7 +290,6 @@ pub fn run_with_timeout_cancel_limit(
 ) -> Result<CapturedOutput> {
     run_with_timeout_ext(
         command,
-        None,
         Some(timeout),
         Some(&CancelSource::Atomic(cancel)),
         capture_limit,
@@ -329,7 +320,6 @@ pub fn run_with_timeout_control_limit(
     }
     run_with_timeout_ext(
         command,
-        None,
         Some(timeout),
         Some(&CancelSource::Control(control)),
         capture_limit,
@@ -374,9 +364,8 @@ pub(super) fn spawn_suspended_with<C: ChildProcess>(
     Ok(child)
 }
 
-pub(super) fn run_with_timeout_ext(
+fn run_with_timeout_ext(
     command: &mut Command,
-    stdin_data: Option<&[u8]>,
     timeout: Option<Duration>,
     cancel: Option<&CancelSource<'_>>,
     capture_limit: usize,
@@ -385,7 +374,6 @@ pub(super) fn run_with_timeout_ext(
     capture_command(
         command,
         CaptureSpec {
-            stdin_data,
             timeout,
             cancel,
             capture_limit,
@@ -435,7 +423,12 @@ pub(super) fn run_capture_logged<C: ChildProcess, G>(
     attach: impl FnOnce(&mut C) -> Result<G>,
     spec: CaptureSpec<'_>,
 ) -> Result<CapturedCore<C::Status>> {
-    let CaptureSpec { timeout, capture_limit, stdin_data, cancel, .. } = spec;
+    let CaptureSpec {
+        timeout,
+        capture_limit,
+        cancel,
+        ..
+    } = spec;
     let operation = jchtools_foundation::logging::operation_span("process", "capture");
     let _operation = operation.enter();
     let span = tracing::info_span!(
@@ -459,18 +452,15 @@ pub(super) fn run_capture_logged<C: ChildProcess, G>(
         environment_override_count = command.get_envs().count(),
         timeout_ms = timeout.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)),
         capture_limit,
-        stdin_present = stdin_data.is_some(),
-        stdin_bytes = stdin_data.map_or(0, <[u8]>::len),
+        stdin = "null",
         "开始启动捕获子进程"
     );
     let result = run_capture_core(
         move || {
-            if stdin_data.is_some() {
-                command.stdin(Stdio::piped());
-            } else {
-                command.stdin(Stdio::null());
-            }
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             spawn_suspended_with(command, spawn)
         },
         attach,
@@ -516,7 +506,6 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
     spec: CaptureSpec<'_>,
 ) -> Result<CapturedCore<C::Status>> {
     let CaptureSpec {
-        stdin_data,
         timeout,
         cancel,
         capture_limit,
@@ -563,45 +552,7 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
         bail!("操作已取消，子进程已终止");
     }
 
-    // stdin 必须在独立线程写入：子进程可能在读完 stdin 前持续写 stdout。
-    // 若在本线程同步 write_all，双方会分别卡在 stdin/stdout 管道满上形成互锁，
-    // 永远进不了 wait_child_with_deadline，timeout 形同虚设，可无限期挂死。
-    // 复制一份数据以满足线程的 'static 要求；写完后 drop stdin 发送 EOF。
-    let stdin_owned = stdin_data.map(<[u8]>::to_vec);
-    let stdin_span = tracing::Span::current();
-    let stdin_dispatcher = tracing::dispatcher::get_default(Clone::clone);
-    let stdin_thread = match (stdin_owned, child.take_stdin()) {
-        (Some(data), Some(mut stdin)) => Some(thread::spawn(move || {
-            let _dispatcher = tracing::dispatcher::set_default(&stdin_dispatcher);
-            let _entered = stdin_span.enter();
-            let result = stdin.write_all(&data).and_then(|()| stdin.flush());
-            if result.is_ok() {
-                tracing::debug!(
-                    event = "pipe_write_completed",
-                    stream = "stdin",
-                    bytes = data.len(),
-                    "子进程输入写入完成"
-                );
-            }
-            if let Err(error) = &result {
-                tracing::warn!(event = "pipe_write_failed", stream = "stdin", error_type = ?error.kind(), error_code = error.raw_os_error(), "子进程输入管道写入失败，按退出状态判断结果");
-            }
-            drop(stdin);
-            result
-        })),
-        (Some(_), None) => {
-            tracing::error!(
-                event = "pipe_missing",
-                stream = "stdin",
-                stage = "capture_setup",
-                "子进程缺少输入管道，保持既有无写入行为"
-            );
-            None
-        }
-        _ => None,
-    };
-
-    // take 失败时必须 kill+wait 回收子进程，并等 stdin 线程结束，避免残留与悬挂。
+    // 输出管道缺失时必须终止并回收子进程。
     let Some(stdout_pipe) = child.take_stdout() else {
         tracing::error!(
             event = "pipe_missing",
@@ -610,17 +561,6 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
             "子进程缺少输出管道"
         );
         reap(&mut child);
-        if let Some(handle) = stdin_thread {
-            if handle.join().is_err() {
-                tracing::error!(
-                    event = "thread_join_failed",
-                    stream = "stdin",
-                    stage = "capture_setup_cleanup",
-                    error_type = "thread_panic",
-                    "输入管道清理线程异常退出"
-                );
-            }
-        }
         bail!("缺少 stdout");
     };
     let Some(stderr_pipe) = child.take_stderr() else {
@@ -632,17 +572,6 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
         );
         reap(&mut child);
         drop(stdout_pipe);
-        if let Some(handle) = stdin_thread {
-            if handle.join().is_err() {
-                tracing::error!(
-                    event = "thread_join_failed",
-                    stream = "stdin",
-                    stage = "capture_setup_cleanup",
-                    error_type = "thread_panic",
-                    "输入管道清理线程异常退出"
-                );
-            }
-        }
         bail!("缺少 stderr");
     };
     // 截断/读错误必须让调用方感知：超限时继续 drain 到 EOF（避免子进程写满管道卡死），
@@ -685,7 +614,13 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
         })
     });
     let status = match timeout {
-        Some(timeout) => wait_child_with_deadline(&mut child, timeout, cancel, exceeded.as_deref()),
+        Some(timeout) => wait_child_with_deadline(
+            &mut child,
+            Instant::now(),
+            timeout,
+            cancel,
+            exceeded.as_deref(),
+        ),
         None => match (&receiver, report.as_deref_mut()) {
             (Some(receiver), Some(report)) => wait_reporting(&mut child, receiver, report),
             _ => child.wait(),
@@ -745,23 +680,6 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
                 );
                 bail!("查询子进程输出超过捕获上限或管道未能排空，已拒绝解析");
             }
-            // stdin 写入失败：子进程已成功退出时多半是提前关掉 stdin（EPIPE），不必判失败；
-            // 子进程未成功时上报写入错误，便于定位管道问题。
-            if let Some(handle) = stdin_thread {
-                let _stream = tracing::info_span!("pipe_drain", stream = "stdin").entered();
-                if let Some(Err(error)) = join_with_deadline(handle, drain_grace) {
-                    if !status.is_success() {
-                        tracing::error!(event = "subprocess_pipe_failed", stage = "stdin_write", error_type = ?error.kind(), error_code = error.raw_os_error(), "子进程失败且输入管道写入失败");
-                        bail!("向子进程写入 stdin 失败：{error}");
-                    }
-                    tracing::warn!(
-                        event = "pipe_write_failure_ignored",
-                        stream = "stdin",
-                        result = "child_success",
-                        "子进程成功，保持提前关闭输入管道的既有容错"
-                    );
-                }
-            }
             // 管道读失败必须上抛：静默吞掉会让调用方把半截输出当成完整结果。
             if let Some(error) = stdout.error {
                 tracing::error!(
@@ -804,9 +722,6 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
             drop(receiver);
             let _ = join_with_deadline(stdout_thread, drain_grace);
             let _ = join_with_deadline(stderr_thread, drain_grace);
-            if let Some(handle) = stdin_thread {
-                let _ = join_with_deadline(handle, drain_grace);
-            }
             Err(error)
         }
     }
@@ -901,11 +816,12 @@ fn wait_reporting<C: ChildProcess>(
 
 pub(super) fn wait_child_with_deadline<C: ChildProcess>(
     child: &mut C,
+    started: Instant,
     timeout: Duration,
     cancel: Option<&CancelSource<'_>>,
     exceeded: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<C::Status> {
-    let deadline = Instant::now() + timeout;
+    let deadline = started + timeout;
     loop {
         if let Some(source) = cancel {
             if source.is_cancelled() {
@@ -931,7 +847,8 @@ pub(super) fn wait_child_with_deadline<C: ChildProcess>(
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     tracing::warn!(
                         event = "subprocess_timeout",
                         peer_pid = child.id(),
@@ -944,7 +861,7 @@ pub(super) fn wait_child_with_deadline<C: ChildProcess>(
                         timeout.as_millis()
                     );
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(remaining.min(Duration::from_millis(20)));
             }
             Err(error) => {
                 tracing::error!(event = "subprocess_wait_failed", peer_pid = child.id(), stage = "wait", error_type = ?error.kind(), error_code = error.raw_os_error(), "查询子进程退出状态失败");

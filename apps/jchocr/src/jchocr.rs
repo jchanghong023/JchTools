@@ -15,6 +15,10 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use xberg::recognize;
 
+// 共享协议为请求元数据预留 256 KiB，每 3 字节图片需 4 字节 Base64。
+const MAX_IMAGE_BYTES: u64 =
+    ((jchtools_xberg::xberg_runtime::MAX_MESSAGE_BYTES - 256 * 1024) / 4) * 3;
+
 const HELP: &str = r#"jchocr - 从单张图片提取文字
 
 用法（每次只选一种输入）
@@ -150,16 +154,52 @@ fn report(stderr: &mut dyn ErrorOutput, error: &Failure, json_output: bool) -> i
     error.code
 }
 
+#[cfg(any(windows, test))]
+fn stdout_target<'a>(
+    terminal: bool,
+    console: &'a mut dyn Write,
+    redirected: &'a mut dyn Write,
+) -> &'a mut dyn Write {
+    if terminal {
+        console
+    } else {
+        redirected
+    }
+}
+
+// 不经过全局行缓冲，避免取消后进程退出时再次尝试写入未完成的短文本。
+#[cfg(windows)]
+struct RedirectedStdout;
+
+#[cfg(windows)]
+impl Write for RedirectedStdout {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        use std::os::windows::io::AsHandle;
+
+        let handle = io::stdout().as_handle().try_clone_to_owned()?;
+        std::fs::File::from(handle).write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // 直接写入系统句柄，没有待刷新的用户态数据。
+        Ok(())
+    }
+}
+
 /// 执行公开控制台合同；参数不包含程序名。
 pub fn run(args: &[OsString]) -> i32 {
-    let stdout = io::stdout().lock();
+    let mut stdout = io::stdout().lock();
+    #[cfg(windows)]
+    let mut redirected = RedirectedStdout;
     #[cfg(windows)]
     let mut stdout = CheckedStdout {
-        output: stdout,
+        output: stdout_target(
+            io::IsTerminal::is_terminal(&stdout),
+            &mut stdout,
+            &mut redirected,
+        ),
         check: || check_standard_output(windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE),
     };
-    #[cfg(not(windows))]
-    let mut stdout = stdout;
     #[cfg(windows)]
     let ready = || require_recognition_ready(jchtools_foundation::app_exit::exiting);
     #[cfg(not(windows))]

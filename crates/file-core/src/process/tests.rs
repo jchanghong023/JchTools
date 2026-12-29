@@ -646,7 +646,6 @@ struct FakeChild {
     shared: Arc<FakeShared>,
     stdout: Option<Box<dyn Read + Send>>,
     stderr: Option<Box<dyn Read + Send>>,
-    stdin: Option<Box<dyn Write + Send>>,
     status: FakeStatus,
     finish_on_try_wait: usize,
     try_wait_error_on: Option<usize>,
@@ -661,7 +660,6 @@ impl FakeChild {
             shared,
             stdout: Some(Box::new(io::Cursor::new(stdout))),
             stderr: Some(Box::new(io::Cursor::new(stderr))),
-            stdin: None,
             status: FakeStatus {
                 success: true,
                 code: Some(0),
@@ -679,7 +677,6 @@ impl ChildProcess for FakeChild {
     type Status = FakeStatus;
     type Stdout = Box<dyn Read + Send>;
     type Stderr = Box<dyn Read + Send>;
-    type Stdin = Box<dyn Write + Send>;
 
     fn id(&self) -> u32 {
         4242
@@ -725,10 +722,6 @@ impl ChildProcess for FakeChild {
         self.shared.event("take_stderr");
         self.stderr.take()
     }
-    fn take_stdin(&mut self) -> Option<Self::Stdin> {
-        self.shared.event("take_stdin");
-        self.stdin.take()
-    }
 }
 
 struct FakeGuard {
@@ -751,27 +744,6 @@ impl Drop for FakeGuard {
         if let Some(hook) = self.on_drop.as_mut() {
             hook();
         }
-    }
-}
-
-struct RecordingWriter {
-    sink: Arc<Mutex<Vec<u8>>>,
-    fail: bool,
-}
-
-impl Write for RecordingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.fail {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "模拟输入管道关闭",
-            ));
-        }
-        self.sink.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -814,7 +786,6 @@ fn test_spec<'a>(
     timeout: Option<Duration>,
 ) -> CaptureSpec<'a> {
     CaptureSpec {
-        stdin_data: None,
         timeout,
         cancel,
         capture_limit: 1024,
@@ -851,7 +822,14 @@ fn wait_child_polls_until_finish_and_propagates_status() {
     let mut child = FakeChild::new(shared.clone(), vec![], vec![]);
     child.status = failed_status(5);
     child.finish_on_try_wait = 3;
-    let status = wait_child_with_deadline(&mut child, Duration::from_secs(5), None, None).unwrap();
+    let status = wait_child_with_deadline(
+        &mut child,
+        Instant::now(),
+        Duration::from_secs(5),
+        None,
+        None,
+    )
+    .unwrap();
     assert!(!status.is_success());
     assert_eq!(status.exit_code(), Some(5));
     assert_eq!(shared.try_wait_calls.load(Ordering::SeqCst), 3);
@@ -866,7 +844,14 @@ fn wait_child_propagates_codeless_failure_status() {
         success: false,
         code: None,
     };
-    let status = wait_child_with_deadline(&mut child, Duration::from_secs(5), None, None).unwrap();
+    let status = wait_child_with_deadline(
+        &mut child,
+        Instant::now(),
+        Duration::from_secs(5),
+        None,
+        None,
+    )
+    .unwrap();
     assert!(!status.is_success());
     assert_eq!(status.exit_code(), None);
 }
@@ -879,16 +864,28 @@ fn wait_child_pre_cancelled_sources_never_poll() {
     let mut child = FakeChild::new(shared.clone(), vec![], vec![]);
     let flag = AtomicBool::new(true);
     let source = CancelSource::Atomic(&flag);
-    let error = wait_child_with_deadline(&mut child, Duration::from_secs(5), Some(&source), None)
-        .unwrap_err();
+    let error = wait_child_with_deadline(
+        &mut child,
+        Instant::now(),
+        Duration::from_secs(5),
+        Some(&source),
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("取消"), "{error}");
     assert_eq!(shared.try_wait_calls.load(Ordering::SeqCst), 0);
 
     let control = Control::default();
     control.cancel();
     let source = CancelSource::Control(&control);
-    let error = wait_child_with_deadline(&mut child, Duration::from_secs(5), Some(&source), None)
-        .unwrap_err();
+    let error = wait_child_with_deadline(
+        &mut child,
+        Instant::now(),
+        Duration::from_secs(5),
+        Some(&source),
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("取消"), "{error}");
     assert_eq!(shared.try_wait_calls.load(Ordering::SeqCst), 0);
 }
@@ -905,8 +902,14 @@ fn wait_child_cancel_during_poll_stops_promptly() {
     child.on_try_wait = Some(Box::new(move || hook_flag.store(true, Ordering::Relaxed)));
     let source = CancelSource::Atomic(&flag);
     let started = Instant::now();
-    let error = wait_child_with_deadline(&mut child, Duration::from_secs(60), Some(&source), None)
-        .unwrap_err();
+    let error = wait_child_with_deadline(
+        &mut child,
+        Instant::now(),
+        Duration::from_secs(60),
+        Some(&source),
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("取消"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(shared.try_wait_calls.load(Ordering::SeqCst), 1);
@@ -921,18 +924,31 @@ fn wait_child_exceeded_timeout_and_poll_error_fail() {
     let mut child = FakeChild::new(shared.clone(), vec![], vec![]);
     child.finish_on_try_wait = usize::MAX;
     let exceeded = AtomicBool::new(true);
-    let error = wait_child_with_deadline(&mut child, Duration::from_secs(5), None, Some(&exceeded))
-        .unwrap_err();
+    let error = wait_child_with_deadline(
+        &mut child,
+        Instant::now(),
+        Duration::from_secs(5),
+        None,
+        Some(&exceeded),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("捕获上限"), "{error}");
     assert_eq!(shared.try_wait_calls.load(Ordering::SeqCst), 0);
 
-    let error = wait_child_with_deadline(&mut child, Duration::ZERO, None, None).unwrap_err();
+    let error = wait_child_with_deadline(&mut child, Instant::now(), Duration::ZERO, None, None)
+        .unwrap_err();
     assert!(error.to_string().contains("毫秒"), "{error}");
     assert_eq!(shared.try_wait_calls.load(Ordering::SeqCst), 1);
 
     child.try_wait_error_on = Some(2);
-    let error =
-        wait_child_with_deadline(&mut child, Duration::from_secs(5), None, None).unwrap_err();
+    let error = wait_child_with_deadline(
+        &mut child,
+        Instant::now(),
+        Duration::from_secs(5),
+        None,
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("等待子进程状态失败"), "{error}");
     assert!(error.to_string().contains("模拟 try_wait 失败"), "{error}");
 }
@@ -1107,82 +1123,21 @@ fn capture_cancel_after_resume_drops_guard_before_reap() {
 /// 不得把未回收的进程留在原地继续。
 #[test]
 fn capture_missing_pipe_reaps_and_bails() {
-    let shared = Arc::new(FakeShared::default());
-    let mut child = FakeChild::new(shared.clone(), vec![], vec![]);
-    child.stdout = None;
-    let error = run_fake_capture(child, test_spec(None, Some(Duration::from_secs(5)))).unwrap_err();
-    assert!(error.to_string().contains("缺少 stdout"), "{error}");
-    assert_eq!(shared.kill_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(shared.wait_calls.load(Ordering::SeqCst), 1);
-
-    let shared = Arc::new(FakeShared::default());
-    let mut child = FakeChild::new(shared.clone(), b"x".to_vec(), vec![]);
-    child.stderr = None;
-    let error = run_fake_capture(child, test_spec(None, Some(Duration::from_secs(5)))).unwrap_err();
-    assert!(error.to_string().contains("缺少 stderr"), "{error}");
-    assert_eq!(shared.kill_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(shared.wait_calls.load(Ordering::SeqCst), 1);
-}
-
-/// 有 stdin 数据但缺少输入管道：保持无写入继续执行并返回正常输出，
-/// 不能因为装配缺口误判整条命令失败。
-#[test]
-fn capture_missing_stdin_pipe_still_succeeds() {
-    let shared = Arc::new(FakeShared::default());
-    let child = FakeChild::new(shared.clone(), b"hello".to_vec(), vec![]);
-    let mut spec = test_spec(None, Some(Duration::from_secs(5)));
-    spec.stdin_data = Some(b"input");
-    let output = run_fake_capture(child, spec).unwrap();
-    assert_eq!(output.stdout, b"hello");
-}
-
-/// stdin 全量写入替身管道：字节必须原样（含 NUL）送达，写入线程在
-/// 核心返回前被收尾（join 宽限内完成），调用方读到完整写入结果。
-#[test]
-fn capture_stdin_bytes_reach_writer_before_return() {
-    let shared = Arc::new(FakeShared::default());
-    let sink = Arc::new(Mutex::new(Vec::new()));
-    let mut child = FakeChild::new(shared.clone(), b"ok".to_vec(), vec![]);
-    child.stdin = Some(Box::new(RecordingWriter {
-        sink: sink.clone(),
-        fail: false,
-    }));
-    let mut spec = test_spec(None, Some(Duration::from_secs(5)));
-    spec.stdin_data = Some(b"payload\0bytes");
-    let output = run_fake_capture(child, spec).unwrap();
-    assert_eq!(output.stdout, b"ok");
-    assert_eq!(sink.lock().unwrap().as_slice(), b"payload\0bytes");
-}
-
-/// stdin 写入失败的归因规则：子进程成功时多为提前关 stdin（EPIPE），
-/// 忽略并返回成功结果；子进程失败时写入错误必须上报为失败原因之一，
-/// 不得被退出码掩盖。
-#[test]
-fn capture_stdin_failure_ignored_on_success_reported_on_failure() {
-    let shared = Arc::new(FakeShared::default());
-    let sink = Arc::new(Mutex::new(Vec::new()));
-    let mut child = FakeChild::new(shared.clone(), b"ok".to_vec(), vec![]);
-    child.stdin = Some(Box::new(RecordingWriter {
-        sink: sink.clone(),
-        fail: true,
-    }));
-    let mut spec = test_spec(None, Some(Duration::from_secs(5)));
-    spec.stdin_data = Some(b"data");
-    let output = run_fake_capture(child, spec).unwrap();
-    assert_eq!(output.stdout, b"ok");
-
-    let shared = Arc::new(FakeShared::default());
-    let mut child = FakeChild::new(shared.clone(), vec![], vec![]);
-    child.status = failed_status(3);
-    child.stdin = Some(Box::new(RecordingWriter { sink, fail: true }));
-    let mut spec = test_spec(None, Some(Duration::from_secs(5)));
-    spec.stdin_data = Some(b"data");
-    let error = run_fake_capture(child, spec).unwrap_err();
-    assert!(
-        error.to_string().contains("向子进程写入 stdin 失败"),
-        "{error}"
-    );
-    assert!(error.to_string().contains("模拟输入管道关闭"), "{error}");
+    for missing in ["stdout", "stderr"] {
+        let shared = Arc::new(FakeShared::default());
+        let mut child = FakeChild::new(shared.clone(), b"x".to_vec(), vec![]);
+        if missing == "stdout" {
+            child.stdout = None;
+        } else {
+            child.stderr = None;
+        }
+        let error =
+            run_fake_capture(child, test_spec(None, Some(Duration::from_secs(5)))).unwrap_err();
+        assert_eq!(error.to_string(), format!("缺少 {missing}"));
+        assert_eq!(shared.kill_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.wait_calls.load(Ordering::SeqCst), 1);
+        shared.assert_before("kill", "wait");
+    }
 }
 
 /// 双流独立限读：超限流只留上限字节并标 truncated，另一流完整保留；
@@ -1858,7 +1813,6 @@ fn capture_logs_status_and_correlates_truncation_without_exposing_payloads() {
             b"private-stderr".to_vec(),
         );
         child.status = failed_status(7);
-        child.stdin = Some(Box::new(io::sink()));
         #[cfg(windows)]
         let program = r"C:\fixture\probe.exe";
         #[cfg(not(windows))]
@@ -1869,7 +1823,6 @@ fn capture_logs_status_and_correlates_truncation_without_exposing_payloads() {
             .current_dir("fixture")
             .env("PROBE_SECRET", "private-environment");
         let mut spec = test_spec(None, Some(Duration::from_secs(5)));
-        spec.stdin_data = Some(b"private-stdin");
         spec.capture_limit = 3;
         let output = run_capture_logged(&mut command, |_| Ok(child), recording_attach(shared), spec)
             .unwrap();
@@ -1881,7 +1834,7 @@ fn capture_logs_status_and_correlates_truncation_without_exposing_payloads() {
 
     assert!(log.lines().any(|line| {
         line.contains("event=\"spawn_started\"") && line.contains("capture_limit=3")
-            && line.contains("stdin_present=true") && line.contains("stdin_bytes=13")
+            && line.contains("stdin=\"null\"")
             && line.contains("argument_count=1") && line.contains("environment_override_count=1")
     }), "{log}");
     assert!(log.lines().any(|line| {
@@ -1974,10 +1927,7 @@ fn natural_wait_error_releases_job_before_reaping_and_preserves_error_for_caller
     let shared = Arc::new(FakeShared::default());
     let mut child = FakeChild::new(shared.clone(), vec![], vec![]);
     child.wait_error = true;
-    child.stdin = Some(Box::new(io::sink()));
-    let mut spec = test_spec(None, None);
-    spec.stdin_data = Some(b"input");
-    let error = run_fake_capture(child, spec).unwrap_err();
+    let error = run_fake_capture(child, test_spec(None, None)).unwrap_err();
     assert!(error.to_string().contains("等待子进程自然结束失败：模拟 wait 失败"), "{error}");
     assert_eq!(shared.snapshot().into_iter()
         .filter(|step| matches!(*step, "wait" | "kill" | "guard_drop"))
@@ -1985,33 +1935,27 @@ fn natural_wait_error_releases_job_before_reaping_and_preserves_error_for_caller
 }
 
 #[test]
-fn missing_output_reaps_and_reports_the_missing_pipe_even_if_stdin_panics() {
-    struct PanicWriter;
-    impl Write for PanicWriter {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            panic!("writer failed");
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
+fn closed_pipes_do_not_restart_idle_timeout_after_the_last_line() {
+    let shared = Arc::new(FakeShared::default());
+    let mut child = FakeChild::new(shared.clone(), b"last\n".to_vec(), vec![]);
+    child.finish_on_try_wait = 2;
+    let idle = Duration::from_millis(30);
+    let error = run_fake_stream(
+        child,
+        &Control::default(),
+        idle,
+        |_, text| {
+            assert_eq!(text, "last");
+            // 处理末行耗尽空闲预算，管道关闭后只能检查一次退出状态。
+            std::thread::sleep(idle);
             Ok(())
-        }
-    }
-
-    for (stdout, missing) in [(true, "stdout"), (false, "stderr")] {
-        let shared = Arc::new(FakeShared::default());
-        let mut child = FakeChild::new(shared.clone(), vec![], vec![]);
-        if stdout {
-            child.stdout = None;
-        } else {
-            child.stderr = None;
-        }
-        child.stdin = Some(Box::new(PanicWriter));
-        let mut spec = test_spec(None, None);
-        spec.stdin_data = Some(b"input");
-        let error = run_fake_capture(child, spec).unwrap_err();
-        assert_eq!(error.to_string(), format!("缺少 {missing}"));
-        shared.assert_before("kill", "wait");
-    }
+        },
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("超过 30 毫秒未结束"), "{error}");
+    shared.assert_before("guard_drop", "kill");
+    shared.assert_before("kill", "wait");
 }
 
 #[test]

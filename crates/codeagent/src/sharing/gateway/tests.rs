@@ -311,11 +311,13 @@ fn aborted_stream_retains_reported_usage_without_success() {
 #[test]
 fn incomplete_tool_identity_fails_at_gateway_even_with_done_marker() {
     // CS-04、CS-07：不能让损坏的工具调用冒充成功，导致中心错过非流式换机机会。
-    for tool in [
-        json!({"index":0,"function":{"name":"lookup","arguments":"{}"}}),
-        json!({"index":0,"id":"call_1","function":{"arguments":"{}"}}),
+    for delta in [
+        json!({}),
+        json!({"content":"answer","tool_calls":[]}),
+        json!({"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{}"}}]}),
+        json!({"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]}),
     ] {
-        let choice = json!({"choices":[{"index":0,"delta":{"tool_calls":[tool]},"finish_reason":"tool_calls"}]});
+        let choice = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]});
         let stream = format!(
             "data: {choice}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":2}}}}\n\ndata: [DONE]\n\n"
         );

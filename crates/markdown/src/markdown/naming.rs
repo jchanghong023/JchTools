@@ -143,20 +143,8 @@ pub(super) fn path_equal(left: &Path, right: &Path) -> bool {
 }
 
 pub(super) fn path_begins_with(path: &Path, prefix: &Path) -> bool {
-    let mut path_parts = path.components();
-    for prefix_part in prefix.components() {
-        let Some(path_part) = path_parts.next() else {
-            return false;
-        };
-        if jchtools_file_core::platform::compare_names_ordinal_ignore_case(
-            path_part.as_os_str(),
-            prefix_part.as_os_str(),
-        ) != Ordering::Equal
-        {
-            return false;
-        }
-    }
-    true
+    // 输入、输出根已规范化，遍历项保留磁盘原名。不能用结果名的折叠规则排除兄弟目录。
+    path.starts_with(prefix)
 }
 
 pub(super) fn compare_paths(left: &Path, right: &Path) -> Ordering {

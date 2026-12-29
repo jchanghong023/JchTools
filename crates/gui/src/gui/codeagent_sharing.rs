@@ -200,6 +200,7 @@ enum Command {
 enum Reply {
     Accounts(u64, GuiResult<accounts::Response>),
     Config(GuiResult<Config>, Option<SaveKind>),
+    ReloadFailed(String),
     SelectionFailed(String, Option<Config>),
     Role(u64, bool),
     Shared(GuiResult<Config>),
@@ -244,6 +245,31 @@ const SHARING_OPS: SharingOps = SharingOps {
     test_local: sharing::test_local,
 };
 
+fn reload_after_save(ops: &SharingOps, kind: Option<SaveKind>) -> Reply {
+    match (ops.load)() {
+        Ok(config) => match kind {
+            Some(kind) => Reply::Config(Ok(config), Some(kind)),
+            None => Reply::Shared(Ok(config)),
+        },
+        Err(error) => {
+            let setting = match kind {
+                Some(SaveKind::Models) => "模型列表",
+                Some(SaveKind::Limits) => "共享限制",
+                Some(SaveKind::Selection) => "模型选择",
+                None => "共享开关",
+            };
+            tracing::warn!(
+                event = "sharing_settings_reload_failed", setting,
+                reason = %jchtools_foundation::logging::safe_error(&error),
+                "设置已保存，刷新失败，重新读取成功前禁用修改"
+            );
+            Reply::ReloadFailed(format!(
+                "{setting}已保存，但刷新失败。请重新读取配置后再修改：{error}"
+            ))
+        }
+    }
+}
+
 fn execute(command: Command, ops: &SharingOps) -> Reply {
     match command {
         Command::Accounts(version, job) => Reply::Accounts(version, (ops.accounts)(job)),
@@ -272,12 +298,14 @@ fn execute(command: Command, ops: &SharingOps) -> Reply {
                 Err(error) if matches!(kind, SaveKind::Selection) => {
                     Reply::SelectionFailed(error, (ops.load)().ok())
                 }
-                result => Reply::Config(result.and_then(|()| (ops.load)()), Some(kind)),
+                Err(error) => Reply::Config(Err(error), Some(kind)),
+                Ok(()) => reload_after_save(ops, Some(kind)),
             }
         }
-        Command::Share(config) => {
-            Reply::Shared((ops.save_preferences)(&config).and_then(|()| (ops.load)()))
-        }
+        Command::Share(config) => match (ops.save_preferences)(&config) {
+            Ok(()) => reload_after_save(ops, None),
+            Err(error) => Reply::Shared(Err(error)),
+        },
         Command::Usage(version, config) => {
             Reply::Usage(version, (ops.usage)(&config))
         }
@@ -660,6 +688,15 @@ impl SharingUi {
                 self.accounts.accept_reply(view, version, self.report_revision, self.tab == 3 && view.get_tab() == 3, result);
             }
             Reply::Config(result, kind) => self.saved(view, result, kind, false),
+            Reply::ReloadFailed(message) => {
+                // 已提交后旧配置不能再作为写入基准，改走首次加载的完整恢复路径。
+                self.config = None;
+                self.monitor = None;
+                view.set_ready(false);
+                view.set_busy(false);
+                view.set_toast("".into());
+                set_status(view, &message, true);
+            }
             Reply::SelectionFailed(error, config) => {
                 if let Some(config) = config {
                     self.sync_catalog(view, config);
@@ -706,10 +743,12 @@ impl SharingUi {
                             self.nodes_polled = None;
                             self.show_local_nodes(view, &m);
                         }
-                        let lost_local_source = self.tab == 1 && !m.center && m.center_status.is_empty()
-                            && self.monitor.as_ref().is_some_and(|old| old.center || !old.center_status.is_empty());
+                        // 监控中断会清空上一帧，按远端轮询是否已安排判断是否需要恢复。
+                        let resume_remote = self.tab == 1 && !m.center && m.center_status.is_empty()
+                            && self.nodes_inflight.is_none() && self.nodes_polled.is_none();
                         self.monitor = Some(m);
-                        if lost_local_source {
+                        if resume_remote {
+                            tracing::info!(event = "sharing_remote_nodes_resumed", "本机不再提供中心快照，恢复远端节点轮询");
                             view.set_nodes_at("".into());
                             view.set_nodes_failed(false);
                             present_nodes(view, &[], "", &self.names);
@@ -1548,6 +1587,75 @@ mod tests {
     }
 
     #[test]
+    fn committed_settings_block_writes_until_a_full_reload_succeeds() {
+        let ops = SharingOps {
+            save_preferences: |_| Ok(()),
+            load: || Err("文件暂时不可读".into()),
+            ..ISOLATED_OPS
+        };
+        for command in [
+            Command::Share(Config {
+                sharing: false,
+                ..config()
+            }),
+            Command::Save(
+                Config {
+                    capacity: 6,
+                    ..config()
+                },
+                SaveKind::Limits,
+            ),
+        ] {
+            let (mut state, view) = isolated();
+            state.saved(&view, Ok(config()), None, false);
+            state.begin_update(&view, command, "正在保存");
+            let job = take_commands(&state).pop().unwrap();
+            state.apply(&view, execute(job, &ops));
+            assert!(view.status.borrow().contains("已保存"));
+            assert!(view.status.borrow().contains("文件暂时不可读"));
+            assert!(!view.get_busy());
+            assert!(!view.get_ready());
+            state.toggle(&view);
+            assert!(take_commands(&state).is_empty());
+
+            state.load(&view);
+            let retry = take_commands(&state).pop().unwrap();
+            state.apply(&view, execute(retry, &ops));
+            assert!(!view.get_ready());
+            state.load(&view);
+            let retry = take_commands(&state).pop().unwrap();
+            state.apply(
+                &view,
+                execute(
+                    retry,
+                    &SharingOps {
+                        load: || {
+                            Ok(Config {
+                                sharing: false,
+                                capacity: 6,
+                                daily_limit: None,
+                                ..config()
+                            })
+                        },
+                        ..ISOLATED_OPS
+                    },
+                ),
+            );
+            assert!(view.get_ready());
+            assert!(!*view.sharing.borrow());
+            assert_eq!(view.get_capacity().as_str(), "6");
+            assert!(view.get_limit().is_empty());
+            state.toggle(&view);
+            let Some(Command::Share(next)) = take_commands(&state).pop() else {
+                panic!("重新读取后应可继续修改");
+            };
+            assert!(next.sharing);
+            assert_eq!(next.capacity, 6);
+            assert_eq!(next.daily_limit, None);
+        }
+    }
+
+    #[test]
     fn center_test_loads_synced_directory_only_when_backend_reports_sync() {
         let (model, state) = controller_model();
         let view = model.global::<CodeAgentSharing<'_>>();
@@ -2087,6 +2195,55 @@ mod tests {
         state.apply(&view, Reply::Monitor(state.monitor_revision, Ok(Monitor::default()), None, false));
         assert!(view.summary.borrow().is_empty());
         assert!(matches!(take_commands(&state).as_slice(), [Command::Nodes(_, _, _)]));
+    }
+
+    #[test]
+    fn remote_nodes_resume_once_after_interrupted_local_monitor() {
+        let (mut state, view) = isolated();
+        state.active = true;
+        state.config = Some(config());
+        view.set_tab(1);
+        state.sync_tab(&view);
+        let version = state.monitor_revision;
+        state.apply(
+            &view,
+            Reply::Monitor(
+                version,
+                Ok(Monitor {
+                    center: true,
+                    summary: "本机在线".into(),
+                    ..Monitor::default()
+                }),
+                None,
+                true,
+            ),
+        );
+        let _ = take_commands(&state);
+        state.apply(
+            &view,
+            Reply::Monitor(version, Err("监控中断".into()), None, true),
+        );
+        for _ in 0..2 {
+            state.apply(
+                &view,
+                Reply::Monitor(version, Ok(Monitor::default()), None, false),
+            );
+        }
+        assert!(view.summary.borrow().is_empty());
+        let [Command::Nodes(revision, _, _)] = &take_commands(&state)[..] else {
+            panic!("普通节点应自动恢复一次远端查询");
+        };
+        state.apply(
+            &view,
+            Reply::Nodes(*revision, Ok(("远端在线".into(), Vec::new()))),
+        );
+        assert_eq!(view.summary.borrow().as_str(), "远端在线");
+        state.apply(
+            &view,
+            Reply::Monitor(version, Ok(Monitor::default()), None, false),
+        );
+        assert!(take_commands(&state).is_empty());
+        assert!(state.poll_deadlines(&view, Instant::now())[0].is_some());
     }
 
     #[test]

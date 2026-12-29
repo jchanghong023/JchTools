@@ -79,7 +79,6 @@ impl UiPump {
                 push_event_log(&mut s.convert_logs, format!(
                     "转 Markdown {final_status}：成功 {success}，部分提取 {partial}，快速提取 {fast}，失败 {failed}，已有结果跳过 {skipped_existing}，重复结果跳过 {skipped_duplicate}，未开始 {not_started}"
                 ));
-                self.log_dirty.set(true);
                 elapsed
             };
             ui.set_busy(false);
@@ -128,7 +127,6 @@ impl UiPump {
                 s.runtime = RuntimeMode::Organizer;
                 s.convert_current.clear();
                 push_event_log(&mut s.convert_logs, format!("转 Markdown 失败：{error}"));
-                self.log_dirty.set(true);
                 elapsed
             };
             ui.set_busy(false);
@@ -139,8 +137,8 @@ impl UiPump {
             // 正常取消已由 Summary.stopped 经 DONE 分类。
             ui.set_convert_metrics(format!("转换失败 · 总耗时 {total_elapsed:.1}s").into());
             ui.set_convert_status("转换失败，请查看日志".into());
-            ui.set_error_text(error.into());
             if ui.get_active_page() == PageKey::MarkdownConverter {
+                ui.set_error_text(error.into());
                 ui.set_status("转 Markdown 失败，详情见进度与日志".into());
             }
             ui.set_convert_log_text(log_panel_text(&self.state.borrow().convert_logs).into());
@@ -163,7 +161,7 @@ impl UiPump {
     /// Event::MdDone 主分支的处理（非 CONVERTER 子协议）：MD 合并/拆分任务终态。
     pub(super) fn finish_md_task(&self, ui: &impl PumpView, text: String) {
         // U-03：短 MD 任务可能先于下一次轮询完成；释放 Control 前定格最终计数。
-        self.refresh_runtime(ui);
+        self.finish_md_metrics(ui);
         {
             let mut s = self.state.borrow_mut();
             s.control = None;

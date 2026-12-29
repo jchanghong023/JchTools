@@ -109,6 +109,10 @@ def write_summary(path: Path, result: dict[str, object]) -> None:
         _ = stream.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
 
 
+class SummaryError(Exception):
+    """交付已确认，只有派生的汇总文件未能生成。"""
+
+
 def confirm_delivery(
     journal: Journal,
     record: Record,
@@ -121,8 +125,15 @@ def confirm_delivery(
     delivery: dict[str, object] = {"channel": channel, "status": SUCCESS, "result": result, "url": url}
     journal.event(DELIVERY_STAGE, CONFIRMED, original=original, build=SUCCESS, delivery=delivery, summary=SUMMARY_NAME)
     path = journal.path.with_name(SUMMARY_NAME)
-    write_summary(path, summary(journal.path, digest(journal.path).sha256, original, delivery, root=ROOT))
-    print(f"正式交付证据：{path}", flush=True)
+    try:
+        write_summary(path, summary(journal.path, digest(journal.path).sha256, original, delivery, root=ROOT))
+        print(f"正式交付证据：{path}", flush=True)
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        message = (
+            f"{channel} 正式交付已确认，汇总生成或输出失败：{error}。无需重新发布，"
+            f'可离线重建：python -m scripts.release_evidence "{journal.path}" --output <新摘要路径>'
+        )
+        raise SummaryError(message) from error
 
 
 def validate_original(original: dict[str, object], channel: object) -> None:

@@ -906,6 +906,10 @@ fn test_center_with(
         let db = open()?;
         stage = "center_health_request";
         let mut health = query(cfg, "health").map_err(|e| format!("中心测试失败：{}", e.message()))?;
+        stage = "validate_health_object";
+        if !health.is_object() {
+            return Err("中心响应无效：健康检查结果不是 JSON 对象".into());
+        }
         stage = "decode_catalog";
         let catalog: Catalog = serde_json::from_value(health["catalog"].take())
             .map_err(|_| "中心未提供有效目录，请检查中心版本")?;

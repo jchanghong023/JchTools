@@ -77,6 +77,15 @@ pub(super) fn record_file_terminal(
             progress_note: ui.get_progress_note(),
         },
     );
+    restore_after_background_task(ui, state, tool, out);
+}
+
+pub(super) fn restore_after_background_task(
+    ui: &impl PumpView,
+    state: &State,
+    tool: Tool,
+    out: &EventSender,
+) {
     // 终态属于后台任务，切到其他工具后应显示当前工具的结果或目录提示。
     if state.tool != tool && ui.get_active_page() == registry::page_key(state.tool) {
         ui.set_error_text("".into());
@@ -505,6 +514,15 @@ fn apply_navigation(
     page: PageKey,
     page_changed: impl FnOnce(),
 ) {
+    // 外部唤起也经过此入口；确认结果依赖原页面，不能绕过模态框切页。
+    let kind = ui.get_confirm_kind();
+    if kind != 0 {
+        tracing::info!(
+            component = "gui", event = "navigation_blocked_by_confirmation",
+            target_page = ?page, confirm_kind = kind, "保留当前页面，等待用户处理确认框"
+        );
+        return;
+    }
     if let Some(tool) = registry::page_tool(page) {
         apply_tool_switch(ui, state, out, tool, page_changed);
         return;
@@ -1138,12 +1156,17 @@ fn open_report(
 
 trait DragWindow {
     fn maximized(&self) -> bool;
+    fn scale(&self) -> f64;
     fn origin(&self) -> (f64, f64);
     fn restore(&self);
     fn move_to(&self, position: slint::PhysicalPosition);
 }
 
 impl DragWindow for slint::Window {
+    fn scale(&self) -> f64 {
+        f64::from(self.scale_factor())
+    }
+
     fn maximized(&self) -> bool {
         self.is_maximized()
     }
@@ -1162,6 +1185,11 @@ impl DragWindow for slint::Window {
     }
 }
 
+// 光标查询失败时，把标题栏局部逻辑坐标换算成屏幕物理坐标；每次以实际窗口位置为准。
+fn local_to_screen(origin: (f64, f64), local: (f64, f64), scale: f64) -> (f64, f64) {
+    (origin.0 + local.0 * scale, origin.1 + local.1 * scale)
+}
+
 fn start_window_drag(
     window: &impl DragWindow,
     point: impl FnOnce() -> Option<(f64, f64)>,
@@ -1169,9 +1197,10 @@ fn start_window_drag(
 ) -> WindowDrag {
     // 仅记录按下点；最大化窗口须等真正移动才还原，不能打断双击切换。
     let restoring = window.maximized();
+    let origin = window.origin();
     WindowDrag {
-        origin: window.origin(),
-        press: point().unwrap_or(fallback),
+        origin,
+        press: point().unwrap_or_else(|| local_to_screen(origin, fallback, window.scale())),
         restoring,
     }
 }
@@ -1183,7 +1212,8 @@ fn move_window_drag(
     fallback: (f64, f64),
 ) {
     let Some(drag) = drag else { return };
-    let pointer = point().unwrap_or(fallback);
+    let pointer =
+        point().unwrap_or_else(|| local_to_screen(window.origin(), fallback, window.scale()));
     match update_drag(drag, pointer, || window.maximized(), || window.origin()) {
         DragUpdate::Restore => window.restore(),
         DragUpdate::Reanchored => (),
@@ -1655,6 +1685,26 @@ mod tests {
         assert_eq!(ui.get_active_page(), PageKey::Settings);
         assert_eq!(*ui.active_page_title.borrow(), "设置");
         assert_eq!(state.borrow().tool, last_tool);
+    }
+
+    #[test]
+    fn settings_activation_keeps_counting_and_completed_confirmations_on_extract() {
+        let ui = MemoryView::default();
+        let state = Rc::new(RefCell::new(initial_state()));
+        let (sender, _receiver) = control::event_channel();
+        let out = EventSender::new(sender);
+        apply_navigation(&ui, &state, &out, PageKey::Extract, || {});
+        ui.set_confirm_kind(1);
+        for pending in [true, false] {
+            ui.set_confirm_pending(pending);
+            apply_navigation(&ui, &state, &out, PageKey::Settings, || {});
+            assert_eq!(ui.get_active_page(), PageKey::Extract);
+            assert_eq!(ui.get_confirm_kind(), 1);
+            assert_eq!(*ui.confirm_pending.borrow(), pending);
+        }
+        ui.set_confirm_kind(0);
+        apply_navigation(&ui, &state, &out, PageKey::Settings, || {});
+        assert_eq!(ui.get_active_page(), PageKey::Settings);
     }
 
     #[test]
@@ -2720,9 +2770,13 @@ mod tests {
             maximized: Cell<bool>,
             restore_requested: Cell<bool>,
             position: Cell<(f64, f64)>,
+            scale: Cell<f64>,
         }
 
         impl DragWindow for Surface {
+            fn scale(&self) -> f64 {
+                self.scale.get()
+            }
             fn maximized(&self) -> bool {
                 self.maximized.get()
             }
@@ -2742,6 +2796,7 @@ mod tests {
             maximized: Cell::new(true),
             restore_requested: Cell::new(false),
             position: Cell::new((0.0, 0.0)),
+            scale: Cell::new(1.0),
         };
         move_window_drag(&window, None, || panic!("未按下时不应访问指针"), (0.0, 0.0));
         let mut drag = start_window_drag(&window, || Some((400.0, 500.0)), (0.0, 0.0));
@@ -2779,6 +2834,18 @@ mod tests {
         let mut next = start_window_drag(&window, || None, (3.0, 7.0));
         move_window_drag(&window, Some(&mut next), || None, (13.0, 5.0));
         assert_eq!(window.position.get(), (31.0, 14.0));
+        // 窗口移动后，相同的局部位置对应继续移动的屏幕指针。
+        move_window_drag(&window, Some(&mut next), || None, (13.0, 5.0));
+        assert_eq!(window.position.get(), (41.0, 12.0));
+        move_window_drag(&window, Some(&mut next), || Some((46.0, 19.0)), (5.0, 7.0));
+        assert_eq!(window.position.get(), (43.0, 12.0));
+        move_window_drag(&window, Some(&mut next), || None, (3.0, 7.0));
+        assert_eq!(window.position.get(), (43.0, 12.0));
+        window.scale.set(1.5);
+        window.position.set((-400.0, 25.0));
+        let mut scaled = start_window_drag(&window, || Some((-370.0, 40.0)), (20.0, 10.0));
+        move_window_drag(&window, Some(&mut scaled), || None, (24.0, 8.0));
+        assert_eq!(window.position.get(), (-394.0, 22.0));
     }
 
     #[test]

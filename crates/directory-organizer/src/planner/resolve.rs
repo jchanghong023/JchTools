@@ -178,17 +178,32 @@ impl Item {
         )
     }
     /// 当前阶段的候选名（C-18 来源前缀 / C-19 摘要 / C-20 长度受限形式）。
-    fn current_candidate(&mut self, config: Option<&Config>) -> Option<String> {
-        let candidate = self.raw_candidate(config)?;
-        // 来源阶段已用原拆分边界收敛；摘要阶段要再规范化截短后的主体。
-        let candidate = if self.digest_step == 0 {
-            candidate
-        } else {
-            let stem = candidate.strip_suffix(self.extension.as_str())?;
-            self.finalize_stem(stem, config)
-        };
-        fsutil::validate_component(&candidate).ok()?;
-        Some(candidate)
+    fn current_candidate(&mut self, config: Option<&Config>) -> Result<String, &'static str> {
+        const INVALID_NAME: &str = "无法生成合法的冲突消解名称";
+        loop {
+            // 只有摘要候选会因完整扩展名与必要摘要挤占主体空间而生成失败。
+            let candidate = self
+                .raw_candidate(config)
+                .ok_or("扩展名过长，无法同时保留文件名主体、必要摘要和完整扩展名")?;
+            // 来源阶段已用原拆分边界收敛；摘要阶段要再规范化截短后的主体。
+            let candidate = if self.digest_step == 0 {
+                candidate
+            } else {
+                let stem = candidate.strip_suffix(self.extension.as_str()).ok_or(INVALID_NAME)?;
+                self.finalize_stem(stem, config)
+            };
+            // 给 `.tmp` 加来源后会产生临时扩展名，前置下划线也无效。改用摘要后缀，
+            // 若完整名仍命中永久清理规则则保留源项。
+            if config.is_some_and(|cfg| deletion_rules(&candidate, 1, cfg, None).next().is_some()) {
+                if self.digest_step != 0 {
+                    return Err("无法生成合法且不命中永久清理规则的冲突消解名称");
+                }
+                self.digest_step = 1;
+                continue;
+            }
+            fsutil::validate_component(&candidate).map_err(|_| INVALID_NAME)?;
+            return Ok(candidate);
+        }
     }
 
     fn finalize_stem(&self, stem: &str, config: Option<&Config>) -> String {
@@ -638,16 +653,18 @@ fn insert_settled_fixed(items: &[Item], dirs: &mut HashMap<String, DirPlan>) {
 /// 尾部共用。生成当前阶段候选成功则更新候选名，并在启用配置且非大文件时按候选
 /// 重算大类目标（类别变化触发 refresh_dirs）；失败则标记该项消解失败并重查。
 fn apply_candidate(item: &mut Item, config: Option<&Config>, refresh_dirs: &mut bool) {
-    if let Some(candidate) = item.current_candidate(config) {
-        item.candidate = candidate;
-        if config.is_some() && item.target_dir != "大文件" {
-            let target_dir = rules::category_for(&item.candidate.to_lowercase());
-            *refresh_dirs |= item.target_dir != target_dir;
-            item.target_dir = target_dir.into();
-            item.in_place = same_folded(item.source_parent(), &item.target_dir);
+    item.candidate = match item.current_candidate(config) {
+        Ok(candidate) => candidate,
+        Err(reason) => {
+            item.failed = Some(reason.into());
+            *refresh_dirs = true;
+            return;
         }
-    } else {
-        item.failed = Some("无法生成合法的冲突消解名称（名称与扩展名过长）".into());
-        *refresh_dirs = true;
+    };
+    if config.is_some() && item.target_dir != "大文件" {
+        let target_dir = rules::category_for(&item.candidate.to_lowercase());
+        *refresh_dirs |= item.target_dir != target_dir;
+        item.target_dir = target_dir.into();
+        item.in_place = same_folded(item.source_parent(), &item.target_dir);
     }
 }

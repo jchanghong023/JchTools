@@ -86,10 +86,6 @@ pub struct Status {
     pub detail: Option<String>,
 }
 
-fn db() -> Result<rusqlite::Connection> {
-    open_db(&jchtools_foundation::app_paths::state_dir()?)
-}
-
 fn open_db(root: &Path) -> Result<rusqlite::Connection> {
     jchtools_foundation::xberg_settings::open(root)
         .map_err(|_| "CodeAgent 配置数据库不可用".into())
@@ -148,10 +144,6 @@ fn try_acquire_lock(
             Err(failure_message.into())
         }
     }
-}
-
-fn is_running() -> Result<bool> {
-    running_at(&jchtools_foundation::app_paths::state_dir()?)
 }
 
 fn running_at(root: &Path) -> Result<bool> {
@@ -243,11 +235,16 @@ where
 }
 
 fn read_service_pid(root: &Path) -> Result<u32> {
-    std::fs::read_to_string(root.join("codeagent-service.pid"))
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|pid| *pid != 0)
-        .ok_or_else(|| "读取 CodeAgent 后台进程身份失败".into())
+    let path = root.join("codeagent-service.pid");
+    let value = std::fs::read_to_string(&path).map_err(|error| {
+        tracing::error!(event = "codeagent_pid_read_failed", path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "读取 CodeAgent 后台进程身份失败");
+        "读取 CodeAgent 后台进程身份失败"
+    })?;
+    let Some(pid) = value.parse::<u32>().ok().filter(|pid| *pid != 0) else {
+        tracing::error!(event = "codeagent_pid_invalid", path = %path.display(), "CodeAgent 后台进程身份无效");
+        return Err("读取 CodeAgent 后台进程身份失败".into());
+    };
+    Ok(pid)
 }
 
 fn open_exit_wait(pid: u32) -> Result<impl FnOnce() -> Result<()>> {
@@ -308,18 +305,29 @@ fn wait_for_lock_release(
 }
 
 pub fn status() -> Result<Status> {
-    read_status(&db()?, is_running)
+    let root = jchtools_foundation::app_paths::state_dir()?;
+    read_status(&open_db(&root)?, &root)
 }
 
-fn read_status(
-    connection: &rusqlite::Connection,
-    running: impl FnOnce() -> Result<bool>,
-) -> Result<Status> {
+fn read_status(connection: &rusqlite::Connection, root: &Path) -> Result<Status> {
     let mut state = read_record(connection)?;
     state.interval_seconds = PERIOD.as_secs();
-    state.running = running()?;
+    state.running = running_at(root)?;
+    state.pid = None;
+    // 不抢先占用启动所需的维护锁。登记期间保留运行标志，但不把历史 PID 当作就绪依据。
     if !state.running {
-        state.pid = None;
+        return Ok(state);
+    }
+    if let Some(_control) = try_acquire_lock(
+        open_lock_file(root, CONTROL_LOCK)?,
+        "codeagent_identity_pending",
+        "CodeAgent 正在启动或维护，暂不返回进程身份",
+        "读取 CodeAgent 进程身份时取得维护锁失败",
+    )? {
+        state.running = running_at(root)?;
+        if state.running {
+            state.pid = Some(read_service_pid(root)?);
+        }
     }
     Ok(state)
 }
@@ -385,7 +393,7 @@ fn ensure_started_at(
         || {
             let deadline = Instant::now() + Duration::from_secs(5);
             wait_until_service_ready(
-                || read_status(&open_db(root)?, || running_at(root)),
+                || read_status(&open_db(root)?, root),
                 || Instant::now() < deadline,
                 pause,
             )
@@ -798,20 +806,21 @@ fn sync_local_now_with(
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     let (pid, path, request) = loop {
-        // 启动在同一把锁下登记实际进程；不读取可能中断或陈旧的 SQLite 状态。
-        let control = acquire_control_lock(
-            open_lock_file(&root, CONTROL_LOCK)?,
-            || Instant::now() >= deadline,
-            &mut pause,
-        )?;
+        // 后台须先取得维护锁才能启动。观察到实例后再等登记完成，并在锁内复核。
         if running_at(&root)? {
-            let pid = read_service_pid(&root)?;
-            let path = sync_request_path(&root, pid);
-            let request = submit_sync_request(&path, &request_id)?;
-            tracing::info!(event = "codeagent_manual_sync_requested", %request_id, peer_pid = pid, path = %path.display(), "已提交本地凭据检查请求");
-            break (pid, path, request);
+            let _control = acquire_control_lock(
+                open_lock_file(&root, CONTROL_LOCK)?,
+                || Instant::now() >= deadline,
+                &mut pause,
+            )?;
+            if running_at(&root)? {
+                let pid = read_service_pid(&root)?;
+                let path = sync_request_path(&root, pid);
+                let request = submit_sync_request(&path, &request_id)?;
+                tracing::info!(event = "codeagent_manual_sync_requested", %request_id, peer_pid = pid, path = %path.display(), "已提交本地凭据检查请求");
+                break (pid, path, request);
+            }
         }
-        drop(control);
         if Instant::now() >= deadline {
             return Err("CodeAgent 后台尚未就绪，请稍后重试".into());
         }
@@ -1037,8 +1046,12 @@ fn prepare_service(root: &Path, pid: u32) -> Result<Option<(File, File)>> {
         return Ok(None);
     };
     remove_stop_request(root)?;
-    std::fs::write(root.join("codeagent-service.pid"), pid.to_string())
-        .map_err(|_| "发布 CodeAgent 后台进程身份失败")?;
+    let path = root.join("codeagent-service.pid");
+    std::fs::write(&path, pid.to_string()).map_err(|error| {
+        tracing::error!(event = "codeagent_pid_publish_failed", pid, path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "发布 CodeAgent 后台进程身份失败");
+        "发布 CodeAgent 后台进程身份失败"
+    })?;
+    tracing::info!(event = "codeagent_pid_published", pid, path = %path.display(), "已登记 CodeAgent 后台进程身份");
     Ok(Some((control, lock)))
 }
 

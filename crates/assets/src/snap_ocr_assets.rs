@@ -29,9 +29,6 @@ pub use readiness::{
 };
 
 #[cfg(test)]
-use crate::asset_util::finalize_staging;
-
-#[cfg(test)]
 use {
     download::{
         checked_download_total, download_asset_with, download_attempt_scoped,

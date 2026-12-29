@@ -4,7 +4,8 @@
 use super::*;
 use crate::git_tools::shared::GitShared;
 use crate::git_tools::testing::{
-    any_err, any_fail, any_ok, collect_logs, joined, logs_fn, ok, rejected_push, FakeGit,
+    any_err, any_fail, any_ok, collect_logs, joined, logs_fn, ok, push_probe, push_reply, pushed,
+    rejected_push, FakeGit,
 };
 use std::{path::Path, time::Duration};
 
@@ -14,7 +15,21 @@ fn make_ctx<'a>(control: &'a Control, shared: &'a GitShared, log: &'a dyn Fn(&st
         shared,
         log,
         unit: Duration::ZERO,
+        branch: "main",
+        push_url: crate::git_tools::testing::URL,
     }
+}
+
+fn retry(git: &FakeGit, root: &Path, ctx: &Ctx<'_>, attempt: &mut u64) -> StepOutcome {
+    let mut pending = Pending {
+        head: "a1".into(),
+        remote: "origin".into(),
+        branch: "main".into(),
+        path: "a.txt".into(),
+        conflict: None,
+    };
+    pending.save(git, root).unwrap();
+    push_with_retry(git, root, &mut pending, ctx, attempt)
 }
 
 fn retryable_text(outcome: &PushOutcome) -> Option<&str> {
@@ -31,7 +46,9 @@ fn try_push_classifies_every_outcome_shape() {
     let logs = collect_logs();
     let log = logs_fn(&logs);
 
-    let git = FakeGit::new(vec![any_ok("done\n")]);
+    let git = FakeGit::new(vec![any_ok(
+        " \trefs/heads/main:refs/heads/main\ta1..b2\nDone\n",
+    )]);
     assert!(matches!(
         try_push(&git, root, "origin", "main", &log, &control),
         PushOutcome::Ok
@@ -81,9 +98,16 @@ fn try_push_classifies_every_outcome_shape() {
     let git = FakeGit::new(vec![any_ok("")]);
     assert!(matches!(
         try_push(&git, root, "origin", "main", &log, &control),
-        PushOutcome::Ok
+        PushOutcome::Unverified
     ));
     assert_eq!(logs.borrow().len(), 1);
+    let git = FakeGit::new(vec![any_ok(
+        "=\trefs/heads/main:refs/heads/topic\t[up to date]\n",
+    )]);
+    assert!(matches!(
+        try_push(&git, root, "origin", "main", &log, &control),
+        PushOutcome::Unverified
+    ));
 }
 
 #[test]
@@ -100,7 +124,7 @@ fn push_with_retry_honours_cancellation_and_stage_memory() {
     let git = FakeGit::new(vec![]);
     let mut attempt = 0;
     assert!(matches!(
-        push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt),
+        retry(&git, root, &ctx, &mut attempt),
         StepOutcome::Cancelled
     ));
     assert!(git.calls().is_empty());
@@ -108,21 +132,29 @@ fn push_with_retry_honours_cancellation_and_stage_memory() {
     // 直接成功不增加 attempt。
     let control = Control::default();
     let ctx = make_ctx(&control, &shared, &log);
-    let git = FakeGit::new(vec![any_ok("")]);
+    let git = FakeGit::new(vec![pushed("a1")]);
     assert!(matches!(
-        push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt),
+        retry(&git, root, &ctx, &mut attempt),
         StepOutcome::Done
     ));
     assert_eq!(attempt, 0);
 
     // 可重试失败退避后只重试 push 本身。
-    let git = FakeGit::new(vec![any_fail(1, "", "push boom"), any_ok("")]);
+    let git = FakeGit::new(vec![
+        push_reply("a1", any_fail(1, "", "push boom")),
+        pushed("a1"),
+    ]);
     assert!(matches!(
-        push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt),
+        retry(&git, root, &ctx, &mut attempt),
         StepOutcome::Done
     ));
     assert_eq!(attempt, 1);
-    assert_eq!(git.calls().len(), 2);
+    assert_eq!(
+        git.calls().iter().filter(|call| call[0] == "push").count(),
+        2
+    );
+    assert!(Pending::load(&git, root).unwrap().is_none());
+    git.assert_exhausted();
 
     // 退避日志处取消 → Cancelled。
     let control = Control::default();
@@ -135,12 +167,49 @@ fn push_with_retry_honours_cancellation_and_stage_memory() {
         }
     };
     let ctx = make_ctx(&control, &shared, &log);
-    let git = FakeGit::new(vec![any_fail(1, "", "push boom")]);
+    let git = FakeGit::new(vec![push_reply("a1", any_fail(1, "", "push boom"))]);
     let mut attempt = 0;
     assert!(matches!(
-        push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt),
+        retry(&git, root, &ctx, &mut attempt),
         StepOutcome::PushUnconfirmed
     ));
+}
+
+#[test]
+fn retry_does_not_replace_another_pending_record_or_accept_another_destination() {
+    let root = Path::new("C:\\repo");
+    let control = Control::default();
+    let shared = GitShared::new();
+    let git = FakeGit::new(vec![push_reply("a1", any_fail(1, "", "offline"))]);
+    let log = |line: &str| {
+        if line.starts_with("第 1 次失败") {
+            Pending {
+                head: "b2".into(),
+                remote: "origin".into(),
+                branch: "main".into(),
+                path: "b.txt".into(),
+                conflict: None,
+            }
+            .save(&git, root)
+            .unwrap();
+        }
+    };
+    let ctx = make_ctx(&control, &shared, &log);
+    assert!(
+        matches!(retry(&git, root, &ctx, &mut 0), StepOutcome::Fatal(text) if text.contains("待推送记录已变化"))
+    );
+    assert_eq!(Pending::load(&git, root).unwrap().unwrap().head, "b2");
+    git.assert_exhausted();
+
+    let git = FakeGit::new(vec![push_reply(
+        "a1",
+        any_ok("=\trefs/heads/main:refs/heads/other\t[up to date]\n"),
+    )]);
+    assert!(
+        matches!(retry(&git, root, &ctx, &mut 0), StepOutcome::Fatal(text) if text.contains("origin/main"))
+    );
+    assert_eq!(Pending::load(&git, root).unwrap().unwrap().head, "a1");
+    git.assert_exhausted();
 }
 
 #[test]
@@ -158,14 +227,16 @@ fn need_merge_paths_cover_fetch_retry_merge_and_conflict() {
     let git = FakeGit::new(vec![
         rejected_push(),
         any_fail(1, "", "net down"),
+    ].into_iter().chain(push_probe("a1")).chain([
         any_ok(""),
         any_ok(""),
         any_ok(""),
         any_ok(""),
-        any_ok(""),
-    ]);
+        ok(&["rev-parse", "HEAD"], "merged"),
+        pushed("merged"),
+    ]).collect());
     assert!(matches!(
-        push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt),
+        retry(&git, root, &ctx, &mut attempt),
         StepOutcome::Done
     ));
 
@@ -176,10 +247,11 @@ fn need_merge_paths_cover_fetch_retry_merge_and_conflict() {
         any_ok(""),
         any_ok(""),
         any_ok(""),
-        any_ok(""),
+        ok(&["rev-parse", "HEAD"], "merged"),
+        pushed("merged"),
     ]);
     assert!(matches!(
-        push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt),
+        retry(&git, root, &ctx, &mut attempt),
         StepOutcome::Done
     ));
 
@@ -191,7 +263,7 @@ fn need_merge_paths_cover_fetch_retry_merge_and_conflict() {
         any_fail(1, "", "conflict"),
         any_ok("z.txt\0"),
     ]);
-    match push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt) {
+    match retry(&git, root, &ctx, &mut attempt) {
         StepOutcome::Conflict(files) => assert_eq!(files, vec!["z.txt"]),
         _ => panic!("应为 Conflict"),
     }
@@ -206,7 +278,7 @@ fn need_merge_paths_cover_fetch_retry_merge_and_conflict() {
         any_ok("h 100644 deadbeef 0\tz.txt\0"),
         any_ok("otherhash\n"),
     ]);
-    match push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt) {
+    match retry(&git, root, &ctx, &mut attempt) {
         StepOutcome::Fatal(message) => {
             assert!(message.contains("合并被本地未提交变更阻挡"), "{message}");
             assert!(message.contains("阶段：merge"), "{message}");
@@ -220,7 +292,7 @@ fn need_merge_paths_cover_fetch_retry_merge_and_conflict() {
         any_ok(""),
         any_fail(1, "", "diff boom"),
     ]);
-    match push_with_retry(&git, root, "origin", "main", &ctx, &mut attempt) {
+    match retry(&git, root, &ctx, &mut attempt) {
         StepOutcome::Fatal(message) => {
             assert!(message.contains("检查远端合并路径失败"), "{message}")
         }
@@ -245,7 +317,7 @@ fn need_merge_cancelled_at_merge_boundary() {
     let git = FakeGit::new(vec![rejected_push(), any_ok(""), any_ok("")]);
     let mut attempt = 0;
     assert!(matches!(
-        push_with_retry(&git, dir.path(), "origin", "main", &ctx, &mut attempt),
+        retry(&git, dir.path(), &ctx, &mut attempt),
         StepOutcome::Cancelled
     ));
 }
@@ -268,7 +340,7 @@ fn non_fast_forward_without_progress_waits_before_reissuing_push() {
         ok(&["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"], ""),
     ]);
     assert!(matches!(
-        push_with_retry(&git, dir.path(), "origin", "main", &ctx, &mut 0),
+        retry(&git, dir.path(), &ctx, &mut 0),
         StepOutcome::Cancelled
     ));
     git.assert_exhausted();
@@ -294,7 +366,7 @@ fn merge_retryable_wait_cancelled_stops_push_loop() {
     ]);
     let mut attempt = 0;
     assert!(matches!(
-        push_with_retry(&git, dir.path(), "origin", "main", &ctx, &mut attempt),
+        retry(&git, dir.path(), &ctx, &mut attempt),
         StepOutcome::Cancelled
     ));
     assert_eq!(attempt, 0, "退避未启动则 attempt 不递增");

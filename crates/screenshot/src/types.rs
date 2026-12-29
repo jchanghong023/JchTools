@@ -179,6 +179,8 @@ pub struct DetectionCandidate {
     quad: Quad,
     detection_score: f64,
     source_tile: TileRegion,
+    // 代表瓦片用于排序；连续合并时必须保留所有来源的覆盖范围。
+    pub(crate) tile_union: TileRegion,
     internal_edge_distance: f64,
     touches_internal_edge: bool,
     source_tile_indices: Vec<usize>,
@@ -220,6 +222,7 @@ impl DetectionCandidate {
             quad,
             detection_score,
             source_tile,
+            tile_union: source_tile,
             internal_edge_distance,
             touches_internal_edge,
             source_tile_indices: indices,

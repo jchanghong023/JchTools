@@ -6,7 +6,15 @@ pub(super) fn pointer_position() -> Option<(f64, f64)> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     screen_pointer(|point| {
         // SAFETY: point 是有效的栈上 POINT；调用只向它写入光标坐标。
-        unsafe { GetCursorPos(point) }
+        let result = unsafe { GetCursorPos(point) };
+        if result == 0 {
+            tracing::warn!(
+                component = "gui", event = "drag_cursor_query_failed",
+                error = %std::io::Error::last_os_error(),
+                "读取拖动光标失败，改用窗口位置和缩放比例换算屏幕坐标"
+            );
+        }
+        result
     })
 }
 
@@ -30,39 +38,14 @@ pub(super) fn pointer_position() -> Option<(f64, f64)> {
     None
 }
 
-/// 监视器 API 在 windows-sys 的 `Win32_Graphics_Gdi` 特性下，本 crate 未启用该特性，
-/// 因此在 gui 内声明最小 FFI（user32），避免改 Cargo.toml。
 #[cfg(windows)]
-mod win32_monitor {
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-    /// MONITORINFO：字段名仅为 Rust 侧标识，ABI 布局由 `repr(C)` 的字段顺序与类型决定，
-    /// 因此按 Rust 命名惯例写；Win32 的 `cbSize`/`rcMonitor`/`rcWork`/`dwFlags` 语义见各字段注释。
-    #[repr(C)]
-    pub(super) struct MonitorInfo {
-        /// cbSize：调用方必须填入结构体字节数
-        pub cb_size: u32,
-        /// rcMonitor：监视器完整矩形
-        pub rc_monitor: RECT,
-        /// rcWork：监视器工作区矩形（排除任务栏）
-        pub rc_work: RECT,
-        /// dwFlags：MONITORINFOF_* 标志
-        pub dw_flags: u32,
-    }
-    pub(super) type HMonitor = *mut core::ffi::c_void;
-    /// MONITOR_DEFAULTTONEAREST：取包含点/窗口的最近监视器
-    pub(super) const MONITOR_DEFAULTTONEAREST: u32 = 2;
-    extern "system" {
-        pub(super) fn MonitorFromWindow(hwnd: HWND, dw_flags: u32) -> HMonitor;
-        pub(super) fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> HMonitor;
-        pub(super) fn GetMonitorInfoW(hmonitor: HMonitor, lpmi: *mut MonitorInfo) -> i32;
-    }
-}
+use windows_sys::Win32::Graphics::Gdi::{HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 
 /// 启动时把窗口居中：基于当前/光标所在监视器的工作区计算对称留白，
 /// 满足 AGENTS「主窗口启动时居中显示在当前显示器中央」（多显示器下不固定主屏）。
 #[cfg(windows)]
 pub(super) fn center_window(window: &slint::Window) {
-    use win32_monitor::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
     let work = monitor_work_area(
         // SAFETY: GetForegroundWindow 只查询句柄，不产生所有权。
@@ -81,7 +64,7 @@ pub(super) fn center_window(window: &slint::Window) {
         },
         |monitor, info| {
             // SAFETY: monitor 是刚取得的非空 HMONITOR；info 是有效可写缓冲区，
-            // cb_size 已按 ABI 要求填好。
+            // cbSize 已按 ABI 要求填好。
             unsafe { GetMonitorInfoW(monitor, info) }
         },
     );
@@ -112,12 +95,10 @@ fn place_in_work_area(
 fn monitor_work_area(
     foreground: impl FnOnce() -> windows_sys::Win32::Foundation::HWND,
     cursor: impl FnOnce(&mut windows_sys::Win32::Foundation::POINT) -> i32,
-    from_point: impl FnOnce(windows_sys::Win32::Foundation::POINT, u32) -> win32_monitor::HMonitor,
-    from_window: impl FnOnce(windows_sys::Win32::Foundation::HWND, u32) -> win32_monitor::HMonitor,
-    query: impl FnOnce(win32_monitor::HMonitor, &mut win32_monitor::MonitorInfo) -> i32,
+    from_point: impl FnOnce(windows_sys::Win32::Foundation::POINT, u32) -> HMONITOR,
+    from_window: impl FnOnce(windows_sys::Win32::Foundation::HWND, u32) -> HMONITOR,
+    query: impl FnOnce(HMONITOR, &mut MONITORINFO) -> i32,
 ) -> Option<windows_sys::Win32::Foundation::RECT> {
-    use win32_monitor::{MonitorInfo, MONITOR_DEFAULTTONEAREST};
-    use windows_sys::Win32::Foundation::RECT;
     // 优先当前前台窗口所在监视器；没有前台窗口时退到光标所在监视器。
     let foreground = foreground();
     let monitor = if foreground.is_null() {
@@ -129,24 +110,11 @@ fn monitor_work_area(
         return None;
     }
     // Win32 ABI 要求的 cbSize：结构体仅数十字节，饱和兜底不可能触发。
-    let cb_size = u32::try_from(std::mem::size_of::<MonitorInfo>()).unwrap_or(u32::MAX);
-    let mut info = MonitorInfo {
-        cb_size,
-        rc_monitor: RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        },
-        rc_work: RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        },
-        dw_flags: 0,
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        ..MONITORINFO::default()
     };
-    (query(monitor, &mut info) != 0).then_some(info.rc_work)
+    (query(monitor, &mut info) != 0).then_some(info.rcWork)
 }
 
 #[cfg(windows)]
@@ -293,20 +261,20 @@ mod tests {
             |_| panic!("已有前台窗口时不应查询光标"),
             |_, _| panic!("已有前台窗口时不能改选光标所在屏幕"),
             |_, flags| {
-                if flags == win32_monitor::MONITOR_DEFAULTTONEAREST {
+                if flags == MONITOR_DEFAULTTONEAREST {
                     window
                 } else {
                     null_mut()
                 }
             },
             |_, info| {
-                info.rc_monitor = RECT {
+                info.rcMonitor = RECT {
                     left: -1920,
                     top: 0,
                     right: 0,
                     bottom: 1080,
                 };
-                info.rc_work = RECT {
+                info.rcWork = RECT {
                     left: -1920,
                     top: 40,
                     right: 0,
@@ -325,7 +293,7 @@ mod tests {
                 1
             },
             |point, flags| {
-                if point.x < 0 && flags == win32_monitor::MONITOR_DEFAULTTONEAREST {
+                if point.x < 0 && flags == MONITOR_DEFAULTTONEAREST {
                     window
                 } else {
                     null_mut()
@@ -333,7 +301,7 @@ mod tests {
             },
             |_, _| panic!("无前台窗口时应使用光标坐标"),
             |_, info| {
-                info.rc_work = RECT {
+                info.rcWork = RECT {
                     left: -1000,
                     top: 0,
                     right: 0,

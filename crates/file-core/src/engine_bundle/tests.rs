@@ -75,7 +75,9 @@ fn resolve_preserves_unowned_part_files() {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
-    let sentinel = directory.path().join("7z.exe.part-12345");
+    let sentinel = directory
+        .path()
+        .join(format!("{}.part-12345", engine_name()));
     std::fs::write(&sentinel, b"user owned temporary file").unwrap();
     let executable = resolve_among(None, Some(directory.path())).unwrap();
     assert_valid_executable(&executable);
@@ -245,7 +247,7 @@ fn resolve_without_embedded_validates_bundled_manifest() {
     );
 }
 
-/// 外部清单声明 Windows 必需文件但文件缺失时，错误须指出缺失成员。
+/// 单文件引擎不依赖 DLL；双组件引擎缺少 DLL 时须指出缺失成员。
 // 覆盖 E-01 / E-02 / E-05
 #[test]
 fn resolve_without_embedded_reports_missing_manifest_member() {
@@ -256,13 +258,16 @@ fn resolve_without_embedded_reports_missing_manifest_member() {
     let executable = b"only main exe";
     std::fs::write(bundled.path().join(engine_name()), executable).unwrap();
     write_external_manifest(bundled.path(), executable, b"missing library");
-    let error = resolve_among(Some(bundled.path()), None).unwrap_err();
-    let message = format!("{error:#}");
-    #[cfg(windows)]
-    assert!(
-        message.contains("7z.dll"),
-        "报错应说明随包清单声明的 7z.dll 缺失：{message}"
-    );
+    let result = resolve_among(Some(bundled.path()), None);
+    if engine_name() == "7zz" {
+        assert_eq!(result.unwrap(), bundled.path().join(engine_name()));
+    } else {
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains("缺少 7z.dll"),
+            "报错应说明随包清单声明的 7z.dll 缺失：{message}"
+        );
+    }
 }
 
 /// 候选均不可用时的最终报错必须包含各候选的原因（哪份引擎、哪个文件、什么问题）。
@@ -289,7 +294,7 @@ fn resolve_reports_per_candidate_reasons_when_all_candidates_invalid() {
         "报错应说明随包候选被拒：{message}"
     );
     assert!(
-        message.contains("7z.exe 的 sha256 与清单不一致"),
+        message.contains(&format!("{} 的 sha256 与清单不一致", engine_name())),
         "报错应给出具体文件与不一致原因：{message}"
     );
     assert!(
@@ -359,8 +364,7 @@ fn resolve_falls_back_to_embedded_when_bundled_dir_hash_mismatches() {
     );
 }
 
-/// Windows 随包目录缺 7z.dll（不完整引擎）时：该候选不可用并回退内嵌，
-/// 而不是整体报错中断、放弃后续候选。
+/// 随包目录缺少必需组件时回退内嵌；单文件引擎移除主程序，双组件引擎移除 DLL。
 // 覆盖 E-02
 #[test]
 fn resolve_falls_back_when_bundled_dir_missing_dll() {
@@ -370,8 +374,13 @@ fn resolve_falls_back_when_bundled_dir_missing_dll() {
         );
         return;
     }
-    let bundled = tempfile::tempdir().unwrap();
-    std::fs::write(bundled.path().join(engine_name()), b"only main exe").unwrap();
+    let bundled = valid_engine_dir();
+    let missing = if engine_name() == "7zz" {
+        engine_name()
+    } else {
+        "7z.dll"
+    };
+    std::fs::remove_file(bundled.path().join(missing)).unwrap();
     let base = tempfile::tempdir().unwrap();
     let path = resolve_among(Some(bundled.path()), Some(base.path())).unwrap();
     assert_ne!(
@@ -429,9 +438,8 @@ fn resolve_without_embedded_reports_incomplete_bundled_dir() {
     write_external_manifest(bundled.path(), b"missing executable", library);
     let error = resolve_among(Some(bundled.path()), None).unwrap_err();
     let message = format!("{error:#}");
-    #[cfg(windows)]
     assert!(
-        message.contains("缺少 7z.exe"),
+        message.contains(&format!("缺少 {}", engine_name())),
         "报错应说明随包引擎缺少清单声明的主程序：{message}"
     );
 }
@@ -486,6 +494,11 @@ fn external_manifest_rejects_incomplete_ambiguous_or_unofficial_releases() {
         check_bad_manifest(&invalid, reason);
     }
     for kind in ["installer", "source"] {
+        for (key, field) in [("name", "名称"), ("url", "URL"), ("sha256", "sha256")] {
+            let mut invalid = original.clone();
+            invalid[kind].as_object_mut().unwrap().remove(key).unwrap();
+            check_bad_manifest(&invalid, &format!("随包引擎清单缺少 {kind} 的 {field}"));
+        }
         for (key, value, reason) in [
             ("name", Value::Null, "名称"),
             ("name", json!("asset.bin"), "名称与版本不匹配"),

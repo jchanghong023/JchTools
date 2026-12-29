@@ -21,7 +21,15 @@ pub(super) struct InstallWait(PathBuf);
 impl InstallWait {
     pub(super) fn begin(dir: &Path, marker: &str) -> io::Result<Self> {
         let path = dir.join(marker);
-        OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?
+            .set_modified(std::time::SystemTime::now())
+            .inspect_err(
+                |error| tracing::warn!(event = "update_wait_refresh_failed", marker, %error),
+            )?;
         Ok(Self(path))
     }
 }
@@ -213,7 +221,7 @@ pub(super) fn launch(
 }
 
 #[cfg(any(windows, test))]
-fn launch_with(
+pub(super) fn launch_with(
     dir: &Path,
     version: &str,
     id: Uuid,

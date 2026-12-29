@@ -662,7 +662,7 @@ pub(super) fn clipboard_command(
 trait ClipboardReceiver {
     fn reload(&mut self) -> Result<(), String>;
     fn status(&self) -> ReceiveStatus;
-    fn log(&self, id: &str) -> Option<jchtools_cross_clipboard::ReceiveLog>;
+    fn log(&self, id: &str) -> Result<Arc<str>, String>;
     fn copy(&self, id: &str) -> Result<(), String>;
 }
 
@@ -675,7 +675,7 @@ impl ClipboardReceiver for Receiver {
         Receiver::status(self)
     }
 
-    fn log(&self, id: &str) -> Option<jchtools_cross_clipboard::ReceiveLog> {
+    fn log(&self, id: &str) -> Result<Arc<str>, String> {
         Receiver::log(self, id)
     }
 
@@ -711,9 +711,21 @@ fn clipboard_command_with<R: ClipboardReceiver>(
     let (verb, id) = action.split_once(':').ok_or("剪贴板请求无效")?;
     match verb {
         "log" => {
-            let mut row = receiver.log(id).ok_or("剪贴板日志已失效")?;
-            row.summary = row.summary.chars().take(400).collect();
-            serde_json::to_string(&row).map_err(|error| error.to_string())
+            // 留出控制帧成功标记、分块标记和换行；偏移量按 UTF-8 字节计。
+            const CHUNK: usize = 4096 - 3;
+            let (id, offset) = match id.rsplit_once('@') {
+                Some((id, offset)) => (id, offset.parse::<usize>().map_err(|_| "日志偏移无效")?),
+                None => (id, 0),
+            };
+            let json = receiver.log(id)?;
+            let tail = json.get(offset..).filter(|s| !s.is_empty()).ok_or("日志偏移无效")?;
+            if tail.len() > CHUNK {
+                Ok(format!("+{}", &tail[..tail.floor_char_boundary(CHUNK)]))
+            } else if offset == 0 {
+                Ok(tail.to_owned())
+            } else {
+                Ok(format!("={tail}"))
+            }
         }
         "copy" => receiver.copy(id).map(|()| String::new()),
         _ => Err("剪贴板操作不受支持".into()),
@@ -1278,18 +1290,27 @@ mod tests {
                     entries: vec!["current:42".into()],
                 }
             }
-            fn log(&self, id: &str) -> Option<ReceiveLog> {
-                (id == "current:42").then(|| ReceiveLog {
+            fn log(&self, id: &str) -> Result<Arc<str>, String> {
+                matches!(id, "current:42" | "batch")
+                    .then(|| {
+                        ReceiveLog {
                     id: id.into(),
                     at: 0,
                     time: String::new(),
                     result: "成功".into(),
                     summary: "文".repeat(401),
-                    details: vec!["原件未生成文本".into()],
+                    details: if id == "batch" {
+                        vec!["未转换：\n\"附件\"".repeat(900), "末项".into()]
+                    } else {
+                        vec!["原件未生成文本".into()]
+                    },
                     size: "200 B".into(),
                     elapsed: String::new(),
                     can_copy: true,
-                })
+                }
+                    })
+                    .ok_or("剪贴板日志已失效")?
+                    .control_json()
             }
             fn copy(&self, id: &str) -> Result<(), String> {
                 if id != "current:42" {
@@ -1331,6 +1352,28 @@ mod tests {
         assert_eq!(log["id"], "current:42");
         assert_eq!(log["details"], serde_json::json!(["原件未生成文本"]));
         assert_eq!(log["summary"], "文".repeat(400));
+        let mut json = String::new();
+        let mut action = "log:batch".to_owned();
+        loop {
+            let frame =
+                clipboard_command_with(&mut inbox, &action, || panic!("接收器已运行")).unwrap();
+            assert!(frame.len() + 2 <= 4096);
+            assert!(!frame.contains('\n'));
+            if let Some(last) = frame.strip_prefix('=') {
+                json.push_str(last);
+                break;
+            }
+            let part = frame.strip_prefix('+').unwrap();
+            assert!(!part.is_empty());
+            json.push_str(part);
+            action = format!("log:batch@{}", json.len());
+        }
+        let batch: ReceiveLog = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            batch.details,
+            ["未转换：\n\"附件\"".repeat(900), "末项".into()]
+        );
+        assert!(batch.can_copy);
         assert!(dispatch(&mut inbox, "log:43")
             .unwrap_err()
             .contains("已失效"));

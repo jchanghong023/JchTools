@@ -82,6 +82,7 @@ struct Member {
 #[derive(Default)]
 struct Health {
     recovery: Option<Cooldown>,
+    probe_timeouts: u32,
     quota: Option<Quota>,
     retry_until: Option<Instant>,
     round: u64,

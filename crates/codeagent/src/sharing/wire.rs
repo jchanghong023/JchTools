@@ -356,8 +356,29 @@ impl RemoteEndpoint {
                 .as_millis(),
         )
         .unwrap_or(0);
-        tracing::debug!(event = "sharing_dispatch_sent", %attempt, remaining_ms = job.remaining_ms, "分派节点任务");
         Some(ToNode::Dispatch(job))
+    }
+
+    fn send_command<S: ConnStream>(
+        &self,
+        session: &mut Protocol<S>,
+        message: ToNode<'_>,
+    ) -> Result<(), Fault> {
+        let ToNode::Dispatch(job) = &message else {
+            return session.send(message);
+        };
+        let attempt = job.attempt;
+        match session.send(&message) {
+            Err(fault @ Fault::TooLarge(_)) => {
+                tracing::warn!(event = "sharing_dispatch_too_large", %attempt, request = %job.request, "分派超过传输上限，仅拒绝当前请求");
+                self.reply(attempt, Err(fault))
+            }
+            Ok(()) => {
+                tracing::debug!(event = "sharing_dispatch_sent", %attempt, remaining_ms = job.remaining_ms, "分派节点任务");
+                Ok(())
+            }
+            Err(fault) => Err(fault),
+        }
     }
 
     fn reply(&self, attempt: Uuid, reply: Reply) -> Result<(), Fault> {
@@ -649,7 +670,7 @@ fn center_session<S: ConnStream>(
                 endpoint.next_command()
             };
             if let Some(message) = message {
-                session.send(message)?;
+                endpoint.send_command(session, message)?;
                 progress = true;
             }
         }

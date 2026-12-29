@@ -619,6 +619,24 @@ fn committed_stream_keeps_model_and_route_errors_distinct_without_done() {
 }
 
 #[test]
+fn center_probe_rejects_non_object_health_without_syncing() {
+    for body in [json!([]), json!("ok"), json!(true), json!(1), Value::Null] {
+        let (result, synced) = test_center_with(
+            &Config::default(),
+            || rusqlite::Connection::open_in_memory().map_err(|e| e.to_string()),
+            |cfg, path| {
+                let (client, mut peer) = MemStream::pair();
+                respond(&mut peer, 200, None, &body).unwrap();
+                query_stream(cfg, path, client, &|| false)
+            },
+            || false,
+        );
+        assert!(result.unwrap_err().contains("中心响应无效"));
+        assert!(synced.is_none());
+    }
+}
+
+#[test]
 fn probe_caches_valid_catalog_even_without_nodes_and_rejects_invalid_health() {
     let root = tempfile::tempdir().unwrap();
     let cfg = Config { selected_model: "retired".into(), ..Config::default() };

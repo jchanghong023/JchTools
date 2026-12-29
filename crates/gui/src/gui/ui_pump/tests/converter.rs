@@ -304,6 +304,43 @@ fn converter_runtime_and_logs_only_refresh_when_needed() {
 }
 
 #[test]
+fn background_converter_rechecks_organizer_plan_without_leaking_errors() {
+    for result in [
+        "CONVERTER_FAIL|组件故障",
+        "CONVERTER_DONE|1|0|0|0|0|0|0|0|0",
+    ] {
+        let (pump, ui) = fixture();
+        ui.set_active_page(PageKey::Organizer);
+        ui.set_has_task(true);
+        ui.set_busy(true);
+        *ui.directory.borrow_mut() = "资料目录".into();
+        {
+            let mut state = pump.state.borrow_mut();
+            state.runtime = RuntimeMode::MarkdownConverter;
+            state.task = Some("整理计划".into());
+        }
+        pump.refresh_runtime(&ui);
+        dispatch(&pump, &ui, Event::MdDone(result.into()));
+        assert!(!ui.get_busy());
+        assert!(ui.error_text.borrow().is_empty());
+        assert!(ui.progress_note.borrow().is_empty());
+        assert!(ui.task_feedback.borrow().contains("转 Markdown"));
+        if result.starts_with("CONVERTER_FAIL") {
+            assert!(ui.convert_log_text.borrow().contains("组件故障"));
+        }
+        assert_eq!(
+            effects(&ui),
+            [Effect::LoadPlan {
+                path: "整理计划".into(),
+                directory: "资料目录".into(),
+                page: None,
+                summary: false,
+            }]
+        );
+    }
+}
+
+#[test]
 fn background_converter_terminal_preserves_current_tools_status_but_saves_result() {
     let (pump, ui) = fixture();
     ui.set_active_page(PageKey::Git);

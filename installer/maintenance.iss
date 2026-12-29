@@ -351,6 +351,15 @@ begin
     Result := Trim(Utf8Decode(Raw));
 end;
 
+// 待处理命令记录是纯 ASCII；不能把带额外空白的未知文件当成同一条记录。
+function ExactCliRecord(const Path, Expected: String): Boolean;
+var
+  Size: Int64;
+begin
+  Result := (Expected <> '') and FileSize64(Path, Size) and (Size = Length(Expected)) and
+    (ReadMarker(Path) = Expected);
+end;
+
 function StoreMarker(const Path, Value, Expected: String): Boolean;
 var
   Temp: String;
@@ -366,7 +375,7 @@ begin
       Result := True;
       Exit;
     end;
-    if (Expected = '') or (ReadMarker(Path) <> Expected) then Exit;
+    if not ExactCliRecord(Path, Expected) then Exit;
     Flags := Flags or 1; // MOVEFILE_REPLACE_EXISTING，只允许替换已核实的旧记录。
   end;
   Temp := GenerateUniqueName(ExtractFileDir(Path), '.tmp');

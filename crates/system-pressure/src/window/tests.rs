@@ -63,6 +63,38 @@ fn restart_keeps_recent_rows_and_drops_expired_rows_on_the_first_sample() {
 }
 
 #[test]
+fn restart_rejects_future_rows_and_ages_loaded_rows_even_if_clock_rolls_back_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pressure.csv");
+    let mut window = Window::new();
+    window.record(Duration::ZERO, &sample(0), &path).unwrap();
+    window
+        .record(Duration::from_secs(2), &sample(900), &path)
+        .unwrap();
+
+    let mut restarted = Window::new();
+    let rows = || std::fs::read_to_string(&path).unwrap();
+    let timestamp = |seconds| {
+        sample(seconds)
+            .at
+            .to_rfc3339_opts(SecondsFormat::Millis, true)
+    };
+    restarted
+        .record(Duration::from_secs(4), &sample(600), &path)
+        .unwrap();
+    assert!(!rows().contains(&timestamp(900)));
+    restarted
+        .record(Duration::from_secs(604), &sample(500), &path)
+        .unwrap();
+    assert!(rows().contains(&timestamp(0)), "载入前后共20分钟仍保留");
+    restarted
+        .record(Duration::from_secs(606), &sample(502), &path)
+        .unwrap();
+    assert!(!rows().contains(&timestamp(0)));
+    assert!(rows().contains(&timestamp(600)));
+}
+
+#[test]
 fn failing_staged_write_does_not_publish_partial_csv() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("pressure.csv");

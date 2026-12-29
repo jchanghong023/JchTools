@@ -49,15 +49,24 @@ enum FakeImage {
     /// 检测输入（整张截图句柄）。
     Canvas,
     /// 瓦片裁剪（携带瓦片索引，检测脚本按索引取结果）。
-    Tile { index: usize },
+    Tile {
+        index: usize,
+    },
     /// 识别裁剪：记录左上 x 与源高，供识别脚本区分记录。
-    Crop { left: f64, height: u32 },
+    Crop {
+        left: f64,
+        height: u32,
+    },
+    Expanded(Quad),
     /// 小裁剪 2× 增强结果。
     Enhanced(Box<FakeImage>),
     /// 密集代码 1.5× 横向拉伸结果。
     Stretched(Box<FakeImage>),
     /// 旋转结果。
-    Rotated { degrees: u16, inner: Box<FakeImage> },
+    Rotated {
+        degrees: u16,
+        inner: Box<FakeImage>,
+    },
 }
 
 /// 检测脚本类型（按调用次序给出结果）。
@@ -80,6 +89,7 @@ struct FakeBackend {
 fn label(image: &FakeImage) -> String {
     match image {
         FakeImage::Canvas => "canvas".to_string(),
+        FakeImage::Expanded(area) => format!("扩展({area:?})"),
         FakeImage::Tile { index } => format!("tile({index})"),
         FakeImage::Crop { left, height } => format!("crop({left},{height})"),
         FakeImage::Enhanced(inner) => format!("enh({})", label(inner)),
@@ -150,6 +160,15 @@ impl FakeBackend {
 
 impl OcrBackend for FakeBackend {
     type Image = FakeImage;
+
+    fn perspective_crop(
+        &self,
+        canvas: &Self::Image,
+        area: &Quad,
+    ) -> Result<Self::Image, PipelineError> {
+        assert_eq!(canvas, &FakeImage::Canvas);
+        Ok(FakeImage::Expanded(*area))
+    }
 
     fn enhance_small_crop(&self, image: &Self::Image) -> Self::Image {
         self.enhanced_calls.set(self.enhanced_calls.get() + 1);
@@ -250,6 +269,136 @@ fn span_texts(spans: &[RecognizedSpan]) -> Vec<String> {
     spans.iter().map(|span| span.text().to_string()).collect()
 }
 
+#[test]
+fn minimum_selected_score_filters_spans_and_layout_together() {
+    let mut records = [
+        crop_record(quad(0.0, 0.0, 20.0, 20.0), 0.99, 20, 20),
+        crop_record(quad(40.0, 0.0, 60.0, 20.0), 0.6, 20, 20),
+    ];
+    let backend = FakeBackend::new()
+        .with_recognize(|_| Ok(vec![("低分".into(), 0.6999), ("保留".into(), 0.7)]));
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).unwrap();
+    let spans = assemble_spans(&records, None).unwrap();
+    assert_eq!(span_texts(&spans), ["保留"]);
+    assert_eq!(crate::layout::build_layout(&spans).text, "保留");
+}
+
+#[test]
+fn punctuation_retry_accepts_only_complete_end_matches_within_tolerance() {
+    for (retry, score, accepted) in [
+        ("· 「正文", 0.88, true),
+        ("正文:;", 0.95, true),
+        ("「正文」", 0.95, false),
+        ("! 正文", 0.95, false),
+        ("A!正文", 0.95, false),
+        ("……正文", 0.95, false),
+        ("——正文", 0.879, false),
+    ] {
+        let mut records = [crop_record(quad(50.0, 5.0, 450.0, 25.0), 0.8, 400, 20)];
+        let backend = FakeBackend::new().with_recognize(move |batch| match batch {
+            [FakeImage::Crop { .. }] => Ok(vec![("正文".into(), 0.9)]),
+            [FakeImage::Expanded(area)] => {
+                assert_eq!(*area, quad(20.0, 5.0, 450.0, 25.0));
+                Ok(vec![(retry.into(), score)])
+            }
+            _ => panic!("重试裁剪不正确"),
+        });
+        recognize_records(&backend, &FakeImage::Canvas, &mut records, None).unwrap();
+        let spans = assemble_spans(&records, None).unwrap();
+        assert_eq!(span_texts(&spans), [if accepted { retry } else { "正文" }]);
+        assert_eq!(
+            spans[0].recognition_score(),
+            if accepted { score } else { 0.9 }
+        );
+        assert_eq!(backend.recognize_batches().len(), 2);
+    }
+}
+
+#[test]
+fn punctuation_retry_extends_left_edge_for_reverse_winding() {
+    let mut records = [crop_record(
+        [(40.0, 0.0), (40.0, 20.0), (90.0, 20.0), (90.0, 0.0)],
+        0.9,
+        50,
+        20,
+    )];
+    let backend = FakeBackend::new().with_recognize(|batch| match batch {
+        [FakeImage::Expanded(area)] => {
+            assert_eq!(
+                *area,
+                [(10.0, 0.0), (10.0, 20.0), (90.0, 20.0), (90.0, 0.0)]
+            );
+            Ok(vec![("「」行".into(), 0.9)])
+        }
+        _ => Ok(vec![("行".into(), 0.9)]),
+    });
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).unwrap();
+    assert_eq!(
+        span_texts(&assemble_spans(&records, None).unwrap()),
+        ["「」行"]
+    );
+}
+
+#[test]
+fn punctuation_batch_cancellation_stops_remaining_lines() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancel);
+    let mut records: Vec<_> = (0..9)
+        .map(|row| {
+            let top = f64::from(row * 40);
+            crop_record(quad(50.0, top, 100.0, top + 20.0), 0.9, 50, 20)
+        })
+        .collect();
+    let backend = FakeBackend::new().with_recognize(move |batch| {
+        if matches!(batch.first(), Some(FakeImage::Expanded(_))) {
+            assert_eq!(batch.len(), RECOGNITION_BATCH_SIZE);
+            signal.store(true, AtomicOrdering::SeqCst);
+        }
+        Ok(batch.iter().map(|_| ("文字".into(), 0.9)).collect())
+    });
+    assert_eq!(
+        recognize_records(&backend, &FakeImage::Canvas, &mut records, Some(&cancel)),
+        Err(PipelineError::Cancelled)
+    );
+    assert_eq!(backend.recognize_batches().len(), 3);
+}
+
+#[test]
+fn punctuation_retry_excludes_occupied_margin_nonleaders_and_wide_boxes() {
+    let mut records = [
+        crop_record(quad(0.0, 0.0, 20.0, 20.0), 0.9, 20, 20),
+        crop_record(quad(90.0, 0.0, 120.0, 20.0), 0.9, 30, 20),
+        crop_record(quad(50.0, 60.0, 451.0, 80.0), 0.9, 401, 20),
+        crop_record(quad(0.0, 100.0, 40.0, 120.0), 0.9, 40, 20),
+        crop_record(quad(50.0, 119.0, 90.0, 139.0), 0.9, 40, 20),
+    ];
+    let backend = FakeBackend::new();
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).unwrap();
+    assert_eq!(backend.recognize_batches().len(), 1);
+}
+
+#[test]
+fn punctuation_recrop_clips_at_canvas_and_enhances_small_text() {
+    let mut records = [crop_record(quad(5.0, 0.0, 45.0, 10.0), 0.9, 40, 10)];
+    let backend = FakeBackend::new().with_recognize(|batch| {
+        let [FakeImage::Enhanced(inner)] = batch else {
+            panic!("小裁剪必须先增强");
+        };
+        match inner.as_ref() {
+            FakeImage::Expanded(area) => {
+                assert_eq!(*area, quad(0.0, 0.0, 45.0, 10.0));
+                Ok(vec![("//行".into(), 0.9)])
+            }
+            _ => Ok(vec![("行".into(), 0.9)]),
+        }
+    });
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).unwrap();
+    assert_eq!(
+        span_texts(&assemble_spans(&records, None).unwrap()),
+        ["//行"]
+    );
+}
+
 // 覆盖 O-24 / O-25：瓦片局部四边形 → 全局映射 → 接缝合并，
 // 且检测按瓦片顺序逐个调用；假图像不能验证原图重裁或透视重采样。
 #[test]
@@ -272,7 +421,7 @@ fn tiles_map_to_global_and_seam_fragments_are_consolidated() {
 
     // 注入与合并框尺寸对应的假裁剪（350×21，源高 ≥ 20 不增强）。
     let mut records = vec![crop_record(*candidates[0].quad(), 0.9, 350, 21)];
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     let spans = assemble_spans(&records, None).expect("组装应成功");
     assert_eq!(span_texts(&spans), vec!["text".to_string()]);
     assert_eq!(backend.enhanced_calls(), 0);
@@ -351,7 +500,7 @@ fn orientation_policy_and_recognition_batch_size() {
             )
         })
         .collect();
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     let spans = assemble_spans(&records, None).expect("组装应成功");
     // 每条记录各取最优方向：竖排 90°、低置信度 180°、高置信度原方向。
     assert_eq!(
@@ -389,7 +538,7 @@ fn dense_code_outline_uses_targeted_horizontal_retry() {
             })
             .collect())
     });
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     let batches = backend.recognize_batches();
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0], vec!["crop(0,20)".to_string()]);
@@ -426,7 +575,7 @@ fn dense_code_retry_does_not_replace_a_longer_initial_result() {
             })
             .collect())
     });
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     assert_eq!(backend.recognize_batches().len(), 2);
     assert_eq!(backend.stretched_calls(), 1);
     let spans = assemble_spans(&records, None).expect("组装应成功");
@@ -454,7 +603,7 @@ fn only_exact_empty_string_is_dropped_before_blank_layout() {
             })
             .collect())
     });
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     let spans = assemble_spans(&records, None).expect("组装应成功");
     assert_eq!(span_texts(&spans), vec![" ".to_string()]);
 }
@@ -465,7 +614,7 @@ fn only_exact_empty_string_is_dropped_before_blank_layout() {
 fn visible_text_keeps_internal_whitespace() {
     let mut records = vec![crop_record(quad(0.0, 0.0, 80.0, 20.0), 0.9, 80, 20)];
     let backend = FakeBackend::new().with_recognize(|_| Ok(vec![("left  right".to_string(), 0.9)]));
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     let spans = assemble_spans(&records, None).expect("组装应成功");
     assert_eq!(span_texts(&spans), vec!["left  right".to_string()]);
 }
@@ -508,7 +657,12 @@ fn cancellation_is_observed_between_recognition_batches() {
         arm.store(true, AtomicOrdering::SeqCst);
         Ok(batch.iter().map(|_| ("text".to_string(), 0.9)).collect())
     });
-    let outcome = recognize_records(&backend, &mut records, Some(cancel.as_ref()));
+    let outcome = recognize_records(
+        &backend,
+        &FakeImage::Canvas,
+        &mut records,
+        Some(cancel.as_ref()),
+    );
     assert_eq!(outcome, Err(PipelineError::Cancelled));
     let batches = backend.recognize_batches();
     assert_eq!(batches.len(), 1);
@@ -521,7 +675,7 @@ fn cancellation_is_observed_between_recognition_batches() {
 fn cancellation_during_final_empty_span_scan_wins_over_empty() {
     let mut records = vec![crop_record(quad(0.0, 0.0, 20.0, 20.0), 0.9, 20, 20)];
     let backend = FakeBackend::new().with_recognize(|_| Ok(vec![(String::new(), 0.9)]));
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     let cancel = Arc::new(AtomicBool::new(false));
     cancel.store(true, AtomicOrdering::SeqCst);
     let outcome = assemble_spans(&records, Some(cancel.as_ref()));
@@ -608,20 +762,20 @@ fn recognize_rejects_output_contract_violations() {
     let mut records = vec![crop_record(quad(0.0, 0.0, 100.0, 20.0), 0.9, 100, 20)];
     let backend = FakeBackend::new().with_recognize(|_| Ok(Vec::new()));
     assert_eq!(
-        recognize_records(&backend, &mut records, None),
+        recognize_records(&backend, &FakeImage::Canvas, &mut records, None),
         Err(PipelineError::PredictorOutput)
     );
     let mut records = vec![crop_record(quad(0.0, 0.0, 100.0, 20.0), 0.9, 100, 20)];
     let backend = FakeBackend::new().with_recognize(|_| Ok(vec![("text".to_string(), f64::NAN)]));
     assert_eq!(
-        recognize_records(&backend, &mut records, None),
+        recognize_records(&backend, &FakeImage::Canvas, &mut records, None),
         Err(PipelineError::PredictorOutput)
     );
     let mut records = vec![crop_record(quad(0.0, 0.0, 100.0, 20.0), 0.9, 100, 20)];
     let backend =
         FakeBackend::new().with_recognize(|_| Err(PipelineError::Backend("rec boom".into())));
     assert_eq!(
-        recognize_records(&backend, &mut records, None),
+        recognize_records(&backend, &FakeImage::Canvas, &mut records, None),
         Err(PipelineError::Backend("rec boom".into()))
     );
 }
@@ -630,7 +784,7 @@ fn recognize_rejects_output_contract_violations() {
 fn small_crop_is_enhanced_before_initial_batch() {
     let mut records = vec![crop_record(quad(0.0, 0.0, 40.0, 10.0), 0.9, 40, 10)];
     let backend = FakeBackend::new();
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     assert_eq!(backend.enhanced_calls(), 1);
     assert_eq!(
         backend.recognize_batches()[0],
@@ -702,7 +856,7 @@ fn dense_retry_replacement_rules() {
                 })
                 .collect())
         });
-        recognize_records(&backend, &mut records, None).expect("识别应成功");
+        recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
         let spans = assemble_spans(&records, None).expect("组装应成功");
         let expected = if replaces {
             retry_text.clone()
@@ -724,7 +878,7 @@ fn assemble_spans_all_empty_without_cancel_is_empty_ok() {
     assert_eq!(assemble_spans::<FakeImage>(&[], None), Ok(Vec::new()));
     let mut records = vec![crop_record(quad(0.0, 0.0, 20.0, 20.0), 0.9, 20, 20)];
     let backend = FakeBackend::new().with_recognize(|_| Ok(vec![(String::new(), 0.9)]));
-    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    recognize_records(&backend, &FakeImage::Canvas, &mut records, None).expect("识别应成功");
     assert_eq!(assemble_spans(&records, None), Ok(Vec::new()));
 }
 
@@ -738,7 +892,12 @@ fn cancel_set_during_only_batch_stops_before_any_retry_stage() {
         Ok(batch.iter().map(|_| ("plain".to_string(), 0.9)).collect())
     });
     // 初批返回后由批次尾检查点观察取消：报 Cancelled 且不再发起后续批次。
-    let outcome = recognize_records(&backend, &mut records, Some(cancel.as_ref()));
+    let outcome = recognize_records(
+        &backend,
+        &FakeImage::Canvas,
+        &mut records,
+        Some(cancel.as_ref()),
+    );
     assert_eq!(outcome, Err(PipelineError::Cancelled));
     assert_eq!(backend.recognize_batches().len(), 1);
 }
@@ -761,7 +920,12 @@ fn cancellation_during_final_rotation_batch_prevents_success() {
             })
             .collect())
     });
-    let outcome = recognize_records(&backend, &mut records, Some(cancel.as_ref()));
+    let outcome = recognize_records(
+        &backend,
+        &FakeImage::Canvas,
+        &mut records,
+        Some(cancel.as_ref()),
+    );
     assert_eq!(outcome, Err(PipelineError::Cancelled));
 }
 

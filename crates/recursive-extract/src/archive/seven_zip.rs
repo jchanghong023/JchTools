@@ -1,6 +1,6 @@
+use super::boundaries::{excluded_destination, DestinationParents, GitBoundaries};
 #[cfg(not(windows))]
 use super::boundaries::{has_hidden_component, inside_git_subtree};
-use super::boundaries::{excluded_destination, DestinationParents, GitBoundaries};
 use super::names::{staged_files, DecodedFileName, Listing};
 use super::observe::{observe_archive, StopExtraction};
 use super::placement::{
@@ -14,7 +14,7 @@ use super::space::{
 use super::staging::Staging;
 use super::volumes::{
     composite_stream, compressed_stream_kind, enqueue_nested_groups, potential_archive_member,
-    VolumeScheme, VolumeSet,
+    VolumeIndex, VolumeScheme, VolumeSet,
 };
 use anyhow::{bail, ensure, Context, Result};
 use jchtools_file_core::{
@@ -82,18 +82,25 @@ impl SevenZip {
 
     #[cfg(test)]
     pub(super) fn extract_one(&self, job: &mut Job, archive_rel: &str, depth: u32) -> Result<bool> {
-        use super::volumes::{volume_set, x10_volume_precheck};
+        use super::volumes::x10_volume_precheck;
         let archive = fsutil::safe_join(&job.root, archive_rel)?;
-        let named = volume_set(&archive)?;
+        let mut index = VolumeIndex::default();
+        let named = index.resolve(&archive, &job.context.control)?;
         if !volume_scope_allowed(job, archive_rel, &named.paths)? {
             return Ok(false);
         }
         x10_volume_precheck(archive_rel, &archive, &named)?;
-        self.extract_prechecked(job, archive_rel, depth, &archive, named)
+        self.extract_prechecked(job, archive_rel, depth, &archive, named, &mut index)
     }
 
     pub(super) fn extract_prechecked(
-        &self, job: &mut Job, archive_rel: &str, depth: u32, archive: &Path, named: VolumeSet,
+        &self,
+        job: &mut Job,
+        archive_rel: &str,
+        depth: u32,
+        archive: &Path,
+        named: VolumeSet,
+        index: &mut VolumeIndex,
     ) -> Result<bool> {
         let control = job.context.control.clone();
         observe_archive("extract_one", &control, |boundary_stage| {
@@ -129,7 +136,7 @@ impl SevenZip {
                     &mut git,
                     &git_subtrees,
                 )?;
-                let volume_renames = plan_volume_renames(
+                let volume_plan = plan_volume_renames(
                     job,
                     &stage.content,
                     base,
@@ -137,13 +144,15 @@ impl SevenZip {
                     &decoded_names,
                     &parents,
                     &mut git,
+                    index,
                 )?;
                 *boundary_stage = "member_output";
                 let mut merge = MergeContext {
                     base,
                     decoded_names,
                     dir_renames,
-                    volume_renames,
+                    volume_plan,
+                    restricted: HashSet::new(),
                     git,
                     parents,
                     #[cfg(not(windows))]
@@ -153,11 +162,11 @@ impl SevenZip {
                     complete: true,
                     stage,
                 };
-                merge_file_members(job, &mut merge, archive_rel)?;
-                create_empty_directories(job, &mut merge, archive_rel)?;
+                merge_file_members(job, &mut merge, archive_rel, index)?;
+                create_empty_directories(job, &mut merge, archive_rel, index)?;
                 job.context.control.check_cancelled()?;
                 *boundary_stage = "nested_queue";
-                enqueue_nested_groups(job, merge.nested_members, depth + 1, &merge.quarantine_origins)
+                enqueue_nested_groups(job, merge.nested_members, depth + 1, &merge.quarantine_origins, &merge.restricted)
                     .context("已落盘的嵌套包登记失败")?;
                 Ok(merge.complete)
             })();
@@ -176,6 +185,9 @@ impl SevenZip {
             if complete {
                 *boundary_stage = "source_delete";
                 delete_successful_source(job, archive_rel, &volumes)?;
+                for volume in &volumes {
+                    index.removed(volume);
+                }
             }
             // 「解压成功」包数由调用方按 complete 口径累加：未完全解开的包要计入失败
             // 并移入「解压失败」（X-06），不得在解压层无条件先记一次成功。
@@ -386,7 +398,8 @@ struct MergeContext<'a> {
     base: &'a Path,
     decoded_names: HashMap<String, DecodedFileName>,
     dir_renames: HashMap<String, String>,
-    volume_renames: HashMap<String, PathBuf>,
+    volume_plan: super::placement::VolumePlan,
+    restricted: HashSet<PathBuf>,
     git: GitBoundaries,
     parents: DestinationParents,
     #[cfg(not(windows))]
@@ -402,12 +415,14 @@ fn merge_file_members(
     job: &mut Job,
     merge: &mut MergeContext<'_>,
     archive_rel: &str,
+    index: &mut VolumeIndex,
 ) -> Result<()> {
     let MergeContext {
         base,
         decoded_names,
         dir_renames,
-        volume_renames,
+        volume_plan,
+        restricted,
         git,
         parents,
         #[cfg(not(windows))]
@@ -437,7 +452,7 @@ fn merge_file_members(
         if let Some(mapped) = mapped_entry_rel(dir_renames, original) {
             destination = base.join(fsutil::safe_relative(&mapped)?);
         }
-        if let Some(target) = volume_renames.get(&relative) {
+        if let Some(target) = volume_plan.renames.get(&relative) {
             destination.clone_from(target);
         }
         let destination_rel = fsutil::relative_string(&job.root, &destination)?;
@@ -482,6 +497,10 @@ fn merge_file_members(
         // 全部成员（含目录）发布后再按实际卷集检查范围：用原始隐藏/系统属性，不修改属性。
         if let Some(name) = final_path.file_name().and_then(|name| name.to_str()) {
             if potential_archive_member(name) {
+                index.published(&final_path);
+                if volume_plan.restricted.contains(&relative) {
+                    restricted.insert(final_path.clone());
+                }
                 let parent = final_path.parent().context("成员缺少父目录")?.to_path_buf();
                 if original.split('/').any(|component| component.eq_ignore_ascii_case(QUARANTINE_DIR_NAME)) {
                     quarantine_origins.insert(parent.clone());
@@ -519,6 +538,7 @@ fn create_empty_directories(
     job: &mut Job,
     merge: &mut MergeContext<'_>,
     archive_rel: &str,
+    index: &mut VolumeIndex,
 ) -> Result<()> {
     let MergeContext {
         base,
@@ -606,6 +626,7 @@ fn create_empty_directories(
             }
             // 文件与空目录共用同一缓存；既有目录也要首次检查链接身份。
             parents.validate(&job.root, &dest)?;
+            index.published(&dest);
             // 容器名也是合法普通成员名：一旦作为正式目录合入，即使为空也不能清理。
             // 暂存容器直属所选根，名称仅含 ASCII；比较沿用 Windows 的大小写语义。
             if stage.remove_container

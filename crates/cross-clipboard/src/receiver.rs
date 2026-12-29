@@ -42,8 +42,29 @@ pub struct ReceiveLog {
     pub can_copy: bool,
 }
 
+impl ReceiveLog {
+    pub fn control_json(&self) -> Result<Arc<str>, String> {
+        let mut preview;
+        let row = if let Some((boundary, _)) = self.summary.char_indices().nth(400) {
+            // 长错误也要能从详情读全，摘要仅供列表预览。
+            preview = self.clone();
+            if !self.can_copy && !self.details.contains(&self.summary) {
+                preview.details.push(self.summary.clone());
+            }
+            preview.summary.truncate(boundary);
+            &preview
+        } else {
+            self
+        };
+        serde_json::to_string(row)
+            .map(Arc::from)
+            .map_err(|error| error.to_string())
+    }
+}
+
 struct Record {
     row: ReceiveLog,
+    encoded: Option<Arc<str>>,
     body: Option<Arc<String>>,
 }
 
@@ -51,6 +72,7 @@ struct View {
     instance: String,
     status: String,
     error: String,
+    configuration_error: Option<String>,
     records: VecDeque<Record>,
     sequence: u64,
     jobs: usize,
@@ -62,6 +84,7 @@ impl Default for View {
             instance: logging::new_operation_id(),
             status: String::new(),
             error: String::new(),
+            configuration_error: None,
             records: VecDeque::new(),
             sequence: 0,
             jobs: 0,
@@ -132,6 +155,7 @@ impl View {
         let elapsed = started.elapsed().as_millis();
         tracing::info!(event = "cross_clipboard_finished", outcome = action, detail_count = details.len(), elapsed_ms = %elapsed, "跨机剪贴板接收结束");
         self.records.push_front(Record {
+            encoded: None,
             row: ReceiveLog {
                 id: format!("{}-{}", self.instance, self.sequence),
                 at: now.timestamp_millis(),
@@ -208,17 +232,18 @@ impl Receiver {
     }
 
     fn start_with<L: Send + 'static>(
-        path: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+        path: impl FnMut() -> Result<PathBuf, String> + Send + 'static,
         register: impl FnOnce(ExitHandler) -> Result<L, String>,
     ) -> Result<Self, String> {
         let (events, queue) = mpsc::channel();
         let view = Arc::new(Mutex::new(View::default()));
         let closed = Arc::new(Mutex::new(false));
-        let mut worker = Loop {
+        let worker = Loop {
             events: events.clone(),
             view: Arc::clone(&view),
             closed: Arc::clone(&closed),
             path: PathBuf::new(),
+            resolve_path: Some(Box::new(path)),
             settings: Settings::default(),
             rejected: None,
             failed_writes: Arc::default(),
@@ -237,24 +262,7 @@ impl Receiver {
             .name("clipboard-receiver".into())
             .spawn(move || {
                 let _lifetime = lifetime;
-                // 迁移可能等待跨进程锁，不在后台命令线程中执行。
-                match path() {
-                    Ok(path) => {
-                        worker.path = path;
-                        worker.run(&queue);
-                    }
-                    Err(error) => {
-                        lock(&worker.view).error.clone_from(&error);
-                        jchtools_foundation::background_runtime::publish(
-                            jchtools_foundation::tool_catalog::CapabilityKey::CrossClipboardReceive,
-                            jchtools_foundation::background_runtime::Status::Failed,
-                            Some("无法恢复接收配置"),
-                        );
-                        while let Ok(Event::Reload(reply)) = queue.recv() {
-                            let _ = reply.send(Err(error.clone()));
-                        }
-                    }
-                }
+                worker.run(&queue);
             })
             .map_err(|error| format!("无法启动剪贴板接收：{error}"))?;
         Ok(Self {
@@ -276,17 +284,25 @@ impl Receiver {
         let view = lock(&self.view);
         ReceiveStatus {
             status: view.status.clone(),
-            error: view.error.clone(),
+            error: view.configuration_error.as_ref().unwrap_or(&view.error).clone(),
             entries: view.records.iter().map(|record| record.row.id.clone()).collect(),
         }
     }
 
-    pub fn log(&self, id: &str) -> Option<ReceiveLog> {
-        lock(&self.view)
+    pub fn log(&self, id: &str) -> Result<Arc<str>, String> {
+        let mut view = lock(&self.view);
+        let record = view
             .records
-            .iter()
+            .iter_mut()
             .find(|record| record.row.id == id)
-            .map(|record| record.row.clone())
+            .ok_or("剪贴板日志已失效")?;
+        // 日志行不可变，续读各帧时不重复序列化整批详情。
+        if let Some(json) = &record.encoded {
+            return Ok(Arc::clone(json));
+        }
+        let json = record.row.control_json()?;
+        record.encoded = Some(Arc::clone(&json));
+        Ok(json)
     }
 
     pub fn copy(&self, id: &str) -> Result<(), String> {
@@ -305,6 +321,7 @@ struct Loop {
     view: Arc<Mutex<View>>,
     closed: Arc<Mutex<bool>>,
     path: PathBuf,
+    resolve_path: Option<Box<dyn FnMut() -> Result<PathBuf, String> + Send>>,
     settings: Settings,
     rejected: Option<String>,
     failed_writes: Arc<FailedWrites>,
@@ -324,7 +341,7 @@ impl Loop {
             (Status::Stopping, None)
         } else if view.jobs > 0 {
             (Status::Working, None)
-        } else if !view.error.is_empty() {
+        } else if view.configuration_error.is_some() || !view.error.is_empty() {
             (Status::Failed, Some("接收检查或交付存在异常"))
         } else if self.settings.repository.is_empty() {
             (Status::Disabled, Some("未配置接收仓库"))
@@ -450,12 +467,14 @@ impl Loop {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.next = Some(Instant::now() + INTERVAL);
-                    if !app_exit::paused()
-                        && self.refresh().is_ok() && !self.reading && !self.settings.paused
-                        && !self.settings.repository.is_empty()
-                    {
-                        self.next = Some(Instant::now() + INTERVAL);
-                        self.check();
+                    if !app_exit::paused() && self.refresh().is_ok() {
+                        if attached.is_none() {
+                            attached = attach(CapabilityKey::CrossClipboardReceive);
+                        }
+                        if !self.reading && !self.settings.paused && !self.settings.repository.is_empty() {
+                            self.next = Some(Instant::now() + INTERVAL);
+                            self.check();
+                        }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -468,55 +487,67 @@ impl Loop {
         self.delivery = None;
     }
 
+    fn load_settings(&mut self) -> Result<Settings, String> {
+        // 目录迁移也可能暂时无法获得跨进程锁，由同一接收循环定时重试。
+        if let Some(resolve) = &mut self.resolve_path {
+            self.path = resolve()?;
+            self.resolve_path = None;
+        }
+        Settings::load(&self.path)
+    }
+
     fn refresh(&mut self) -> Result<(), String> {
         if *lock(&self.closed) {
             return Err("剪贴板接收已停止".into());
         }
-        match Settings::load(&self.path) {
-            Ok(setting)
-                if setting.repository != self.settings.repository
-                    || setting.paused != self.settings.paused
-                    || setting.revision != self.settings.revision =>
-            {
-                self.settings = setting;
-                self.rejected = None;
-                std::mem::take(&mut self.cancel).store(true, Ordering::Release);
-                self.cancel_delivery();
-                self.generation = self.generation.wrapping_add(1);
-                self.reading = false;
-                self.next = if self.settings.repository.is_empty() {
-                    None
-                } else if self.settings.paused {
-                    Some(Instant::now() + INTERVAL)
-                } else {
-                    Some(Instant::now())
-                };
-                let mut view = lock(&self.view);
-                view.error.clear();
-                if !self.settings.paused && !self.settings.repository.is_empty() {
-                    if let Some(oid) = self.interrupted(&self.settings.key()) {
-                        view.interrupted(Instant::now(), oid);
-                        return Ok(());
-                    }
+        let setting = self.load_settings().inspect_err(|error| {
+            tracing::warn!(event = "cross_clipboard_load_failed", path = %self.path.display(),
+                %error, retry_ms = %INTERVAL.as_millis(), "读取接收配置失败，稍后重试");
+            lock(&self.view).configuration_error = Some(error.clone());
+            self.next = Some(Instant::now() + INTERVAL);
+        })?;
+        if lock(&self.view).configuration_error.take().is_some() {
+            tracing::info!(event = "cross_clipboard_load_recovered", path = %self.path.display(),
+                configured = !setting.repository.is_empty(), paused = setting.paused, "读取接收配置已恢复");
+        }
+        if setting.repository != self.settings.repository
+            || setting.paused != self.settings.paused
+            || setting.revision != self.settings.revision
+        {
+            self.settings = setting;
+            self.rejected = None;
+            std::mem::take(&mut self.cancel).store(true, Ordering::Release);
+            self.cancel_delivery();
+            self.generation = self.generation.wrapping_add(1);
+            self.reading = false;
+            self.next = if self.settings.repository.is_empty() {
+                None
+            } else if self.settings.paused {
+                Some(Instant::now() + INTERVAL)
+            } else {
+                Some(Instant::now())
+            };
+            let mut view = lock(&self.view);
+            view.error.clear();
+            if !self.settings.paused && !self.settings.repository.is_empty() {
+                if let Some(oid) = self.interrupted(&self.settings.key()) {
+                    view.interrupted(Instant::now(), oid);
+                    return Ok(());
                 }
-                view.status = if self.settings.repository.is_empty() {
-                    "未配置仓库"
-                } else if self.settings.paused {
-                    "已暂停自动接收"
-                } else {
-                    "等待新内容"
-                }
-                .into();
             }
-            Err(error) => {
-                lock(&self.view).error.clone_from(&error);
-                return Err(error);
+            view.status = if self.settings.repository.is_empty() {
+                "未配置仓库"
+            } else if self.settings.paused {
+                "已暂停自动接收"
+            } else {
+                "等待新内容"
             }
-            Ok(_) => {
-                let mut view = lock(&self.view);
-                if view.status.is_empty() {
-                    view.status = "未配置仓库".into();
-                }
+            .into();
+        } else if self.settings.repository.is_empty() {
+            self.next = None;
+            let mut view = lock(&self.view);
+            if view.status.is_empty() {
+                view.status = "未配置仓库".into();
             }
         }
         Ok(())

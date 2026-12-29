@@ -204,17 +204,6 @@ pub(super) fn run_stream_core<C: ChildProcess, G>(
             match recv.recv_timeout(Duration::from_millis(50)) {
                 Ok(PipeMessage::Line(err, text)) => {
                     last_output = Instant::now();
-                    if !text.is_empty() {
-                        let sink = if err {
-                            &mut stderr_tail
-                        } else {
-                            &mut stdout_tail
-                        };
-                        if sink.len() == 12 {
-                            sink.pop_front();
-                        }
-                        sink.push_back(text.clone());
-                    }
                     line(err, &text).inspect_err(|_| {
                         tracing::error!(
                             event = "subprocess_callback_failed",
@@ -224,6 +213,17 @@ pub(super) fn run_stream_core<C: ChildProcess, G>(
                             "子进程输出处理回调失败"
                         );
                     })?;
+                    if !text.is_empty() {
+                        let sink = if err {
+                            &mut stderr_tail
+                        } else {
+                            &mut stdout_tail
+                        };
+                        if sink.len() == 12 {
+                            sink.pop_front();
+                        }
+                        sink.push_back(text);
+                    }
                 }
                 Ok(PipeMessage::Error(error)) => {
                     tracing::error!(
@@ -252,9 +252,10 @@ pub(super) fn run_stream_core<C: ChildProcess, G>(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        // 管道已断开后子进程仍可能挂死：限时等待，禁止无界 child.wait()。
+        // 断开管道不算新输出，等待退出仍从最后一次输出开始计时。
         let status = wait_child_with_deadline(
             &mut child,
+            last_output,
             idle_timeout,
             Some(&CancelSource::Control(control)),
             None,

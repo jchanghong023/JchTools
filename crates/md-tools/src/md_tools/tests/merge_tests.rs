@@ -71,6 +71,36 @@ fn merge_converts_setext_headings() {
     assert_eq!(text, expected, "Setext 下划线转 ATX 且下划线行不再输出");
 }
 
+#[test]
+fn merge_setext_accepts_trailing_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let merged = super::merge_single(dir.path(), "a.md", "甲\n===\t\r\n乙\n--- \t\n");
+    assert_eq!(merged, "# a.md\n\n## 甲\r\n### 乙\n");
+}
+
+#[test]
+fn merge_closes_tab_separated_list_fence_before_parent_heading() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "- -\t```\n    # code\n    ```\n  # after\n";
+    let merged = super::merge_single(dir.path(), "a.md", body);
+    assert_eq!(
+        merged,
+        "# a.md\n\n- -\t```\n    # code\n    ```\n  ## after\n"
+    );
+}
+
+#[test]
+fn merge_list_fences_use_tab_stops_including_parent_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let body =
+        "> -\t```rs\n>   # code\n>   ```\n# after\n\n- 1.\t~~~\n\t\t# code\n\t\t~~~\n# end\n";
+    let merged = super::merge_single(dir.path(), "a.md", body);
+    assert_eq!(
+        merged,
+        "# a.md\n\n> -\t```rs\n>   # code\n>   ```\n## after\n\n- 1.\t~~~\n\t\t# code\n\t\t~~~\n## end\n"
+    );
+}
+
 // 覆盖 M-05（小数点后的数字不是有序列表标记，后接 Setext 下划线仍须转换）
 #[test]
 fn merge_converts_setext_after_decimal_text() {
@@ -633,6 +663,29 @@ fn merge_directory_input_fails_without_output() {
     assert!(no_temp_files(root).is_empty(), "{:?}", no_temp_files(root));
 }
 
+#[test]
+fn merge_preserves_output_created_after_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("a.md");
+    fs::write(&input, "# 甲\n").unwrap();
+    let output = dir.path().join("merged.md");
+    let result = merge_markdown_with_events(
+        &[manual_entry(input)],
+        &output,
+        false,
+        &Control::default(),
+        &|event| {
+            if matches!(event, crate::md_tools::MdProgress::FileCompleted(..)) {
+                fs::write(&output, "其他任务")?;
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(output).unwrap(), "其他任务");
+    assert!(no_temp_files(dir.path()).is_empty());
+}
+
 // 输出父路径被普通文件占用时明确报错，原文件不动。
 #[test]
 fn merge_output_parent_is_file_fails() {
@@ -660,13 +713,14 @@ fn merge_bare_filename_output_uses_current_directory() {
     let root = dir.path();
     fs::write(root.join("a.md"), "# 甲\n").unwrap();
     let entries = vec![manual_entry(root.join("a.md"))];
-    let output = PathBuf::from("mdtools_bare_out_test.md");
-    let _ = fs::remove_file(&output);
-    let result =
-        merge_markdown_with_events(&entries, &output, false, &Control::default(), &|_| Ok(()));
+    let mut name = root.file_name().unwrap().to_os_string();
+    name.push(".md");
+    let output = PathBuf::from(name);
+    let stats =
+        merge_markdown_with_events(&entries, &output, false, &Control::default(), &|_| Ok(()))
+            .unwrap();
     let content = fs::read_to_string(&output);
-    let _ = fs::remove_file(&output);
-    let stats = result.unwrap();
+    fs::remove_file(&output).unwrap();
     assert_eq!(stats.files, 1);
     assert_eq!(content.unwrap(), "# a.md\n\n## 甲\n");
 }

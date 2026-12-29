@@ -5,7 +5,7 @@ mod runner;
 mod service;
 mod storage;
 
-pub use storage::Observer;
+pub use storage::{validate_environment_names, Observer};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -1,4 +1,4 @@
-use base64::Engine as _;
+use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
@@ -121,19 +121,86 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, Failure> {
     })
 }
 
-fn read_stdin(reader: &mut dyn Read) -> Result<Vec<u8>, Failure> {
+fn check_size(size: u64, limit: u64, source: &'static str) -> Result<(), Failure> {
+    if size <= limit {
+        return Ok(());
+    }
+    tracing::warn!(
+        component = "jchocr",
+        event = "ocr_input_rejected",
+        stage = "input_read",
+        source,
+        bytes = size,
+        limit,
+        reason = "message_budget_exceeded",
+        "图片超过共享协议容量预算"
+    );
+    Err(Failure::new(
+        2,
+        "input",
+        format!("图片超过共享引擎通信上限（{limit} 字节），请压缩图片后重试"),
+    )
+    .at("input_read", "message_budget_exceeded"))
+}
+
+fn read_stdin(reader: impl Read, limit: u64, source: &'static str) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).map_err(|error| {
-        tracing::error!(
-            event = "ocr_stdin_read_failed",
-            stage = "input_read",
-            error_type = ?error.kind(),
-            error_code = error.raw_os_error(),
-            "无法从标准输入读取图片"
-        );
-        Failure::input("无法从标准输入读取图片").at("input_read", "stdin")
-    })?;
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<base64::DecodeError>())
+            {
+                return Failure::input(
+                    "Base64 无效，请传入完整的标准 Base64 文本，不要包含 data: URL 前缀",
+                )
+                .at("input_decode", "invalid_base64");
+            }
+            tracing::error!(
+                event = "ocr_stdin_read_failed",
+                stage = "input_read",
+                error_type = ?error.kind(),
+                error_code = error.raw_os_error(),
+                "无法从标准输入读取图片"
+            );
+            Failure::input("无法从标准输入读取图片").at("input_read", "stdin")
+        })?;
+    check_size(bytes.len() as u64, limit, source)?;
     Ok(bytes)
+}
+
+// 流式去除空白，避免在解码前保留整份 Base64 文本。
+struct Base64Text<'a>(&'a mut dyn Read);
+
+impl Read for Base64Text<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let count = self.0.read(buf)?;
+            if count == 0 {
+                return Ok(0);
+            }
+            let mut kept = 0;
+            for index in 0..count {
+                if !buf[index].is_ascii_whitespace() {
+                    buf[kept] = buf[index];
+                    kept += 1;
+                }
+            }
+            if kept != 0 {
+                return Ok(kept);
+            }
+        }
+    }
+}
+
+fn decode_base64(reader: &mut dyn Read, limit: u64) -> Result<Vec<u8>, Failure> {
+    read_stdin(
+        DecoderReader::new(Base64Text(reader), &STANDARD),
+        limit,
+        "base64",
+    )
 }
 
 pub(super) fn local_bytes(input: Input, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
@@ -160,29 +227,22 @@ pub(super) fn read_input_stream(
 }
 
 pub(super) fn local_bytes_with(input: Input, stdin: &mut dyn Read) -> Result<Vec<u8>, Failure> {
-    local_bytes_from(input, stdin, std::fs::read)
+    local_bytes_from(input, stdin, std::fs::File::open, super::MAX_IMAGE_BYTES)
 }
 
 pub(super) fn local_bytes_from(
     input: Input,
     stdin: &mut dyn Read,
-    read_file: impl FnOnce(PathBuf) -> std::io::Result<Vec<u8>>,
+    open_file: impl FnOnce(PathBuf) -> std::io::Result<std::fs::File>,
+    limit: u64,
 ) -> Result<Vec<u8>, Failure> {
     match input {
         Input::File(path) => {
             let started = std::time::Instant::now();
             let operation_id = jchtools_foundation::logging::new_operation_id();
             tracing::debug!(component = "jchocr", event = "image_file_read_started", %operation_id, "读取本地图片");
-            let result = read_file(path);
-            match &result {
-                Ok(bytes) => {
-                    tracing::debug!(component = "jchocr", event = "image_file_read_completed", %operation_id, bytes = bytes.len(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取完成");
-                }
-                Err(error) => {
-                    tracing::warn!(component = "jchocr", event = "image_file_read_failed", %operation_id, error_type = ?error.kind(), error_code = error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取失败");
-                }
-            }
-            result.map_err(|error| {
+            let file_error = |error: std::io::Error| {
+                tracing::warn!(component = "jchocr", event = "image_file_read_failed", %operation_id, error_type = ?error.kind(), error_code = error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取失败");
                 Failure::input(match error.kind() {
                     std::io::ErrorKind::NotFound => "找不到图片文件，请检查路径和文件名",
                     std::io::ErrorKind::PermissionDenied => {
@@ -191,30 +251,26 @@ pub(super) fn local_bytes_from(
                     _ => "无法读取图片文件，请检查文件是否可访问",
                 })
                 .at("input_read", "local_image")
-            })
-        }
-        Input::Stdin => read_stdin(stdin),
-        Input::Base64(value) => {
-            let mut encoded = if value == "-" {
-                read_stdin(stdin)?
-            } else {
-                value
-                    .into_string()
-                    .map_err(|_| {
-                        Failure::input("Base64 输入必须使用 ASCII 字符")
-                            .at("input_decode", "base64_encoding")
-                    })?
-                    .into_bytes()
             };
-            encoded.retain(|byte| !byte.is_ascii_whitespace());
-            base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|_| {
-                    Failure::input(
-                        "Base64 无效，请传入完整的标准 Base64 文本，不要包含 data: URL 前缀",
-                    )
-                    .at("input_decode", "invalid_base64")
-                })
+            let file = open_file(path).map_err(file_error)?;
+            let size = file.metadata().map_err(file_error)?.len();
+            check_size(size, limit, "file")?;
+            let mut bytes = Vec::with_capacity(usize::try_from(size + 1).unwrap_or_default());
+            file.take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(file_error)?;
+            check_size(bytes.len() as u64, limit, "file")?;
+            tracing::debug!(component = "jchocr", event = "image_file_read_completed", %operation_id, bytes = bytes.len(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取完成");
+            Ok(bytes)
+        }
+        Input::Stdin => read_stdin(stdin, limit, "stdin"),
+        Input::Base64(value) if value == "-" => decode_base64(stdin, limit),
+        Input::Base64(value) => {
+            let text = value.to_str().ok_or_else(|| {
+                Failure::input("Base64 输入必须使用 ASCII 字符")
+                    .at("input_decode", "base64_encoding")
+            })?;
+            decode_base64(&mut text.as_bytes(), limit)
         }
         Input::Url(_) => unreachable!("URL 输入在 Xberg 预检后下载"),
     }

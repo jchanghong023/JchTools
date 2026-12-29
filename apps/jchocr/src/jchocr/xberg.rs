@@ -306,11 +306,10 @@ pub(super) fn recognize_with(
         &operation_id,
     );
     let _entered = span.enter();
-    let payload = json!({
-        "command": "ocr_snapshot",
-        "diagnostic_id": operation_id,
-        "image_base64": base64::engine::general_purpose::STANDARD.encode(bytes)
-    });
+    let mut payload = json!({"command": "ocr_snapshot"});
+    payload["diagnostic_id"] = Value::String(operation_id);
+    payload["image_base64"] =
+        Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
     cancel::check(cancelled, "engine_request")?;
     let response = (deps.request)(&root, payload, Duration::from_secs(600), cancelled);
     cancel::check(cancelled, "engine_request")?;

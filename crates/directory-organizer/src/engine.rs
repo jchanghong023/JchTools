@@ -309,68 +309,47 @@ fn execute_plan(job: &mut Job, protected: Option<&Path>, stage: &mut &'static st
         if actions.is_empty() {
             break;
         }
-        // 一批一个事务（见 APPLY_BATCH）。事务里写库只影响「任务库记录的可见时机」，
-        // 文件改动本身不受事务保护，因此：
-        // - 出错/取消时提交已完成的部分（文件已经删了/移了，丢掉记录只会让计划行
-        //   状态与磁盘不一致，C-11）；SQLite 语句级失败不会中断事务，提交是安全的；
-        // - 崩溃/强杀时最多丢失当前一批（<64 项）的状态与审计行，此时任务不可能从
-        //   「执行中」恢复（C-10 无断点恢复），不存在重复删除的可能。
-        job.db.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let batch = (|| -> Result<()> {
-            // 文件删除在 IO 池并行；空目录交给唯一的实空收尾链路处理和结算。
-            let mut index = 0;
-            while index < actions.len() {
-                // 移动动作不能只按计划行号执行：当一个目标正是另一个移动的
-                // 源时，必须先释放源；交换环则由 execute_planned_moves 临时
-                // 暂存一个源后完成。该预处理只执行一次，之后本页及后续页的
-                // Move 行已经标记 done/failed，跳过即可。
-                if actions[index].kind == ActionKind::Move {
-                    if !moves_executed {
-                        execute_planned_moves(job)?;
-                        moves_executed = true;
+        // 第一条移动前先结算页内前缀。移动按依赖顺序独立分批，后续页不重复执行。
+        let mut remaining = actions.as_slice();
+        while !remaining.is_empty() {
+            if remaining[0].kind == ActionKind::Move {
+                if !moves_executed {
+                    execute_planned_moves(job)?;
+                    moves_executed = true;
+                }
+                remaining = &remaining[1..];
+                continue;
+            }
+            let end = remaining
+                .iter()
+                .position(|a| a.kind == ActionKind::Move)
+                .unwrap_or(remaining.len());
+            let actions = &remaining[..end];
+            remaining = &remaining[end..];
+            apply_batch(job, |job| {
+                // 文件删除在 IO 池并行；空目录交给唯一的实空收尾链路处理和结算。
+                let mut index = 0;
+                while index < actions.len() {
+                    if actions[index].kind == ActionKind::EmptyDirectory
+                        || actions[index].state != "pending"
+                    {
+                        index += 1;
+                        continue;
                     }
-                    index += 1;
-                    continue;
+                    if !is_selected_delete(&actions[index]) {
+                        record_unselected(job, &actions[index])?;
+                        index += 1;
+                        continue;
+                    }
+                    let mut end = index + 1;
+                    while end < actions.len() && is_selected_delete(&actions[end]) {
+                        end += 1;
+                    }
+                    execute_run(job, &pool, &actions[index..end], &mut deleted_identities)?;
+                    index = end;
                 }
-                if actions[index].kind == ActionKind::EmptyDirectory
-                    || actions[index].state != "pending"
-                {
-                    index += 1;
-                    continue;
-                }
-                if !is_selected_delete(&actions[index]) {
-                    record_unselected(job, &actions[index])?;
-                    index += 1;
-                    continue;
-                }
-                let mut end = index + 1;
-                while end < actions.len() && is_selected_delete(&actions[end]) {
-                    end += 1;
-                }
-                execute_run(
-                    job,
-                    &pool,
-                    &actions[index..end],
-                    &mut deleted_identities,
-                )?;
-                index = end;
-            }
-            Ok(())
-        })();
-        match batch {
-            Ok(()) => job.db.conn.execute_batch("COMMIT")?,
-            Err(error) => {
-                // 尽力提交：SQLite 已因致命错误自行回滚时 COMMIT 会失败，此时无需处理。
-                if job.db.conn.execute_batch("COMMIT").is_err() {
-                    tracing::warn!(
-                        event = "task_transaction_cleanup_failed",
-                        stage = "partial_apply_commit",
-                        error_type = "database",
-                        "执行失败后保存已完成事务的尝试失败"
-                    );
-                }
-                return Err(error);
-            }
+                Ok(())
+            })?;
         }
         cursor = actions[actions.len() - 1].id;
     }
@@ -379,6 +358,27 @@ fn execute_plan(job: &mut Job, protected: Option<&Path>, stage: &mut &'static st
     // （例如实际为空的「解压失败」暂存区、归类新建但没落文件的目录）。
     *stage = "empty_cleanup";
     final_empty_cleanup(job, protected)?;
+    Ok(())
+}
+
+/// 文件变更不可回滚，失败或取消时也尽力提交本批已完成的记录（C-11）。
+fn apply_batch(job: &mut Job, step: impl FnOnce(&mut Job) -> Result<()>) -> Result<()> {
+    job.db.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = step(job);
+    let commit = job.db.conn.execute_batch("COMMIT");
+    if let Err(error) = result {
+        if let Err(commit_error) = commit {
+            tracing::warn!(
+                event = "task_transaction_cleanup_failed",
+                stage = "partial_apply_commit",
+                error_type = "database",
+                error = %commit_error,
+                "执行失败后保存已完成事务的尝试失败"
+            );
+        }
+        return Err(error);
+    }
+    commit?;
     Ok(())
 }
 

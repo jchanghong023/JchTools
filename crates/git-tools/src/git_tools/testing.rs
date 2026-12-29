@@ -4,7 +4,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::command::{GitOutput, GitRunner};
-use super::status::RepoInfo;
 use anyhow::Result;
 use jchtools_file_core::control::Control;
 use std::{
@@ -14,6 +13,7 @@ use std::{
 pub(super) enum Resp {
     Out(GitOutput),
     Err(String),
+    Push(String, Box<Entry>),
 }
 
 pub(super) type Entry = (Option<Vec<String>>, Resp);
@@ -27,8 +27,18 @@ pub(super) struct FakeGit {
 
 impl FakeGit {
     pub(super) fn new(entries: Vec<Entry>) -> Self {
+        let mut queue = VecDeque::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                (_, Resp::Push(head, reply)) => {
+                    queue.extend(push_probe(&head));
+                    queue.push_back(*reply);
+                }
+                entry => queue.push_back(entry),
+            }
+        }
         Self {
-            queue: RefCell::new(entries.into()),
+            queue: RefCell::new(queue),
             calls: RefCell::new(Vec::new()),
             hook: RefCell::new(None),
             state: OnceCell::new(),
@@ -107,6 +117,7 @@ impl GitRunner for FakeGit {
         match resp {
             Resp::Out(out) => Ok(out),
             Resp::Err(message) => Err(anyhow::anyhow!(message)),
+            Resp::Push(..) => panic!("推送脚本不能嵌套"),
         }
     }
 }
@@ -144,8 +155,48 @@ pub(super) fn fail(args: &[&str], code: i32, stderr: &str) -> Entry {
     )
 }
 
+pub(super) const URL: &str = "https://upstream.example/repo.git";
+
+pub(super) fn push_probe(head: &str) -> Vec<Entry> {
+    vec![
+        ok(&["symbolic-ref", "HEAD"], "refs/heads/main\n"),
+        ok(&["config", "--get", "branch.main.remote"], "origin\n"),
+        ok(
+            &["config", "--get", "branch.main.merge"],
+            "refs/heads/main\n",
+        ),
+        any_fail(1, "", ""),
+        any_fail(1, "", ""),
+        any_fail(1, "", ""),
+        any_ok("false\n"),
+        ok(&["remote", "get-url", "origin"], URL),
+        ok(&["remote", "get-url", "--push", "--all", "origin"], URL),
+        any_fail(1, "", ""),
+        ok(&["rev-parse", "HEAD"], head),
+    ]
+}
+
+pub(super) fn push_reply(head: &str, reply: Entry) -> Entry {
+    let push = (expect(super::push::PUSH_ARGS), reply.1);
+    (None, Resp::Push(head.into(), Box::new(push)))
+}
+
+pub(super) fn pushed(head: &str) -> Entry {
+    push_reply(
+        head,
+        any_ok("=\trefs/heads/main:refs/heads/main\t[up to date]\n"),
+    )
+}
+
 pub(super) fn rejected_push() -> Entry {
-    any_fail(1, "!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\n", "")
+    push_reply(
+        "a1",
+        any_fail(
+            1,
+            "!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\n",
+            "",
+        ),
+    )
 }
 
 pub(super) fn checked_message(path: &str) -> Entry {
@@ -174,16 +225,6 @@ pub(super) fn truncated_stdout(stdout: &str) -> GitOutput {
     GitOutput {
         stdout_truncated: true,
         ..output(true, Some(0), stdout, "")
-    }
-}
-
-pub(super) fn repo_info(root: &Path) -> RepoInfo {
-    RepoInfo {
-        root: root.to_path_buf(),
-        branch: "main".to_owned(),
-        upstream: "origin/main".to_owned(),
-        upstream_remote: "origin".to_owned(),
-        upstream_branch: "main".to_owned(),
     }
 }
 

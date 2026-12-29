@@ -373,7 +373,7 @@ fn media_dir_name_sanitizes_and_avoids_file_occupancy() {
     let target = temp.path().join("my report_docx.md");
     fn fresh_name(parent: &Path, target: &Path) -> String {
         let mut occupied = OccupiedIndex::default();
-        media_dir_name_reserved(parent, target, &mut occupied, |_| false).unwrap()
+        media_dir_name_reserved(parent, target, &mut occupied).unwrap()
     }
     assert_eq!(
         fresh_name(temp.path(), &target),
@@ -779,6 +779,51 @@ fn scan_cancellation_at_output_planning_does_not_finish_the_plan() {
 }
 
 #[test]
+fn markdown_target_cannot_claim_an_output_ancestor() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input");
+    let output = temp.path().join("output");
+    fs::create_dir_all(input.join("a_pdf.md/sub")).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("a.pdf"), b"a").unwrap();
+    fs::write(input.join("a_pdf.md/sub/b.pdf"), b"b").unwrap();
+    let plan = scan(&options(input, output, false), &supported()).unwrap();
+    assert_eq!(plan.summary.failed, 1);
+    assert_eq!(plan.scan_failures[0].0, Path::new("a.pdf"));
+    assert!(plan.scan_failures[0].1.contains("a_pdf.md"));
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(
+        plan.items[0].target,
+        plan.output_root.join("a_pdf.md/sub/b_pdf.md")
+    );
+}
+
+#[test]
+fn canonical_output_subtree_excludes_only_the_selected_case() {
+    let output = Path::new("input/Results");
+    assert!(path_begins_with(Path::new("input/Results/sub"), output));
+    assert!(!path_begins_with(Path::new("input/results"), output));
+    assert!(!path_begins_with(Path::new("input/results/sub"), output));
+}
+
+#[test]
+fn media_names_share_occupancy_across_case_variants_of_the_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut occupied = OccupiedIndex::default();
+    for (directory, name, expected) in [
+        ("Docs", "a b_pdf.md", "a_b_pdf_media"),
+        ("docs", "a_b_pdf.md", "a_b_pdf_2_media"),
+        ("other", "a_b_pdf.md", "a_b_pdf_media"),
+    ] {
+        let parent = temp.path().join(directory);
+        assert_eq!(
+            media_dir_name_reserved(&parent, &parent.join(name), &mut occupied).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn media_allocation_cannot_claim_a_directory_needed_by_another_input() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("input");
@@ -927,7 +972,11 @@ fn naming_predicates_and_markdown_name() {
         Ordering::Equal
     );
     assert!(!path_equal(Path::new("docs/a"), Path::new("docs/b")));
-    assert!(path_begins_with(Path::new("docs/sub/a"), Path::new("DOCS")));
+    assert!(path_begins_with(Path::new("docs/sub/a"), Path::new("docs")));
+    assert!(!path_begins_with(
+        Path::new("docs/sub/a"),
+        Path::new("DOCS")
+    ));
     assert!(!path_begins_with(Path::new("docs"), Path::new("docs/sub")));
     assert!(path_begins_with(Path::new("docs"), Path::new("")));
     assert!(!OccupiedIndex::default().contains(OsStr::new("x_pdf.md")));
@@ -953,19 +1002,24 @@ fn media_dir_name_edge_stems_and_reservation() {
     fs::create_dir_all(&other).unwrap();
     let mut occupied = OccupiedIndex::default();
     assert_eq!(
-        media_dir_name_reserved(temp.path(), &temp.path().join("report..md"), &mut occupied, |_| false)
+        media_dir_name_reserved(temp.path(), &temp.path().join("report..md"), &mut occupied)
             .unwrap(),
         "report_media",
         "主干尾部点应被去掉"
     );
     assert_eq!(
-        media_dir_name_reserved(&other, &other.join("report..md"), &mut occupied, |_| false).unwrap(),
+        media_dir_name_reserved(&other, &other.join("report..md"), &mut occupied).unwrap(),
+        "report_media",
+        "不同输出位置可使用相同名称"
+    );
+    assert_eq!(
+        media_dir_name_reserved(&other, &other.join("report..md"), &mut occupied).unwrap(),
         "report_2_media",
         "同一批次已分配名称应让路给序号"
     );
     let mut fresh = OccupiedIndex::default();
     assert_eq!(
-        media_dir_name_reserved(temp.path(), &temp.path().join(" .md"), &mut fresh, |_| false).unwrap(),
+        media_dir_name_reserved(temp.path(), &temp.path().join(" .md"), &mut fresh).unwrap(),
         "media_media",
         "空白主干回退 media"
     );

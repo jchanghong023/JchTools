@@ -110,6 +110,41 @@ fn release_selection_compares_all_numeric_segments_and_rejects_other_channels() 
 }
 
 #[test]
+fn only_a_valid_release_rollback_revokes_the_cached_installation() {
+    for release in [APP_VERSION, "0.0.0", "199.0.0"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        cache_fixture(dir, NEXT, PAYLOAD);
+        let check = |body: Result<String, String>| {
+            check_with(
+                dir,
+                &AtomicBool::new(false),
+                |_, _| {},
+                APP_VERSION,
+                |coordinate, _| {
+                    if coordinate != INDEX {
+                        return Err("回退版本尚未同步".into());
+                    }
+                    body.clone().map(Cursor::new)
+                },
+            )
+        };
+        for failed in [Err("离线".into()), Ok("{}".into())] {
+            assert!(check(failed).is_err());
+            assert!(verified(dir, NEXT).is_ok());
+        }
+        let result = check(Ok(index(release, PAYLOAD).to_string()));
+        if release == "199.0.0" {
+            assert_eq!(result.unwrap_err(), "回退版本尚未同步");
+        } else {
+            assert_eq!(result.unwrap(), None);
+        }
+        assert_eq!(ready(dir).unwrap(), None);
+        assert!(verified(dir, NEXT).is_err(), "旧通知不能启动已撤回版本");
+    }
+}
+
+#[test]
 fn failed_ready_index_publish_keeps_previous_update_and_retry_reuses_verified_download() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -441,6 +476,25 @@ fn cnb_override_downloads_verified_package_only_on_cache_miss() {
 }
 
 #[test]
+fn new_install_request_refreshes_a_stale_wait_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let cancel = AtomicBool::new(false);
+    for marker in [super::super::INSTALL_WAIT, super::super::NOTIFICATION_WAIT] {
+        File::create(dir.join(marker))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(ensure_checking(dir, &cancel), Ok(()));
+        let _waiting = super::super::installation::InstallWait::begin(dir, marker).unwrap();
+        assert_eq!(
+            ensure_checking(dir, &cancel),
+            Err(super::super::INSTALL_YIELD.into())
+        );
+    }
+}
+
+#[test]
 fn install_wait_marker_yields_and_body_budget_scales_with_size() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(super::super::INSTALL_WAIT), b"").unwrap();
@@ -580,7 +634,7 @@ fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
         dir: &Path,
         payload: &'static [u8],
         newer: &'static str,
-        direct_ok: bool,
+        direct_ok: Option<bool>,
     ) -> (Result<Option<String>, String>, Vec<bool>) {
         let mut routes = Vec::new();
         let proxy: &mut ProxyFn = &mut || {
@@ -595,7 +649,11 @@ fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
             let via_proxy = download.endpoint().is_some();
             routes.push(via_proxy);
             let body = if download.url().ends_with(".json") {
-                if via_proxy || !direct_ok {
+                if !via_proxy && direct_ok.is_none() {
+                    fs::write(dir.join(super::super::INSTALL_WAIT), b"").unwrap();
+                    return Err("直连被中断".into());
+                }
+                if via_proxy || direct_ok == Some(false) {
                     Body::builder().reader(Broken)
                 } else {
                     Body::builder().data(index(newer, payload).to_string())
@@ -620,15 +678,19 @@ fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let newer = "201.0.0";
-    let (result, routes) = run(dir, PAYLOAD, newer, true);
+    let (result, routes) = run(dir, PAYLOAD, newer, Some(true));
     assert_eq!(result.unwrap().as_deref(), Some(newer));
     assert_eq!(routes, [true, false, false], "清单直连重试后从局域网下载");
     assert_eq!(ready(dir).unwrap().as_deref(), Some(newer));
 
     let clean = tempfile::tempdir().unwrap();
-    let (result, routes) = run(clean.path(), PAYLOAD, newer, false);
+    let (result, routes) = run(clean.path(), PAYLOAD, newer, Some(false));
     let error = result.unwrap_err();
     assert!(error.contains("读取正式版清单失败"), "{error}");
     assert!(error.contains("直连重试失败"), "{error}");
     assert_eq!(routes, [true, false]);
+
+    let (result, routes) = run(clean.path(), PAYLOAD, newer, None);
+    assert_eq!(routes, [true, false]);
+    assert_eq!(result.unwrap_err(), super::super::INSTALL_YIELD);
 }

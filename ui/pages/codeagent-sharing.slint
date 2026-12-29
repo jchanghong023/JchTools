@@ -50,6 +50,7 @@ export global CodeAgentSharing {
     in-out property <string> account-filter;
     in-out property <string> account-draft;
     in-out property <string> account-mode;
+    out property <bool> can-choose-import: account-mode == "preview" && !accounts-busy;
     in-out property <string> account-summary;
     in-out property <string> account-merge;
     in-out property <string> account-replace;

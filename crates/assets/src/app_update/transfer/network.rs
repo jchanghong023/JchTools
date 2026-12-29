@@ -83,6 +83,7 @@ pub(super) fn receive<T>(
             }
         };
         match result {
+            Err(error) if error == super::super::INSTALL_YIELD => return Err(error),
             Err(error) if transport_error && ensure().is_ok() && download.fallback_once() => {
                 tracing::warn!(event = "update_proxy_body_retry", request_id, route, attempt,
                     decision = "direct", reason = %logging::safe_error(&error));

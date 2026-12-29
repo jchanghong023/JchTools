@@ -70,7 +70,7 @@ struct Entry {
 
 pub(crate) struct Window {
     entries: VecDeque<Entry>,
-    prior: Option<Vec<(DateTime<Utc>, String)>>,
+    prior: Option<Vec<(Duration, String)>>,
 }
 
 impl Window {
@@ -99,11 +99,9 @@ impl Window {
             self.entries.pop_front();
         }
         if self.prior.is_none() {
-            self.prior = Some(read_csv(path)?);
-        }
-        if let Some(prior) = &mut self.prior {
-            let earliest = sample.at - chrono::TimeDelta::minutes(20);
-            prior.retain(|(timestamp, _)| *timestamp >= earliest);
+            self.prior = Some(read_csv(path, sample.at, elapsed)?);
+        } else if let Some(prior) = &mut self.prior {
+            prior.retain(|(expires, _)| elapsed <= *expires);
         }
         write_csv(path, |writer| {
             writer.write_all(HEADER.as_bytes())?;
@@ -119,7 +117,11 @@ impl Window {
     }
 }
 
-fn read_csv(path: &Path) -> io::Result<Vec<(DateTime<Utc>, String)>> {
+fn read_csv(
+    path: &Path,
+    now: DateTime<Utc>,
+    elapsed: Duration,
+) -> io::Result<Vec<(Duration, String)>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -132,14 +134,22 @@ fn read_csv(path: &Path) -> io::Result<Vec<(DateTime<Utc>, String)>> {
     if header != HEADER.trim_end() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "现有文件不是系统压力 CSV"));
     }
-    lines.map(|line| {
+    let mut prior = Vec::new();
+    for line in lines {
         let line = line?;
         let timestamp = line
             .split_once(',')
             .and_then(|(value, _)| DateTime::parse_from_rfc3339(value).ok())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "现有 CSV 的采样时间无效"))?;
-        Ok((timestamp.to_utc(), line))
-    }).collect()
+        // 只在载入时计算一次年龄，排除回拨后的未来记录；之后只看单调时钟。
+        let Ok(age) = (now - timestamp.to_utc()).to_std() else {
+            continue;
+        };
+        if let Some(remaining) = RETENTION.checked_sub(age) {
+            prior.push((elapsed + remaining, line));
+        }
+    }
+    Ok(prior)
 }
 
 fn write_csv(path: &Path, write_csv: impl FnOnce(&mut BufWriter<&mut File>) -> io::Result<()>) -> io::Result<()> {

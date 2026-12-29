@@ -869,23 +869,18 @@ pub fn normalize_proxy(value: &str) -> Option<String> {
         Some((user, host)) => (Some(user), host),
         None => (None, authority),
     };
-    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
+    let (host, port) = crate::system_proxy::split_host_port(host_port)?;
+    if port == Some(0) {
         return None;
     }
-    let (host, port) = if let Some(inside) = host_port.strip_prefix('[') {
-        let (host, after) = inside.split_once(']')?;
-        let port = if after.is_empty() {
-            None
-        } else {
-            Some(after.strip_prefix(':')?.parse::<u16>().ok()?)
-        };
-        (host, port)
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((host, port)) if !host.contains(':') => (host, Some(port.parse::<u16>().ok()?)),
-            _ => (host_port, None),
-        }
-    };
+    // 方括号只包围 IPv6；裸多冒号地址必须整体有效，不能把末段猜成端口。
+    if host_port.starts_with('[') || host.contains(':') {
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+    } else if host.contains(['[', ']', '\\'])
+        || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         return None;
@@ -1692,6 +1687,15 @@ mod tests {
             "http://[::1",
             "http://[::1]x",
             "http://[::1]:port",
+            "[proxy]:8080",
+            "[127.0.0.1]:8080",
+            "proxy]:8080",
+            "host:8080:9090",
+            "http://2001:db8:::1",
+            "http://[::1]:65536",
+            "http://[::1]:+80",
+            "proxy:+80",
+            "proxy:0",
             "http://:8080",
             "http://h ost:8080",
             "http://",

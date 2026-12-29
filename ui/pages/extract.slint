@@ -136,11 +136,11 @@ export component ExtractPage inherits VerticalLayout {
         VerticalLayout { padding: Design.space-md; spacing: Design.space-sm;
             VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
                 Label {
-                    text: "本次解压失败与未处理事项（共 " + root.fail-total + " 项）";
+                    text: "本次解压失败与未处理事项" + (root.fail-ready ? "（共 " + root.fail-total + " 项）" : "");
                     typography: TextRole.section;
                 }
                 Muted {
-                    text: !root.fail-ready ? "尚无本次解压结果；开始任务后会自动显示失败明细。"
+                    text: !root.fail-ready ? "尚未取得本次解压明细。"
                         : root.fail-total == 0 ? "本次任务没有失败或未处理事项。"
                         : "每项对应一个包或分卷集；包括未处理或中止的事项，切换工具不清空。";
                 }

@@ -12,6 +12,33 @@ use std::{
 };
 
 #[test]
+fn startup_path_failure_can_recover_in_the_same_worker() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let mut first = true;
+    let mut handler = None;
+    let receiver = Receiver::start_with(
+        move || {
+            if std::mem::take(&mut first) {
+                Err("配置目录暂不可用".into())
+            } else {
+                Ok(path.clone())
+            }
+        },
+        |exit| {
+            handler = Some(exit);
+            Ok(())
+        },
+    )
+    .unwrap();
+    wait_until(|| receiver.status().error == "配置目录暂不可用");
+    receiver.reload().unwrap();
+    assert!(receiver.status().error.is_empty());
+    assert_eq!(receiver.status().status, "未配置仓库");
+    handler.unwrap().handle(Phase::Stop).unwrap();
+}
+
+#[test]
 fn receiver_shutdown_disables_clipboard_and_stops_the_worker() {
     struct Lifetime(mpsc::Sender<()>);
     impl Drop for Lifetime {
@@ -30,10 +57,13 @@ fn receiver_shutdown_disables_clipboard_and_stops_the_worker() {
     .unwrap();
     let (released, stopped) = mpsc::channel();
     let mut handler = None;
-    let receiver = Receiver::start_with(move || Ok(path), |exit| {
+    let receiver = Receiver::start_with(
+        move || Ok(path.clone()),
+        |exit| {
         handler = Some(exit);
         Ok(Lifetime(released))
-    })
+    },
+    )
     .unwrap();
     let exit = handler.unwrap();
 
@@ -142,6 +172,7 @@ fn loop_with(path: PathBuf, view: Arc<Mutex<View>>) -> (Loop, mpsc::Sender<Event
             view,
             closed: Arc::new(Mutex::new(false)),
             path,
+            resolve_path: None,
             settings: Settings::default(),
             rejected: None,
             failed_writes: Arc::default(),
@@ -264,9 +295,10 @@ fn receiver_status_log_and_copy_use_recorded_bodies() {
     let good = format!("{instance}-1");
     assert_eq!(status.entries, [failed.clone(), good.clone()]);
     assert!(status.error.contains("失败正文不可复制"));
-    assert_eq!(receiver.log(&good).unwrap().summary, "可复制正文");
-    assert!(receiver.log(&good).unwrap().can_copy);
-    assert!(receiver.log("old-instance-1").is_none());
+    let row: ReceiveLog = serde_json::from_str(&receiver.log(&good).unwrap()).unwrap();
+    assert_eq!(row.summary, "可复制正文");
+    assert!(row.can_copy);
+    assert!(receiver.log("old-instance-1").is_err());
 
     crate::script_clipboard(vec![crate::ClipboardScript::Written]);
     receiver.copy(&good).unwrap();
@@ -357,6 +389,47 @@ fn deliver_writes_and_records_progress_only_for_the_current_repository() {
     for key in [settings.key(), another.key()] {
         assert_eq!(saved.received.get(&key).map(String::as_str), Some("oid-7"));
     }
+}
+
+#[test]
+fn configuration_save_waits_for_readable_progress_before_merging_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut edit = Settings {
+        repository: "repo".into(),
+        ..Settings::default()
+    };
+    let mut latest = edit.clone();
+    latest.revision = 7;
+    latest.received.insert(latest.key(), "received".into());
+    latest.pending.insert(latest.key(), "pending".into());
+    latest.save(&path).unwrap();
+    edit.paused = true;
+
+    // 禁止读取但允许替换，旧实现会把界面中的过期进度写回磁盘。
+    let guard = OpenOptions::new()
+        .read(true)
+        .share_mode(0x6) // FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        .open(&path)
+        .unwrap();
+    let error = edit.save_configuration(&path).unwrap_err();
+    assert!(
+        error.contains("无法读取剪贴板配置") && error.contains("重试"),
+        "{error}"
+    );
+    drop(guard);
+    let unchanged = Settings::load(&path).unwrap();
+    assert!(!unchanged.paused);
+    assert_eq!(unchanged.revision, 7);
+    assert_eq!(unchanged.received, latest.received);
+    assert_eq!(unchanged.pending, latest.pending);
+
+    edit.save_configuration(&path).unwrap();
+    let merged = Settings::load(&path).unwrap();
+    assert!(merged.paused);
+    assert_eq!(merged.revision, 8);
+    assert_eq!(merged.received, latest.received);
+    assert_eq!(merged.pending, latest.pending);
 }
 
 fn deny_progress_replacement(path: &Path) -> File {
@@ -675,6 +748,42 @@ fn refresh_warns_to_resend_after_interrupted_clipboard_write() {
 }
 
 #[test]
+fn startup_read_failure_retries_and_recovers_without_a_configuration_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cross.json");
+    let view = Arc::new(Mutex::new(View::default()));
+    let (mut lp, _) = loop_with(path.clone(), view.clone());
+    std::fs::create_dir(&path).unwrap();
+    assert!(lp.refresh().is_err());
+    assert!(lp.next.is_some());
+    assert!(lock(&view)
+        .configuration_error
+        .as_deref()
+        .unwrap()
+        .contains("无法读取剪贴板配置"));
+    std::fs::remove_dir(&path).unwrap();
+    lp.refresh().unwrap();
+    assert!(lp.next.is_none());
+    assert!(lock(&view).configuration_error.is_none());
+    assert!(lock(&view).error.is_empty());
+
+    let paused = Settings {
+        repository: "repo".into(),
+        paused: true,
+        ..Settings::default()
+    };
+    paused.save(&path).unwrap();
+    lp.refresh().unwrap();
+    lock(&view).error = "交付失败".into();
+    std::fs::write(&path, b"broken").unwrap();
+    assert!(lp.refresh().is_err());
+    paused.save(&path).unwrap();
+    lp.refresh().unwrap();
+    assert_eq!(lock(&view).error, "交付失败");
+    assert!(lp.next.is_some());
+}
+
+#[test]
 fn refresh_adopts_repository_changes_and_reports_load_errors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cross.json");
@@ -721,7 +830,11 @@ fn refresh_adopts_repository_changes_and_reports_load_errors() {
     let generation = lp.generation;
     let _ = lp.refresh();
     assert_eq!(lp.generation, generation);
-    assert!(lock(&view).error.contains("剪贴板配置无效"));
+    assert!(lock(&view)
+        .configuration_error
+        .as_deref()
+        .unwrap()
+        .contains("剪贴板配置无效"));
 
     *lock(&lp.closed) = true;
     Settings {

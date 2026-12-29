@@ -33,6 +33,47 @@ static void system_error(const char *message)
     fprintf(stderr, "jchsend：%s（系统错误 %d）\n", message, errno);
 }
 
+/* 文件大小只用于预分配；多留一个字节，恰好达到上限时仍能区分 EOF 和超限。 */
+static uint8_t *read_contents(int fd, off_t hint, unsigned *size)
+{
+    unsigned capacity = hint > 0 && hint <= VFT_LIMIT ? (unsigned)hint + 1 : 4096;
+    uint8_t *file = malloc(capacity);
+    if (!file) {
+        error("内存不足，无法读取文件");
+        return NULL;
+    }
+    unsigned used = 0;
+    for (;;) {
+        ssize_t n = read(fd, file + used, capacity - used);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            system_error("读取文件失败");
+            break;
+        }
+        if (n == 0) {
+            *size = used;
+            return file;
+        }
+        used += (unsigned)n;
+        if (used > VFT_LIMIT) {
+            error("文件不得超过 100,000,000 字节");
+            break;
+        }
+        if (used == capacity) {
+            capacity = capacity > VFT_LIMIT / 2 ? VFT_LIMIT + 1 : capacity * 2;
+            uint8_t *grown = realloc(file, capacity);
+            if (!grown) {
+                error("内存不足，无法读取文件");
+                break;
+            }
+            file = grown;
+        }
+    }
+    free(file);
+    return NULL;
+}
+
 /* 先验证并读入普通文件；O_NONBLOCK 避免误传 FIFO 时卡在打开文件。 */
 static uint8_t *read_file(const char *path, unsigned *size)
 {
@@ -52,31 +93,8 @@ static uint8_t *read_file(const char *path, unsigned *size)
         system_error("无法读取文件信息");
     } else if (!S_ISREG(metadata.st_mode)) {
         error("仅支持普通文件");
-    } else if (metadata.st_size > VFT_LIMIT) {
-        error("文件不得超过 100,000,000 字节");
     } else {
-        *size = (unsigned)metadata.st_size;
-        file = malloc(*size ? *size : 1);
-        if (!file) {
-            error("内存不足，无法读取文件");
-        } else {
-            unsigned offset = 0;
-            while (offset < *size) {
-                ssize_t n = read(fd, file + offset, *size - offset);
-                if (n < 0 && errno == EINTR)
-                    continue;
-                if (n <= 0) {
-                    if (n < 0)
-                        system_error("读取文件失败");
-                    else
-                        error("未能读到完整文件");
-                    free(file);
-                    file = NULL;
-                    break;
-                }
-                offset += (unsigned)n;
-            }
-        }
+        file = read_contents(fd, metadata.st_size, size);
     }
     close(fd);
     return file;

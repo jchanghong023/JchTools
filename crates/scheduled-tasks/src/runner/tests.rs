@@ -535,6 +535,21 @@ mod simulated {
     }
 
     #[test]
+    fn stopped_claim_never_spawns_the_command() {
+        let root = TestStateRoot::new();
+        let start = claimed(&root, None);
+        let id = start.task.id;
+        crate::stop_run(id, start.run_id).unwrap();
+        spawn_next(ChildState {
+            exit: Cell::new(Some(0)),
+            ..ChildState::default()
+        });
+        assert!(execute_with::<FakeChild>(start, &AtomicBool::new(false)).is_none());
+        assert_eq!(CHILDREN.with_borrow_mut(|queue| queue.drain(..).count()), 1);
+        assert_eq!(crate::history(id).unwrap()[0].status, "已停止");
+    }
+
+    #[test]
     fn execution_waits_for_descendants_then_persists_exit_and_final_output() {
         let root = TestStateRoot::new();
         let start = claimed(&root, None);
@@ -544,7 +559,9 @@ mod simulated {
             descendants: Cell::new(1),
             ..ChildState::default()
         });
-        let mut execution = Execution::<FakeChild>::scheduled(start).ok().unwrap();
+        let mut execution = Execution::<FakeChild>::scheduled(start, &AtomicBool::new(false))
+            .ok()
+            .unwrap();
         assert_eq!(execution.poll(false), None, "主进程退出时仍等待整个 Job");
         state.descendants.set(0);
         let result = execution.poll(false).unwrap();
@@ -575,7 +592,7 @@ mod simulated {
                 descendants: Cell::new(1),
                 ..ChildState::default()
             });
-            let mut execution = Execution::<FakeChild>::scheduled(start).ok().unwrap();
+            let mut execution = Execution::<FakeChild>::scheduled(start, &AtomicBool::new(false)).ok().unwrap();
             execution.history.last_flush -= Duration::from_secs(1);
             assert_eq!(execution.poll(false), None);
             match action {
@@ -796,7 +813,7 @@ mod simulated {
         let db = storage::open().unwrap();
         let child = spawn_next(ChildState::default());
         let diagnostics = crate::trace_fixture::events(|| {
-            let mut execution = Execution::<FakeChild>::scheduled(start).ok().unwrap();
+            let mut execution = Execution::<FakeChild>::scheduled(start, &AtomicBool::new(false)).ok().unwrap();
             for invalid in [true, false, true] {
                 db.execute(
                     "UPDATE tasks SET stop=?1 WHERE id=?2",

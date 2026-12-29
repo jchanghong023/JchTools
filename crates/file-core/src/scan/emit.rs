@@ -17,7 +17,6 @@ pub(super) fn scan_emit(
     enqueue: bool,
     parent: &str,
     depth: i64,
-    count: &mut u64,
 ) -> Result<()> {
     struct Frame<'a> {
         parent: &'a str,
@@ -47,10 +46,6 @@ pub(super) fn scan_emit(
             continue;
         };
         frame.next += 1;
-        *count += 1;
-        if (*count).is_multiple_of(2048) {
-            job.db.conn.execute_batch("COMMIT; BEGIN IMMEDIATE;")?;
-        }
         job.context.control.checkpoint()?;
         let rel = if frame.parent.is_empty() {
             child.name.clone()
@@ -93,11 +88,7 @@ pub(super) fn scan_emit(
                     if rules::archive_entry_key(&child.name)
                         .is_some_and(|key| entry_groups.insert(key))
                     {
-                        // 同一卷族只入队一次；入队失败计错，但不重新处理另一个歧义入口。
-                        if let Err(error) = enqueue_archive(job, &job.root.join(&rel), 0) {
-                            job.summary.errors += 1;
-                            job.log("扫描", &rel, "", "跳过", &format!("{error:#}"), 0)?;
-                        }
+                        enqueue_scanned_archive(job, &rel)?;
                     }
                 }
             }
@@ -105,6 +96,19 @@ pub(super) fn scan_emit(
     }
     Ok(())
 }
+
+/// 单个源包无法读取时照常计错跳过；队列写库失败则整次扫描回滚。
+fn enqueue_scanned_archive(job: &mut Job, rel: &str) -> Result<()> {
+    if let Err(error) = enqueue_archive(job, &job.root.join(rel), 0) {
+        if error.is::<rusqlite::Error>() {
+            return Err(error);
+        }
+        job.summary.errors += 1;
+        job.log("扫描", rel, "", "跳过", &format!("{error:#}"), 0)?;
+    }
+    Ok(())
+}
+
 /// X-10：part rar 缺首卷组与数字尾卷缺入口组的入队——按「残缺但可归组的卷集
 /// 计一包」把每组首个卷作为代表入队，解压阶段按缺入口整组失败并隔离（X-06），
 /// 不把余卷静默漏掉。代表选择与确认清点（[`rules::part_rar_missing_first_groups`] /
@@ -136,11 +140,7 @@ fn enqueue_missing_entry_groups(job: &mut Job, parent: &str, children: &[ScanChi
         } else {
             format!("{parent}/{}", child.name)
         };
-        // 与 archive_name 入队同口径：入队失败计错误并跳过，不中断整个扫描。
-        if let Err(error) = enqueue_archive(job, &job.root.join(&rel), 0) {
-            job.summary.errors += 1;
-            job.log("扫描", &rel, "", "跳过", &format!("{error:#}"), 0)?;
-        }
+        enqueue_scanned_archive(job, &rel)?;
     }
     Ok(())
 }
@@ -168,10 +168,10 @@ fn enqueue_old_style_tail_groups(
             continue;
         };
         // 与确认清点及实际卷集识别一致：语法只折叠 ASCII，主干按 Windows 序数比较。
-        if siblings.contains(&fsutil::fold_rel(&format!(
-            "{}.{}",
-            tail.stem, tail.main_ext
-        ))) || !seen.insert((fsutil::fold_rel(tail.stem), tail.main_ext))
+        if tail
+            .main_name()
+            .is_some_and(|name| siblings.contains(&fsutil::fold_rel(&name)))
+            || !seen.insert((fsutil::fold_rel(tail.stem), tail.main_ext))
         {
             continue;
         }
@@ -180,11 +180,7 @@ fn enqueue_old_style_tail_groups(
         } else {
             format!("{parent}/{}", child.name)
         };
-        // 与 archive_name 入队同口径：入队失败计错误并跳过，不中断整个扫描。
-        if let Err(error) = enqueue_archive(job, &job.root.join(&rel), 0) {
-            job.summary.errors += 1;
-            job.log("扫描", &rel, "", "跳过", &format!("{error:#}"), 0)?;
-        }
+        enqueue_scanned_archive(job, &rel)?;
     }
     Ok(())
 }

@@ -69,6 +69,8 @@ pub(super) struct UiPump {
     pub(super) convert_log_dirty: Cell<bool>,
     /// 失败列表当前页的上次自动刷新时间：运行中低频节流刷新（U-10，见 refresh_fail_list）。
     fail_refreshed: Cell<Instant>,
+    /// 只有最新查询已返回（含读取失败）才允许轮询，手动翻页仍可递增代际。
+    fail_completed_gen: Cell<u64>,
 }
 
 /// 300 行可选中文本的整段重排开销显著：运行中日志合批到 2Hz，避免连续重排挤占输入处理。
@@ -167,6 +169,7 @@ impl UiPump {
             log_dirty: Cell::new(false),
             convert_log_dirty: Cell::new(false),
             fail_refreshed: Cell::new(now.checked_sub(FAIL_REFRESH_MIN).unwrap_or(now)),
+            fail_completed_gen: Cell::new(0),
         }
     }
     fn next_maintenance(
@@ -210,10 +213,20 @@ impl UiPump {
         }
     }
 
+    fn drain_batch(&self, ui: &impl PumpView) -> bool {
+        let terminal = self.drain(ui);
+        // 转换页不可见时保留脏标记，返回后按最新的环形缓冲一次补齐。
+        if self.convert_log_dirty.get() && ui.get_active_page() == PageKey::MarkdownConverter {
+            self.convert_log_dirty.set(false);
+            ui.set_convert_log_text(log_panel_text(&self.state.borrow().convert_logs).into());
+        }
+        terminal
+    }
+
     /// 一次刷新：排空事件 → 日志上屏 → 失败列表 → 实时指标。
     fn run_with_clock(&self, ui: &impl PumpView, now: impl Fn() -> Instant) {
         let closing = self.state.borrow().close_after;
-        let terminal = self.drain(ui);
+        let terminal = self.drain_batch(ui);
         // 所有工具终态及初始化/保存收尾共用空闲补查边界；仍忙时保留意图。
         let refresh_readiness = !closing && !ui.stopping() && {
             let state = self.state.borrow();
@@ -236,12 +249,6 @@ impl UiPump {
                 self.log_dirty.set(false);
                 ui.set_log_text(log_panel_text(&self.state.borrow().logs).into());
             }
-        }
-        // 转换日志同口径（S1-03）：面板只在转 Markdown 页实例化，离开页面时整段
-        // 重建纯属浪费；置脏后在页面可见的下一次刷新按环形缓冲补齐。
-        if self.convert_log_dirty.get() && ui.get_active_page() == PageKey::MarkdownConverter {
-            self.convert_log_dirty.set(false);
-            ui.set_convert_log_text(log_panel_text(&self.state.borrow().convert_logs).into());
         }
         self.apply_fail_messages(ui);
         self.apply_snap_messages(ui);
@@ -449,7 +456,7 @@ impl UiPump {
     pub(super) fn associate_extract_task(&self, ui: &impl PumpView, path: PathBuf) -> bool {
         {
             let mut state = self.state.borrow_mut();
-            if state.extract_task.as_ref() == Some(&path) && ui.get_fail_ready() {
+            if state.extract_task.as_ref() == Some(&path) {
                 return false;
             }
             state.extract_task = Some(path);
@@ -458,7 +465,7 @@ impl UiPump {
             state.fail_page_starts = vec![0];
             state.fail_gen += 1;
         }
-        ui.set_fail_ready(true);
+        ui.set_fail_ready(false);
         ui.set_fail_rows(Rc::new(VecModel::from(Vec::<FailRow>::new())).into());
         ui.set_fail_total(0);
         ui.set_fail_prev_enabled(false);
@@ -499,6 +506,7 @@ impl UiPump {
                     if !accepted {
                         continue;
                     }
+                    self.fail_completed_gen.set(fail.generation);
                     if let Some(error) = fail.error {
                         // 分页故障仅属于失败明细，不覆盖当前任务的错误或终态。
                         ui.set_fail_page_label(format!("失败明细读取失败：{error}").into());
@@ -529,6 +537,9 @@ impl UiPump {
                         })
                         .collect::<Vec<_>>();
                     ui.set_fail_rows(Rc::new(VecModel::from(rows)).into());
+                    if !ui.get_fail_ready() {
+                        ui.set_fail_ready(true);
+                    }
                     // 总数为显示用途，超出 i32 的极端值饱和显示即可。
                     ui.set_fail_total(i32::try_from(fail.total).unwrap_or(i32::MAX));
                     ui.set_fail_prev_enabled(fail.page > 0);
@@ -546,19 +557,22 @@ impl UiPump {
         if ui.get_active_page() != PageKey::Extract || ui.get_panel() != 2 {
             return;
         }
-        let (extracting, has_task, page) = {
+        let (can_refresh, page) = {
             let s = self.state.borrow();
-            (ui.get_busy() && s.runtime == RuntimeMode::Extract, s.extract_task.is_some(), s.fail_requested_page)
+            if s.extract_task.is_none() {
+                return;
+            }
+            let can_refresh = ui.get_busy()
+                && s.runtime == RuntimeMode::Extract
+                && s.fail_gen == self.fail_completed_gen.get();
+            (can_refresh, s.fail_requested_page)
         };
-        if !has_task {
-            return;
-        }
         if ui.get_fail_page_label() == "进入失败列表后加载…" {
             ui.set_fail_page_label("加载中…".into());
             ui.request_fail_page(&self.state, page);
             return;
         }
-        if !extracting {
+        if !can_refresh {
             return;
         }
         let now = now();
@@ -780,7 +794,7 @@ impl UiPump {
         if !success || partial || fast {
             let mut state = self.state.borrow_mut();
             push_event_log(&mut state.convert_logs, detail);
-            ui.set_convert_log_text(log_panel_text(&state.convert_logs).into());
+            self.convert_log_dirty.set(true);
         }
     }
 
@@ -898,7 +912,7 @@ impl UiPump {
             state.convert_current.clear();
             state.convert_counts.file_deadline = None;
             push_event_log(&mut state.convert_logs, detail);
-            ui.set_convert_log_text(log_panel_text(&state.convert_logs).into());
+            self.convert_log_dirty.set(true);
         } else if let Some(rest) = text.strip_prefix("CONVERTER_FILE_FINISHED|") {
             self.apply_converter_file_finished(ui, rest);
         } else {

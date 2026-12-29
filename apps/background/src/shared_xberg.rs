@@ -172,7 +172,7 @@ impl<S: FnMut(&Path, Value, Duration, &AtomicBool) -> Result<Value, String>> Sha
             target: "perf", parent: &task_parent, "screenshot_shared_request", command
         );
         value["command"] = json!(command);
-        value["diagnostic_id"] = json!(diagnostic_id);
+        value["diagnostic_id"] = Value::String(diagnostic_id);
         let started = std::time::Instant::now();
         tracing::debug!(
             event = "ocr_request_started",
@@ -242,7 +242,10 @@ impl<S: FnMut(&Path, Value, Duration, &AtomicBool) -> Result<Value, String>> Sha
     ) -> Result<Option<String>, ClientError> {
         let payload = {
             jchtools_foundation::perf_span!("screenshot_ocr_request_encode");
-            json!({"image_base64":base64::engine::general_purpose::STANDARD.encode(png)})
+            let mut payload = json!({});
+            payload["image_base64"] =
+                Value::String(base64::engine::general_purpose::STANDARD.encode(png));
+            payload
         };
         let response = self.request("ocr_snapshot", payload, cancel)?;
         parse_recognize_response(&response)

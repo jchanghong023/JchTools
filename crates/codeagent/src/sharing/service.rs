@@ -227,6 +227,7 @@ struct Roles<N: Network> {
     local_retry: Option<Instant>,
     node_status: Arc<Mutex<NodeStatus>>,
     center_status: String,
+    role_pending: bool,
     draining: Vec<JoinHandle<()>>,
 }
 impl<N: Network> Roles<N> {
@@ -331,9 +332,14 @@ impl<N: Network> Roles<N> {
         c: &rusqlite::Connection,
         target: Option<(&'static str, u16)>,
     ) -> Result<(), String> {
-        if self.center.is_some() == target.is_some() {
+        if !self.role_pending
+            && self.center.is_some() == target.is_some()
+            && (target.is_some() || self.center_status.is_empty())
+        {
             return Ok(());
         }
+        // 先释放已失效的角色。读取配置或目录失败时，即使监听已撤销也要继续协调。
+        self.role_pending = true;
         self.detach();
         self.rt.node.catalog(Arc::default());
         self.retire_center();
@@ -351,6 +357,9 @@ impl<N: Network> Roles<N> {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
         self.share();
+        self.role_pending = false;
+        tracing::info!(event = "sharing_address_updated", has_address = target.is_some(),
+            listening = self.center.is_some(), node_status = %self.node_status().text(), "中心地址复查完成");
         Ok(())
     }
 
@@ -359,11 +368,12 @@ impl<N: Network> Roles<N> {
         c: &rusqlite::Connection,
         target: Option<(&'static str, u16)>,
     ) -> bool {
-        if (target.is_none() || self.center_status.is_empty())
-            && self.center.is_some() != target.is_some()
-        {
+        // 同一地址上的监听失败不自动重试，地址丢失后旧失败状态不再有效。
+        let changed = target.is_some() != (self.center.is_some() || !self.center_status.is_empty());
+        if self.role_pending || changed {
             if let Err(reason) = self.recheck(c, target) {
-                tracing::warn!(event="sharing_address_check_failed", %reason, "中心角色更新失败");
+                tracing::warn!(event="sharing_address_check_failed", %reason, has_address = target.is_some(),
+                    "中心角色更新失败，下次地址检查时重试");
             }
             return true;
         }
@@ -569,6 +579,7 @@ fn run(
         local_retry: None,
         node_status: Arc::default(),
         center_status: String::new(),
+        role_pending: false,
         draining: Vec::new(),
     };
     if stop.load(Ordering::Acquire) || roles.rt.node.intake.stopping() {
@@ -792,6 +803,7 @@ fn recheck_relinquishes_center_role_without_listener() {
         local_retry: None,
         node_status: Arc::default(),
         center_status: "正在监听 127.0.0.1:8317".into(),
+        role_pending: false,
         draining: Vec::new(),
     };
     // 已是中心时复查同一目标直接返回，不重新绑定监听。
@@ -863,6 +875,7 @@ fn local_share_waits_for_retry_after_ip_conflict() {
         local_retry: None,
         node_status: Arc::default(),
         center_status: String::new(),
+        role_pending: false,
         draining: Vec::new(),
     };
     let generation = Uuid::new_v4();
@@ -921,6 +934,7 @@ fn cs01_unexpected_center_worker_exit_is_reported() {
         local_retry: None,
         node_status: Arc::default(),
         center_status: String::new(),
+        role_pending: false,
         draining: Vec::new(),
     };
     roles.tick();

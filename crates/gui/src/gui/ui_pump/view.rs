@@ -220,6 +220,7 @@ pump_properties! {
     git_branch: (SharedString) _ set_git_branch;
     git_current: (SharedString) _ set_git_current;
     git_done: (i32) _ set_git_done;
+    git_repo: (SharedString) get_git_repo _;
     git_retry: (i32) _ set_git_retry;
     git_retry_wait: (i32) _ set_git_retry_wait;
     git_stage: (SharedString) _ set_git_stage;
@@ -229,6 +230,7 @@ pump_properties! {
     has_task: (bool) get_has_task set_has_task;
     log_expanded: (bool) get_log_expanded _;
     log_text: (SharedString) _ set_log_text;
+    md_input_dir: (SharedString) get_md_input_dir _;
     md_subpage: (i32) _ set_md_subpage;
     metrics: (SharedString) get_metrics set_metrics;
     notice_text: (SharedString) get_notice_text set_notice_text;

@@ -70,6 +70,27 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
         assert_eq!(fs::read(root.path().join("sub")).unwrap(), b"existing file");
     }
 
+// X-06/X-10：即使卷号不重叠，也不能与既有或本轮刚隔离的卷拼成一组。
+#[test]
+fn quarantine_skips_occupied_families_across_moves() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let dir = root.join(QUARANTINE_DIR_NAME);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("pack.7z.003"), b"old").unwrap();
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    let mut index = VolumeIndex::default();
+    for (folder, number, suffix) in [("a", 1, "001"), ("b", 2, "002")] {
+        fs::create_dir(root.join(folder)).unwrap();
+        let rel = format!("{folder}/pack.7z.{suffix}");
+        fs::write(root.join(&rel), suffix.as_bytes()).unwrap();
+        quarantine(&mut job, &rel, "测试：缺卷", &mut index).unwrap();
+        let target = dir.join(format!("pack ({number}).7z.{suffix}"));
+        assert_eq!(fs::read(target).unwrap(), suffix.as_bytes());
+    }
+    assert_eq!(fs::read(dir.join("pack.7z.003")).unwrap(), b"old");
+}
+
 // 覆盖 X-06/X-08：取消后不得开始隔离移动，源包及每个分卷留在原位。
 #[test]
     #[rustfmt::skip]
@@ -82,7 +103,7 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
         }
         let mut job = review_job(&root, &temp.path().join("state"), 0);
         job.context.control.cancel();
-        let error = quarantine(&mut job, "pack.7z.001", "测试：损坏分卷").unwrap_err();
+        let error = quarantine(&mut job, "pack.7z.001", "测试：损坏分卷", &mut VolumeIndex::default()).unwrap_err();
         assert!(error.to_string().contains("取消"));
         assert_eq!(job.summary.archives_quarantined, 0);
         assert!(!root.join(QUARANTINE_DIR_NAME).exists());
@@ -204,7 +225,12 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
         let ext = format!(".part{}.rar", "1".repeat(245));
         fs::write(root.path().join(format!("a{ext}")), b"occupier").unwrap();
         assert!(
-            quarantine_targets(root.path(), &[("a".to_string(), ext)]).is_err(),
+            quarantine_targets(
+                root.path(),
+                &[("a".to_string(), ext)],
+                &mut VolumeIndex::default(),
+                &Control::default(),
+            ).is_err(),
             "不能完整保留后缀时必须安全失败"
         );
     }
@@ -271,7 +297,12 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
         ];
         let old = dir.path().join(format!("{stem}.part1.rar"));
         fs::write(&old, b"old user archive").unwrap();
-        let targets = quarantine_targets(dir.path(), &names).unwrap().unwrap();
+        let targets = quarantine_targets(
+            dir.path(),
+            &names,
+            &mut VolumeIndex::default(),
+            &Control::default(),
+        ).unwrap().unwrap();
         let one = targets[0].file_name().unwrap().to_str().unwrap();
         let two = targets[1].file_name().unwrap().to_str().unwrap();
         assert!(one.ends_with(".part1.rar"));
@@ -306,8 +337,9 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
             &HashMap::new(),
             &DestinationParents::default(),
             &mut GitBoundaries::default(),
+            &mut VolumeIndex::default(),
         )
-        .unwrap();
+        .unwrap().renames;
         let first = targets
             .get(&one)
             .unwrap()

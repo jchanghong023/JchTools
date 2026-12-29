@@ -8,7 +8,7 @@ use std::{
 
 use jchtools_file_core::control::Control;
 
-use super::command::{output_text, summarize, GitRunner, ProcessGit};
+use super::command::{output_text, summarize, GitRunner, Probe, ProcessGit};
 
 #[cfg(test)]
 mod tests;
@@ -117,14 +117,14 @@ fn process_change_inner(
         }
         if !added {
             match add_stage(git, root, change, ctx, &mut add_attempt) {
-                StageStep::Added | StageStep::Committed => added = true,
+                StageStep::Done => added = true,
                 StageStep::Retry => continue,
                 StageStep::Cancelled => return StepOutcome::Cancelled,
                 StageStep::Fatal(text) => return StepOutcome::Fatal(text),
             }
         }
         match commit_stage(git, root, &message, &commit_paths, ctx, &mut commit_attempt) {
-            StageStep::Committed | StageStep::Added => {}
+            StageStep::Done => {}
             StageStep::Retry => continue,
             StageStep::Cancelled => return StepOutcome::Cancelled,
             StageStep::Fatal(text) => return StepOutcome::Fatal(text),
@@ -158,14 +158,14 @@ fn process_change_inner(
         if ctx.control.is_cancelled() {
             return StepOutcome::Cancelled;
         }
-        let pending = Pending {
+        let mut pending = Pending {
             head, remote: remote.to_owned(), branch: upstream_branch.to_owned(),
             path: display.clone(), conflict: None,
         };
         if let Err(error) = pending.save(git, root) {
             return StepOutcome::Fatal(format!("{error:#}；提交已在本地完成，未推送"));
         }
-        let outcome = push_with_retry(git, root, remote, upstream_branch, ctx, &mut 0);
+        let outcome = push_with_retry(git, root, &mut pending, ctx, &mut 0);
         if matches!(outcome, StepOutcome::Done) {
             (ctx.log)(&format!("push 成功：{display}"));
         }
@@ -173,11 +173,10 @@ fn process_change_inner(
     }
 }
 
-/// add/commit 单阶段的执行去向：Added/Committed 表示阶段完成可进入下一步，
+/// add/commit 单阶段的执行去向：Done 表示阶段完成可进入下一步，
 /// Retry 表示可重试失败（已按 G-09 进入退避等待），Cancelled/Fatal 终止任务。
 enum StageStep {
-    Added,
-    Committed,
+    Done,
     Retry,
     Cancelled,
     Fatal(String),
@@ -196,8 +195,7 @@ pub(super) fn commit_args<'a>(message: &'a str, paths: &'a [String]) -> Vec<&'a 
 }
 
 /// G-03/G-04/G-06：add 阶段——结构预检与写入索引；用户已预暂存的删除核实
-/// 后跳过 add 直接提交。返回 [`StageStep::Added`] 即等价原 added=true
-/// （add 成功或删除已完全暂存两种情况）。
+/// 后跳过 add 直接提交。两种情况都以 [`StageStep::Done`] 进入提交阶段。
 fn add_stage(
     git: &dyn GitRunner,
     root: &Path,
@@ -228,7 +226,7 @@ fn add_stage(
         return StageStep::Cancelled;
     }
     match git.run_reported(root, &args, None, "git add", ctx.log) {
-        Ok(out) if out.success => StageStep::Added,
+        Ok(out) if out.success => StageStep::Done,
         Ok(out) => {
             if ctx.control.is_cancelled() {
                 return StageStep::Cancelled;
@@ -247,7 +245,7 @@ fn add_stage(
                     reason = "deletion_already_staged",
                     "删除已完全暂存，跳过 add"
                 );
-                return StageStep::Added;
+                return StageStep::Done;
             }
             if !ctx.wait_retry(attempt) {
                 return StageStep::Cancelled;
@@ -340,7 +338,7 @@ fn commit_stage(
             return StageStep::Retry;
         }
     }
-    StageStep::Committed
+    StageStep::Done
 }
 
 /// F12/G-12/G-16：统计 HEAD 与本地已知 upstream 引用的提交差集，返回
@@ -489,7 +487,14 @@ fn run_task(
     shared.set_state("检查仓库");
     shared.set_stage("扫描");
     status("正在验证仓库（分支、upstream 与仓库状态）");
-    let info = match inspect_with(git, repo) {
+    let probe = Probe(git, control);
+    let stopped = || {
+        shared.set_state("已停止");
+        shared.set_stage("已停止");
+        String::from("任务已停止：尚未开始处理文件")
+    };
+    let info = match inspect_with(&probe, repo) {
+        _ if control.is_cancelled() => return stopped(),
         Ok(info) => info,
         Err(error) => {
             tracing::error!(
@@ -522,17 +527,26 @@ fn run_task(
         stage = "push_target_preflight",
         "开始验证 Git 推送目标策略"
     );
-    if let Err(error) = push_target_preflight(git, repo, &info) {
-        tracing::error!(
-            event = "git_preflight_failed",
-            stage = "push_target",
-            error_type = "target_policy",
-            "Git 推送目标预检失败"
-        );
-        let text = format!("{error:#}");
-        shared.set_failed();
-        return format!("无法开始：{text}");
-    }
+    let push_url = match push_target_preflight(
+        &probe,
+        repo,
+        &info.branch,
+        &info.upstream_remote,
+        &info.upstream_branch,
+    ) {
+        _ if control.is_cancelled() => return stopped(),
+        Ok(url) => url,
+        Err(error) => {
+            tracing::error!(
+                event = "git_preflight_failed",
+                stage = "push_target",
+                error_type = "target_policy",
+                "Git 推送目标预检失败"
+            );
+            shared.set_failed();
+            return format!("无法开始：{error:#}");
+        }
+    };
     tracing::debug!(
         event = "git_stage_completed",
         stage = "push_target_preflight",
@@ -544,6 +558,8 @@ fn run_task(
     // 中间态处理（G-06/G-11）；任务级公共上下文在此构造，供中间态续接与
     // 后续逐文件处理复用。
     let ctx = Ctx {
+        branch: &info.branch,
+        push_url: &push_url,
         control,
         shared,
         log,
@@ -554,11 +570,12 @@ fn run_task(
         stage = "middle_state",
         "开始检查 Git 仓库中间态"
     );
-    match middle_state_with(git, repo) {
+    match middle_state_with(&probe, repo) {
+        _ if control.is_cancelled() => return stopped(),
         Ok(MiddleState::Clean) => {}
         Ok(MiddleState::Merge { unresolved }) => {
             if unresolved.is_empty() {
-                let pending = match confirm_merge_ownership(git, &info, control) {
+                let pending = match confirm_merge_ownership(&probe, &info, control) {
                     Ok(pending) => pending,
                     Err(_) if control.is_cancelled() => {
                         shared.set_state("已停止");
@@ -572,7 +589,7 @@ fn run_task(
                 };
                 shared.set_current(&pending.path);
                 shared.total.store(1, Ordering::Relaxed);
-                if let Some(text) = resume_resolved_merge(git, repo, &info, &ctx) {
+                if let Some(text) = resume_resolved_merge(git, repo, pending, &ctx) {
                     return text;
                 }
                 shared.done.store(1, Ordering::Relaxed);
@@ -626,7 +643,7 @@ fn run_task(
     // 扫描（G-12）
     shared.set_stage("扫描");
     status("正在扫描未提交变更（以 git 状态为准）");
-    let scan = status_changes_with(git, &info.root);
+    let scan = status_changes_with(&probe, &info.root);
     if control.is_cancelled() {
         shared.set_state("已停止");
         return "任务已停止：尚未开始处理文件".into();
@@ -645,7 +662,7 @@ fn run_task(
             return format!("扫描失败：{text}");
         }
     };
-    let sync = ahead_behind(git, repo);
+    let sync = ahead_behind(&probe, repo);
     if control.is_cancelled() {
         shared.set_state("已停止");
         return "任务已停止：未开始处理新的文件".into();
@@ -661,12 +678,12 @@ fn run_task(
     let mut done = shared.done.load(Ordering::Relaxed);
     let mut total = changes.len() as u64 + done;
     if ahead != 0 {
-        let pending = match recover_pending(git, &info, &ctx, ahead) {
-            Ok(pending) => pending,
-            Err(_) if control.is_cancelled() => {
+        let mut pending = match recover_pending(&probe, &info, &ctx, ahead) {
+            _ if control.is_cancelled() => {
                 shared.set_state("已停止");
                 return "任务已停止：未开始处理新的文件".into();
             }
+            Ok(pending) => pending,
             Err(error) => {
                 shared.set_failed();
                 return format!("{error:#}");
@@ -676,7 +693,7 @@ fn run_task(
         shared.total.store(total, Ordering::Relaxed);
         shared.set_current(&pending.path);
         status(&format!("正在补推已核验的文件：{}", pending.path));
-        match push_with_retry(git, repo, &info.upstream_remote, &info.upstream_branch, &ctx, &mut 0) {
+        match push_with_retry(git, repo, &mut pending, &ctx, &mut 0) {
             StepOutcome::Done => {
                 done += 1;
                 shared.done.store(done, Ordering::Relaxed);
@@ -804,7 +821,7 @@ fn confirm_merge_ownership(git: &dyn GitRunner, info: &RepoInfo, control: &Contr
 fn resume_resolved_merge(
     git: &dyn GitRunner,
     repo: &Path,
-    info: &RepoInfo,
+    mut pending: Pending,
     ctx: &Ctx<'_>,
 ) -> Option<String> {
     // F13/G-15：完成合并提交也是一条会改仓库状态的 git 命令，启动前检查
@@ -841,7 +858,7 @@ fn resume_resolved_merge(
         ctx.shared.set_state("已停止");
         return Some("任务已停止：合并提交已在本地完成，尚未启动推送".into());
     }
-    if let Err(error) = refresh_pending_head(git, repo, ctx.control) {
+    if let Err(error) = refresh_pending_head(git, repo, ctx.control, &mut pending) {
         if ctx.control.is_cancelled() {
             ctx.shared.set_state("已停止");
             return Some("任务已停止：合并提交已在本地完成，尚未启动推送".into());
@@ -849,14 +866,7 @@ fn resume_resolved_merge(
         ctx.shared.set_failed();
         return Some(format!("无法保存已合并的待推送状态：{error:#}"));
     }
-    match push_with_retry(
-        git,
-        repo,
-        &info.upstream_remote,
-        &info.upstream_branch,
-        ctx,
-        &mut 0,
-    ) {
+    match push_with_retry(git, repo, &mut pending, ctx, &mut 0) {
         StepOutcome::Done => {
             (ctx.log)("合并提交已 push 成功；继续扫描剩余变更");
         }

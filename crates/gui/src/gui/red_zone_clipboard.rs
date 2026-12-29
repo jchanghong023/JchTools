@@ -64,6 +64,7 @@ fn status_view(
         startable: matches!(status.phase, Phase::Stopped),
         stoppable,
         read_failed: false,
+        awaiting_start: false,
     };
     let rows = status
         .records
@@ -90,8 +91,19 @@ fn status_view(
     (view, Some(rows))
 }
 
-fn apply_status(ui: &AppWindow, result: Result<Status, String>) {
-    let (view, rows) = status_view(result);
+fn apply_status(ui: &AppWindow, result: Result<Status, String>, command: Option<Action>) {
+    let (mut view, rows) = status_view(result);
+    if !ui.get_red_clipboard_command_error().is_empty() {
+        let start = command.map_or_else(
+            || ui.get_red_clipboard_view().awaiting_start,
+            |action| matches!(action, Action::Start),
+        );
+        if (start && view.active) || (!start && view.startable) {
+            ui.set_red_clipboard_command_error("".into());
+        } else {
+            view.awaiting_start = start;
+        }
+    }
     ui.set_red_clipboard_view(view);
     if let Some(rows) = rows {
         if ui
@@ -123,7 +135,7 @@ fn refresh(
         let result = state.current(revision).then(|| request(Action::Status));
         delivery.post(move |ui| {
             if let Some(result) = state.finish(revision, || observing(ui, &observer), result) {
-                apply_status(ui, result);
+                apply_status(ui, result, None);
             }
         });
     });
@@ -206,7 +218,7 @@ fn send_command(
                 if let Some(error) = error {
                     ui.set_red_clipboard_command_error(error.into());
                 }
-                apply_status(ui, status);
+                apply_status(ui, status, Some(command.action));
                 refresh(ui, &state, &follow_up, request);
             }
         });
@@ -453,6 +465,7 @@ mod tests {
             (Action::Status, Ok(listening())),
             (Action::Stop, Err("等待超时".into())),
             (Action::Status, Ok(listening())),
+            (Action::Status, Ok(Status::default())),
         ]);
         let (ui, runtime, state, _timer) = controller(request.clone());
         present(&runtime, &ui);
@@ -472,7 +485,7 @@ mod tests {
 
         refresh(&ui, &state, &runtime, request.clone());
         ui.invoke_red_clipboard_stop();
-        refresh(&ui, &state, &runtime, request);
+        refresh(&ui, &state, &runtime, request.clone());
         assert!(!ui.get_red_clipboard_operation().is_empty());
         present(&runtime, &ui);
         assert!(ui.get_red_clipboard_view().active);
@@ -487,6 +500,35 @@ mod tests {
         present(&runtime, &ui);
         let view = ui.get_red_clipboard_view();
         assert!(view.active && !view.read_failed);
+        assert!(!ui.get_red_clipboard_command_error().is_empty());
+        refresh(&ui, &state, &runtime, request);
+        present(&runtime, &ui);
+        assert!(ui.get_red_clipboard_view().startable);
+        assert!(ui.get_red_clipboard_command_error().is_empty());
+    }
+
+    #[test]
+    fn failed_start_warning_survives_read_failure_until_listening() {
+        let request = response([
+            (Action::Status, Ok(Status::default())),
+            (Action::Start, Err("等待超时".into())),
+            (Action::Status, Err("读取失败".into())),
+            (Action::Status, Ok(Status::default())),
+            (Action::Status, Ok(listening())),
+        ]);
+        let (ui, runtime, state, _timer) = controller(request.clone());
+        present(&runtime, &ui);
+        ui.invoke_red_clipboard_start();
+        present(&runtime, &ui);
+        present(&runtime, &ui);
+        assert!(!ui.get_red_clipboard_command_error().is_empty());
+        refresh(&ui, &state, &runtime, request.clone());
+        present(&runtime, &ui);
+        assert!(!ui.get_red_clipboard_command_error().is_empty());
+        refresh(&ui, &state, &runtime, request);
+        present(&runtime, &ui);
+        assert!(ui.get_red_clipboard_view().active);
+        assert!(ui.get_red_clipboard_command_error().is_empty());
     }
 
     #[test]

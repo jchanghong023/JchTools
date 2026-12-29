@@ -277,7 +277,7 @@ fn execute_with<P: Process>(start: Start, shutdown: &AtomicBool) -> Option<Compl
     let completion = if shutdown.load(Ordering::Relaxed) {
         Completion::unstarted(&start, "已停止")
     } else {
-        match Execution::<P>::scheduled(start) {
+        match Execution::<P>::scheduled(start, shutdown) {
             Ok(mut execution) => loop {
                 if let Some(outcome) = execution.poll(shutdown.load(Ordering::Relaxed)) {
                     break execution.finish(outcome);
@@ -457,6 +457,7 @@ fn stop_process(
 }
 
 struct Execution<P> {
+    db: storage::PollDb,
     child: P,
     request_id: String,
     task_id: i64,
@@ -469,7 +470,7 @@ struct Execution<P> {
 }
 
 impl<P: Process> Execution<P> {
-    fn scheduled(start: Start) -> Result<Self, Completion> {
+    fn scheduled(start: Start, shutdown: &AtomicBool) -> Result<Self, Completion> {
         let task = &start.task;
         let run_id = start.run_id;
         let began = Instant::now();
@@ -495,7 +496,20 @@ impl<P: Process> Execution<P> {
         }
         jchtools_foundation::logging::child_environment(&command, &request_id);
         tracing::debug!(event = "scheduled_run_process_started", task_id = task.id, %request_id, run_id, attempt = 1, executable = %command.get_program().to_string_lossy(), working_directory = %task.working_directory, "开始创建定时任务进程");
-        let mut child = P::spawn(&mut command).map_err(|error| {
+        let (db, child) = storage::PollDb::launch(task.id, run_id, || {
+            (!shutdown.load(Ordering::Relaxed)).then(|| P::spawn(&mut command))
+        })
+        .map_err(|reason| {
+            tracing::error!(event = "scheduled_launch_check_failed", task_id = task.id, run_id,
+                %request_id, %reason, "无法确认停止状态，拒绝启动命令");
+            Completion::launch_failed(&start, "确认停止状态", None)
+        })?;
+        let Some(child) = child else {
+            tracing::info!(event = "scheduled_launch_cancelled", task_id = task.id, run_id,
+                %request_id, "本次执行已停止，未创建进程");
+            return Err(Completion::unstarted(&start, "已停止"));
+        };
+        let mut child = child.map_err(|error| {
             let cause = error.as_ref();
             tracing::error!(event = "scheduled_run_process_spawn_failed", task_id = task.id, %request_id, run_id, attempt = 1, error_kind = ?cause.map(std::io::Error::kind), error_code = cause.and_then(std::io::Error::raw_os_error), "创建定时任务进程失败");
             fail("spawn");
@@ -541,6 +555,7 @@ impl<P: Process> Execution<P> {
         let mut history = History::new(start);
         history.flush(&output);
         Ok(Self {
+            db,
             child,
             request_id,
             task_id,
@@ -581,7 +596,7 @@ impl<P: Process> Execution<P> {
         if history.last_flush.elapsed() >= Duration::from_millis(250) {
             history.flush(&self.output);
         }
-        match storage::stop_requested(history.start.task.id, history.start.run_id) {
+        match self.db.stop_requested(history.start.task.id, history.start.run_id) {
             Ok(true) => return Some("已停止"),
             Ok(false) => self.stop_error_logged = false,
             Err(_) if !self.stop_error_logged => {

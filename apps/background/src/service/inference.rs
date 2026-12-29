@@ -21,7 +21,7 @@ where
     stop_background_retrying(control, std::thread::sleep)
 }
 
-fn stop_background_retrying(
+pub(super) fn stop_background_retrying(
     mut control: impl FnMut() -> Result<Value, String>,
     mut wait: impl FnMut(Duration),
 ) -> Result<(), String> {

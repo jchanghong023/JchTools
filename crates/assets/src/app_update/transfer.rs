@@ -245,13 +245,20 @@ fn use_index(
 ) -> Result<Option<String>, String> {
     let (manifest, bytes, newer) = index;
     ensure()?;
+    let index_path = dir.join(READY_INDEX);
+    let previous = open_cache(&index_path)?.and_then(|file| Manifest::read(file).ok());
+    // 正式索引已回退时先撤销高版本资格；即使替代包暂不可用，旧通知也不能再启动它。
+    if let Some((cached, _)) = &previous {
+        if cached.is_newer(&manifest.version)? {
+            remove_owned_file(&index_path)?;
+            tracing::info!(event = "update_ready_revoked", withdrawn = %cached.version,
+                available = %manifest.version, "正式版回退，已撤销缓存安装资格");
+        }
+    }
     if !newer {
         return Ok(None);
     }
-    let index_path = dir.join(READY_INDEX);
-    let index_matched = open_cache(&index_path)?
-        .and_then(|file| Manifest::read(file).ok())
-        .is_some_and(|(_, previous)| previous == bytes);
+    let index_matched = previous.is_some_and(|(_, previous)| previous == bytes);
     let package = manifest.package(dir);
     let matched = match open_cache(&package)? {
         Some(mut file) => verify_package(&mut file, &manifest, |_| ensure()).is_ok(),
@@ -336,15 +343,30 @@ fn remove_owned_file(path: &Path) -> Result<(), String> {
     fs::remove_file(path).map_err(cache_write_error)
 }
 
-// 仅在恢复缓存时验包，页面轮询不重复计算摘要。
+#[cfg(test)]
 pub(super) fn ready(dir: &Path) -> Result<Option<String>, String> {
+    ready_for_display(dir, |_, _| {})
+}
+
+pub(super) fn ready_for_display(
+    dir: &Path,
+    corrupt: impl FnOnce(PathBuf, &fs::Metadata),
+) -> Result<Option<String>, String> {
     let Some((manifest, _)) = cached_index(dir)? else {
         return Ok(None);
     };
     if !manifest.is_newer(APP_VERSION)? {
         return Ok(None);
     }
-    verified_package(dir, &manifest)?;
+    let (path, mut file) = open_package(dir, &manifest)?;
+    if let Err(error) = verify_package(&mut file, &manifest, |_| Ok(())) {
+        if error.corrupt {
+            if let Ok(meta) = file.metadata() {
+                corrupt(path, &meta);
+            }
+        }
+        return Err(error.message);
+    }
     Ok(Some(manifest.version))
 }
 
@@ -359,7 +381,9 @@ pub(super) fn verified(dir: &Path, version: &str) -> Result<(PathBuf, File), Cac
     {
         return Err(CacheError::permanent("所选更新已失效，请重新检查更新"));
     }
-    verified_package_typed(dir, &manifest)
+    let (path, mut file) = open_package(dir, &manifest)?;
+    verify_package(&mut file, &manifest, |_| Ok(()))?;
+    Ok((path, file))
 }
 
 fn cached_index(dir: &Path) -> Result<Option<(Manifest, Vec<u8>)>, String> {
@@ -373,15 +397,10 @@ fn cached_index_typed(dir: &Path) -> Result<Option<(Manifest, Vec<u8>)>, CacheEr
         .map_err(|error| CacheError::permanent(error))?)
 }
 
-fn verified_package(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, File), String> {
-    verified_package_typed(dir, manifest).map_err(String::from)
-}
-
-fn verified_package_typed(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, File), CacheError> {
+fn open_package(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, File), CacheError> {
     let path = manifest.package(dir);
-    let mut file = open_cache(&path)?
+    let file = open_cache(&path)?
         .ok_or_else(|| CacheError::permanent("找不到已下载的安装包，请重新检查更新"))?;
-    verify_package(&mut file, manifest, |_| Ok(()))?;
     Ok((path, file))
 }
 
@@ -391,18 +410,26 @@ fn verify_package(
     report: impl FnMut(u64) -> Result<(), String>,
 ) -> Result<(), CacheError> {
     if file.metadata().map_err(CacheError::io)?.len() != manifest.size {
-        return Err(CacheError::permanent("缓存安装包大小与正式版清单不符"));
+        return Err(CacheError::corrupt("缓存安装包大小与正式版清单不符"));
     }
-    copy_verified(file, io::sink(), manifest, report)
-        .map_err(|error| CacheError::permanent(error))
+    copy_checked(file, io::sink(), manifest, report)
 }
 
 fn copy_verified(
+    source: impl Read,
+    dest: impl Write,
+    manifest: &Manifest,
+    report: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    copy_checked(source, dest, manifest, report).map_err(String::from)
+}
+
+fn copy_checked(
     mut source: impl Read,
     mut dest: impl Write,
     manifest: &Manifest,
     mut report: impl FnMut(u64) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(), CacheError> {
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 16 * 1024];
     let mut written = 0;
@@ -414,7 +441,7 @@ fn copy_verified(
             .read(&mut buffer[..limit])
             .map_err(package_read_error)?;
         if n == 0 {
-            return Err("安装包未完整下载，大小与正式版清单不符".into());
+            return Err(CacheError::corrupt("安装包未完整下载，大小与正式版清单不符"));
         }
         dest.write_all(&buffer[..n]).map_err(cache_write_error)?;
         hash.update(&buffer[..n]);
@@ -422,10 +449,10 @@ fn copy_verified(
         report(written)?;
     }
     if source.read(&mut buffer[..1]).map_err(package_read_error)? != 0 {
-        return Err("安装包超过正式版清单声明的大小".into());
+        return Err(CacheError::corrupt("安装包超过正式版清单声明的大小"));
     }
     if hex::encode(hash.finalize()) != manifest.sha256 {
-        return Err("安装包 SHA-256 与正式版清单不符".into());
+        return Err(CacheError::corrupt("安装包 SHA-256 与正式版清单不符"));
     }
     Ok(())
 }
@@ -472,13 +499,27 @@ fn cache_open_error(error: impl std::fmt::Display) -> String {
 pub(super) struct CacheError {
     pub(super) message: String,
     pub(super) transient: bool,
+    corrupt: bool,
+}
+
+impl From<String> for CacheError {
+    fn from(message: String) -> Self {
+        Self::permanent(message)
+    }
 }
 
 impl CacheError {
+    fn corrupt(message: &str) -> Self {
+        Self {
+            corrupt: true,
+            ..Self::permanent(message)
+        }
+    }
     fn permanent(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             transient: false,
+            corrupt: false,
         }
     }
 
@@ -486,6 +527,7 @@ impl CacheError {
         Self {
             message: cache_open_error(&error),
             transient: sharing_conflict(&error),
+            corrupt: false,
         }
     }
 }

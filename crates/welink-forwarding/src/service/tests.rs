@@ -217,6 +217,7 @@ fn regression_failed_client_enumeration_revokes_history_until_reconfirmed() {
     let mut source = Source {
         key: "",
         history: Some(("account", "original")),
+        last_error: None,
         account: PathBuf::from("account"),
         group: "original".into(),
         next_check: first,
@@ -597,6 +598,7 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
     let mut source = Source {
         key: "synthetic",
         history: Some(("account", "original")),
+        last_error: None,
         account: PathBuf::from("account"),
         group: "original".into(),
         next_check: first + CLIENT_POLL,
@@ -622,7 +624,19 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
         )
         .is_err());
     assert!(source.history.is_none());
-    // Client vanished: history is revoked until the client is reconfirmed.
+    let waiting_error = |source: &mut Source<'_, (&str, &str)>, attempt| {
+        source
+            .current_at(
+                first + CLIENT_POLL * attempt + POLL,
+                || panic!("尚未到探测时间"),
+                |_| panic!("不应打开历史库"),
+                binding,
+            )
+            .unwrap_err()
+    };
+    let changed = "WeLink 账号或群已变更，等待原账号和群恢复";
+    assert_eq!(waiting_error(&mut source, 1), changed);
+    // 客户端消失不应覆盖已知的具体错误。
     assert!(source
         .current_at(
             first + CLIENT_POLL * 2,
@@ -632,7 +646,8 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
         )
         .is_err());
     assert!(source.history.is_none());
-    // Reopening failure propagates and leaves no history behind.
+    assert_eq!(waiting_error(&mut source, 2), changed);
+    // 重新打开失败后应显示新的原因。
     assert!(source
         .current_at(
             first + CLIENT_POLL * 3,
@@ -642,6 +657,7 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
         )
         .is_err());
     assert!(source.history.is_none());
+    assert_eq!(waiting_error(&mut source, 3), "open failed");
     assert_eq!(
         *source
             .current_at(

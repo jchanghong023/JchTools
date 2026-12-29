@@ -639,7 +639,7 @@ pub(super) fn dispatch_inference(
     stopping: &AtomicBool,
     pipe: &mut impl BrokerPipe,
     envelope: &Value,
-    request: &Value,
+    request: Value,
     root: &Path,
     started: Instant,
 ) -> Result<Value, StagedError> {
@@ -661,12 +661,13 @@ fn dispatch<P: EngineProcess>(
     stopping: &AtomicBool,
     pipe: &mut impl BrokerPipe,
     envelope: &Value,
-    request: &Value,
+    request: Value,
     root: &Path,
     started: Instant,
     runtime: &impl Runtime<P>,
 ) -> Result<Value, StagedError> {
-    let cli = envelope["cancel_on_disconnect"] == true && request["command"] == "ocr_snapshot";
+    let snapshot = request["command"] == "ocr_snapshot";
+    let cli = envelope["cancel_on_disconnect"] == true && snapshot;
     let document = matches!(request["command"].as_str(), Some("extract" | "transcribe"));
     let caller = if cli || document {
         let caller = pipe.client_process();
@@ -707,7 +708,7 @@ fn dispatch<P: EngineProcess>(
             })
             .map_err(|error| StagedError { stage, error });
     }
-    if let Some(response) = acquire_engine_for_request(&mut slot, root, request, runtime)? {
+    if let Some(response) = acquire_engine_for_request(&mut slot, root, &request, runtime)? {
         return Ok(response);
     }
     let current = slot.as_ref().ok_or_else(|| StagedError {
@@ -727,8 +728,12 @@ fn dispatch<P: EngineProcess>(
     if caller.as_ref().is_some_and(|caller| pipe.client_gone(caller)) {
         return Err(client_gone());
     }
-    let (receive, wire_id) = if cli {
-        let mut wire = request.clone();
+    let timeout =
+        Duration::from_millis(request["timeout_ms"].as_u64().unwrap_or(15_000)) + QUERY_TIMEOUT;
+    let pid = current.child.id();
+    let acknowledgement = (envelope["acknowledge_submission"] == true)
+        .then(|| submission_acknowledgement(&request, pid));
+    let (receive, wire_id, external_id) = if cli {
         // 即使同一引擎的两条连接复用了外部 ID，也不会继承前一连接的引擎请求。
         let wire_id = logging::new_operation_id();
         tracing::debug!(
@@ -738,43 +743,41 @@ fn dispatch<P: EngineProcess>(
             engine_pid = current.child.id(),
             "独立 OCR 请求绑定原连接和引擎"
         );
-        wire["id"] = json!(wire_id);
-        (current.submit_cli(wire), wire_id)
+        let mut wire = request;
+        let id = std::mem::replace(&mut wire["id"], json!(wire_id));
+        (current.submit_cli(wire), wire_id, Some(id))
     } else {
-        (
-            current.submit(request.clone()),
-            request["id"].as_str().unwrap_or_default().to_owned(),
-        )
+        let wire_id = request["id"].as_str().unwrap_or_default().to_owned();
+        (current.submit(request), wire_id, None)
     };
     let receive = receive.map_err(|error| StagedError {
         stage: if error == SCENE_BUSY { "scene_busy" } else { stage },
         error,
     })?;
-    let timeout =
-        Duration::from_millis(request["timeout_ms"].as_u64().unwrap_or(15_000)) + QUERY_TIMEOUT;
-    let pid = current.child.id();
     let pending = Arc::clone(&current.pending);
     drop(slot); // 等待响应时不持有引擎锁；截图、取消和查询可立即提交。
-    let ack = if envelope["acknowledge_submission"] == true {
-        acknowledge(pipe, request, pid)
-    } else {
-        Ok(())
-    };
-    if let Some(caller) = caller {
+    let ack = acknowledgement.map_or(Ok(()), |frame| acknowledge(pipe, &frame, pid));
+    if caller.is_some() || (snapshot && ack.is_err()) {
         if ack.is_err() {
             tracing::warn!(engine_pid = pid, stage = "submission_acknowledgement", "受理回执未交付，继续追踪原请求");
         }
-        let lane = if cli { "cli" } else { "document" };
+        let lane = if cli {
+            "cli"
+        } else if snapshot {
+            "snapshot"
+        } else {
+            "document"
+        };
         let mut response = wait_owned_terminal(
             &receive,
-            || pipe.client_gone(&caller),
+            || caller.as_ref().is_some_and(|caller| pipe.client_gone(caller)),
             || cancel_original(engine, &pending, &wire_id, lane),
             ack.is_err(),
             timeout,
             cli,
         )?;
-        if cli {
-            response["id"] = request["id"].clone();
+        if let Some(id) = external_id {
+            response["id"] = id;
         }
         response["jchtools_xberg_pid"] = json!(pid);
         response["jchtools_broker_pid"] = json!(std::process::id());
@@ -785,17 +788,17 @@ fn dispatch<P: EngineProcess>(
         &pending,
         &wire_id,
         receive,
-        request["command"] == "ocr_snapshot",
+        snapshot,
         timeout,
         pid,
         started,
     )
 }
 
-fn acknowledge(pipe: &mut impl BrokerPipe, request: &Value, pid: u32) -> Result<(), StagedError> {
+fn acknowledge(pipe: &mut impl BrokerPipe, frame: &Value, pid: u32) -> Result<(), StagedError> {
     let stage = "submission_acknowledgement";
     let _guard = pipe.deadline().map_err(|error| StagedError { stage, error })?;
-    write_json(pipe, &submission_acknowledgement(request, pid))
+    write_json(pipe, frame)
         .map_err(|error| StagedError { stage, error })?;
     tracing::debug!(
         event = "xberg_broker_submission_acknowledged",
@@ -936,14 +939,14 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
         &AtomicBool,
         &mut T,
         &Value,
-        &Value,
+        Value,
         &Path,
         Instant,
     ) -> Result<Value, StagedError>,
 ) -> Result<(), String> {
     let started = Instant::now();
     let mut reader = BufReader::new(pipe);
-    let envelope = {
+    let mut envelope = {
         let _guard = reader.get_ref().deadline()?;
         read_json(&mut reader)?
     };
@@ -957,7 +960,12 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
             Some(ActiveHandler::new(active_handlers))
         }
     };
-    let request = &envelope["request"];
+    // 只保留回包和诊断需要的标识，图片正文随请求移入引擎队列。
+    let request = envelope
+        .get_mut("request")
+        .map(Value::take)
+        .unwrap_or_default();
+    let response_id = request["id"].clone();
     let fallback_id;
     let operation_id = if let Some(id) =
         diagnostic_id(envelope["diagnostic"]["operation_id"].as_str())
@@ -969,7 +977,7 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
         &fallback_id
     };
     let span = logging::operation_span_with_id("xberg_runtime", "broker_handle", operation_id);
-    let request_id = diagnostic_id(request["id"].as_str());
+    let request_id = diagnostic_id(response_id.as_str());
     let _entered = span.enter();
     let command = super::diagnostic_command(request["command"].as_str());
     let parent_operation_id = diagnostic_id(envelope["diagnostic"]["parent_operation_id"].as_str());
@@ -1025,7 +1033,7 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
         if let Some(outcome) = handle_control_request(
             engine,
             stopping,
-            request,
+            &request,
             reader.get_mut(),
             command,
             (caller_pid, started),
@@ -1061,7 +1069,7 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
                 "共享代理请求调度失败"
             );
             let kind = if stage == "scene_busy" { "scene_busy" } else { "shared_runtime" };
-            json!({"id":request["id"],"ok":false,"error_kind":kind,"error":staged.error})
+            json!({"id":response_id,"ok":false,"error_kind":kind,"error":staged.error})
         });
         response["jchtools_broker_protocol"] = json!(BROKER_PROTOCOL);
         response["jchtools_broker_pid"] = json!(std::process::id());
@@ -1150,7 +1158,7 @@ pub(super) fn spawn_broker_watchdog(
     started: Instant,
     hosted: bool,
     stopped: impl FnOnce() + Send + 'static,
-) {
+) -> std::thread::JoinHandle<()> {
     let watch_span = tracing::Span::current();
     std::thread::spawn(move || {
         let _entered = watch_span.enter();
@@ -1168,7 +1176,7 @@ pub(super) fn spawn_broker_watchdog(
                 return;
             }
         }
-    });
+    })
 }
 
 #[derive(Default)]
@@ -1277,7 +1285,7 @@ fn accept_loop(
     engine: &Arc<Mutex<Option<Engine>>>,
     stopping: &Arc<AtomicBool>,
     active_handlers: &Arc<AtomicUsize>,
-    ready: Option<mpsc::SyncSender<()>>,
+    ready: Option<HostStartup>,
     host: Option<&HostedState>,
 ) -> Result<(), String> {
     listen(
@@ -1297,7 +1305,12 @@ fn accept_loop(
             });
         },
         ready,
-        || std::thread::sleep(Duration::from_millis(20)),
+        || {
+            std::thread::sleep(Duration::from_millis(20));
+            !host.is_some_and(|host| {
+                host.stopping.load(Ordering::Acquire) && !host.ready.load(Ordering::Acquire)
+            })
+        },
     )
 }
 
@@ -1335,12 +1348,27 @@ fn connect_pipe_instance(pipe: &File) -> io::Result<()> {
     }
 }
 
+// 首个管道可用并不代表宿主已经接管。必须等启动方登记就绪后才能接受请求。
+struct HostStartup {
+    opened: mpsc::SyncSender<()>,
+    registered: mpsc::Receiver<()>,
+}
+
+impl HostStartup {
+    fn publish(self) -> Result<(), String> {
+        if self.opened.send(()).is_err() || self.registered.recv().is_err() {
+            return Err("共享引擎启动已撤销，不接收请求".into());
+        }
+        Ok(())
+    }
+}
+
 fn listen<P>(
     mut create: impl FnMut() -> io::Result<P>,
     mut connect: impl FnMut(&P) -> io::Result<()>,
     mut accept: impl FnMut(P),
-    mut ready: Option<mpsc::SyncSender<()>>,
-    mut wait_for_capacity: impl FnMut(),
+    mut ready: Option<HostStartup>,
+    mut wait_for_capacity: impl FnMut() -> bool,
 ) -> Result<(), String> {
     loop {
         let pipe = match create() {
@@ -1348,7 +1376,9 @@ fn listen<P>(
             Err(error) if error.raw_os_error() == Some(231) => {
                 // ERROR_PIPE_BUSY：64 个实例仍被客户端持有，只等待局部容量释放。
                 // 停止看门狗仍独立推进；不得因接入压力回收在途共享引擎。
-                wait_for_capacity();
+                if !wait_for_capacity() {
+                    return Err("共享引擎启动已撤销，停止等待管道容量".into());
+                }
                 continue;
             }
             Err(error) => {
@@ -1362,7 +1392,7 @@ fn listen<P>(
             }
         };
         if let Some(ready) = ready.take() {
-            let _ = ready.send(());
+            ready.publish()?;
         }
         if let Err(error) = connect(&pipe) {
             // 客户端已先连接也有效；真正的接受失败须保留 Windows 错误码。
@@ -1438,7 +1468,7 @@ fn report_host(result: Result<(), String>) {
 fn start_host(
     registered: &OnceLock<Arc<HostedState>>,
     timeout: Duration,
-    launch: impl FnOnce(Arc<HostedState>, mpsc::SyncSender<()>) -> io::Result<()>,
+    launch: impl FnOnce(Arc<HostedState>, HostStartup) -> io::Result<()>,
 ) -> Result<(), String> {
     let host = Arc::new(HostedState {
         ready: AtomicBool::new(false),
@@ -1451,13 +1481,26 @@ fn start_host(
     registered
         .set(Arc::clone(&host))
         .map_err(|_| "共享引擎已登记到统一后台")?;
-    let (ready, waiting) = mpsc::sync_channel(1);
-    launch(Arc::clone(&host), ready)
+    let (opened, waiting) = mpsc::sync_channel(1);
+    let (confirm, registered) = mpsc::channel();
+    launch(Arc::clone(&host), HostStartup { opened, registered })
         .map_err(|error| format!("无法启动共享引擎控制线程：{error}"))?;
-    waiting
-        .recv_timeout(timeout)
-        .map_err(|_| "共享引擎控制线程未就绪；请检查是否已有其他安装在当前会话运行".to_owned())?;
+    if let Err(error) = waiting.recv_timeout(timeout) {
+        host.stopping.store(true, Ordering::Release);
+        tracing::warn!(
+            event = "xberg_host_start_aborted",
+            stage = "first_pipe",
+            %error,
+            "共享引擎未就绪，已撤销接管并通知看门狗收尾"
+        );
+        return Err("共享引擎控制线程未就绪；请检查是否已有其他安装在当前会话运行".into());
+    }
     host.ready.store(true, Ordering::Release);
+    if confirm.send(()).is_err() {
+        host.ready.store(false, Ordering::Release);
+        host.stopping.store(true, Ordering::Release);
+        return Err("共享引擎控制线程在接管前已停止".into());
+    }
     Ok(())
 }
 
@@ -1525,7 +1568,7 @@ impl<F: FnOnce(i32)> BrokerOwner<F> {
 
 fn serve_broker(
     broker: &impl BrokerEnvironment,
-    ready: Option<mpsc::SyncSender<()>>,
+    ready: Option<HostStartup>,
     owner: BrokerOwner<impl FnOnce(i32) + Send + 'static>,
 ) -> Result<(), String> {
     run_broker(
@@ -1545,7 +1588,7 @@ fn serve_broker(
                 |host| Arc::clone(&host.stopping),
             );
             let active_handlers = Arc::new(AtomicUsize::new(0));
-            spawn_broker_watchdog(
+            let watchdog = spawn_broker_watchdog(
                 Arc::clone(&engine),
                 Arc::clone(&stopping),
                 Arc::clone(&active_handlers),
@@ -1553,7 +1596,7 @@ fn serve_broker(
                 host.is_some(),
                 move || owner.finish(),
             );
-            accept_loop(
+            let result = accept_loop(
                 broker,
                 name,
                 &engine,
@@ -1561,7 +1604,18 @@ fn serve_broker(
                 &active_handlers,
                 ready,
                 host.as_deref(),
-            )
+            );
+            if let Some(host) = host {
+                host.ready.store(false, Ordering::Release);
+                stopping.store(true, Ordering::Release);
+                tracing::warn!(
+                    event = "xberg_host_listener_stopped",
+                    active_handlers = active_handlers.load(Ordering::Acquire),
+                    "监听结束，已撤销就绪，等待在途响应交付和引擎回收后交还会话锁"
+                );
+                watchdog.join().map_err(|_| "共享引擎回收线程异常退出")?;
+            }
+            result
         },
     )
 }

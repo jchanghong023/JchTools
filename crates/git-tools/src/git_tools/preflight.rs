@@ -4,11 +4,29 @@ use std::path::Path;
 
 use jchtools_file_core::control::Control;
 
-use super::command::{config_get_bool, config_get_opt, git_bool_setting, output_text, summarize, GitRunner};
-use super::status::{FileChange, RepoInfo};
+use super::command::{git_bool_setting, output_text, summarize, GitRunner};
+use super::status::FileChange;
 
 #[cfg(test)]
 mod tests;
+
+/// 目标配置无法读取时不能按缺省值推送；只有退出码 1 且无诊断才表示未设置。
+fn push_setting(git: &dyn GitRunner, root: &Path, key: &str) -> Result<Option<String>> {
+    let out = git
+        .run(root, &["config", "--get", key])
+        .with_context(|| format!("无法核对 Git 配置 {key}"))?;
+    if out.success && out.truncation_note().is_none() {
+        return Ok(Some(output_text(&out.stdout).trim().to_owned()));
+    }
+    if out.code == Some(1)
+        && out.stdout.is_empty()
+        && out.stderr.is_empty()
+        && out.truncation_note().is_none()
+    {
+        return Ok(None);
+    }
+    bail!("无法核对 Git 配置 {key}，未继续推送")
+}
 
 /// F10/P-03/G-08：任务启动前只读预检裸 `git push` 的目标。除 remote 及 refspec
 /// 选择外，还核实最终 push URL 与 upstream fetch URL 一致：`remote.<r>.url` /
@@ -17,12 +35,13 @@ mod tests;
 pub(super) fn push_target_preflight(
     git: &dyn GitRunner,
     root: &Path,
-    info: &RepoInfo,
-) -> Result<()> {
-    let branch = &info.branch;
-    let upstream_remote = info.upstream_remote.trim();
-    let push_remote = config_get_opt(git, root, &format!("branch.{branch}.pushRemote"));
-    let push_default_remote = config_get_opt(git, root, "remote.pushDefault");
+    branch: &str,
+    upstream_remote: &str,
+    upstream_branch: &str,
+) -> Result<String> {
+    let upstream_remote = upstream_remote.trim();
+    let push_remote = push_setting(git, root, &format!("branch.{branch}.pushRemote"))?;
+    let push_default_remote = push_setting(git, root, "remote.pushDefault")?;
     let effective = push_remote
         .as_deref()
         .or(push_default_remote.as_deref())
@@ -42,7 +61,7 @@ pub(super) fn push_target_preflight(
              请先在仓库中修正或清除该配置后重新开始任务"
         );
     }
-    if let Some(refspec) = config_get_opt(git, root, &format!("remote.{effective}.push")) {
+    if let Some(refspec) = push_setting(git, root, &format!("remote.{effective}.push"))? {
         bail!(
             "拒绝启动：remote.{effective}.push 配置了自定义推送 refspec（{refspec}）；\
              裸 git push 会按它推送，无法保证只推送当前分支到 upstream（P-03/G-08）。\
@@ -50,7 +69,7 @@ pub(super) fn push_target_preflight(
         );
     }
     // mirror 是 Git 布尔配置，yes/on/1 与无值项同样表示 true；让 Git 负责规范化。
-    if config_get_bool(git, root, &format!("remote.{effective}.mirror")) == Some(true) {
+    if git_bool_setting(git, root, &format!("remote.{effective}.mirror"))? {
         bail!(
             "拒绝启动：remote.{effective}.mirror=true 会让裸 git push 镜像推送全部引用并删除远端多余分支（P-03/G-08）。\
              请先移除该配置后重新开始任务"
@@ -58,7 +77,7 @@ pub(super) fn push_target_preflight(
     }
     // 比较 Git 展开后的实际 URL，覆盖多值 url/pushurl 以及 insteadOf/pushInsteadOf
     // 改写；`--all` 列出裸 push 将使用的全部地址，fetch 默认使用首个 URL。
-    if effective != "." {
+    let address = if effective != "." {
         let fetch_url = git
             .run_ok(root, &["remote", "get-url", &effective])
             .with_context(|| format!("读取 upstream 远端「{effective}」的 fetch URL 失败"))?;
@@ -66,21 +85,18 @@ pub(super) fn push_target_preflight(
         let push_urls = git
             .run_ok(root, &["remote", "get-url", "--push", "--all", &effective])
             .with_context(|| format!("读取 upstream 远端「{effective}」的 push URL 失败"))?;
-        let push_urls: Vec<String> = push_urls
-            .lines()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if push_urls.is_empty() || push_urls.iter().any(|url| url != fetch_url) {
+        if push_urls.trim().is_empty() || push_urls.lines().any(|url| url.trim() != fetch_url) {
             bail!(
                 "拒绝启动：remote.{effective}.url / remote.{effective}.pushurl 或 url.*.insteadOf/pushInsteadOf\
                  使裸 git push 的实际目标不同于 upstream fetch 地址，可能访问 upstream 之外的地址（P-03/G-08/P-09）。\
                  请修正导致地址分叉的配置后重新开始任务"
             );
         }
-    }
-    let push_default = config_get_opt(git, root, "push.default");
+        fetch_url.to_owned()
+    } else {
+        effective.clone()
+    };
+    let push_default = push_setting(git, root, "push.default")?;
     match push_default.as_deref() {
         Some("matching") => {
             bail!(
@@ -99,23 +115,23 @@ pub(super) fn push_target_preflight(
         }
         // simple 是现代 Git 的默认值；upstream 名与本地分支不同时，裸 push 会
         // 因名称不匹配而失败并陷入 G-09 无限重试，必须在任何写操作前拒绝。
-        Some("simple") | None if info.upstream_branch.as_str() != branch.as_str() => {
+        Some("simple") | None if upstream_branch != branch => {
             bail!(
                 "拒绝启动：push.default=simple（未设置时的默认行为）且本地分支「{branch}」\
                  与 upstream 分支「{}」不同名，裸 git push 会因分支名不匹配而必然失败并无限重试（G-08/G-09）。\
                  请改用 push.default=upstream 或配置同名 upstream 后重新开始任务",
-                info.upstream_branch
+                upstream_branch
             );
         }
         // current：推送目标是「远端上的同名分支」。本地分支名与 upstream 分支名
         // 不同时（如 topic 跟踪 origin/main），裸 push 会静默新建 origin/topic，
         // upstream 未更新却报告全部完成（实测复现）。
-        Some("current") if info.upstream_branch.as_str() != branch.as_str() => {
+        Some("current") if upstream_branch != branch => {
             bail!(
                 "拒绝启动：push.default=current 且本地分支「{branch}」与 upstream 分支\
                  「{}」不同名，裸 git push 会推送到 {}/{branch} 而不是 upstream（G-08），\
                  并在远端新建分支。请改用 push.default=simple/upstream 或改用同名 upstream 分支后重新开始任务",
-                info.upstream_branch,
+                upstream_branch,
                 effective
             );
         }
@@ -133,7 +149,7 @@ pub(super) fn push_target_preflight(
              请关闭该配置后重新开始，工具不会改写 Git 配置"
         );
     }
-    Ok(())
+    Ok(address)
 }
 
 /// 验证 HEAD 提交只包含指定路径（G-05 硬性要求）。

@@ -1,4 +1,4 @@
-use crate::planner::{self, path_is_at_or_below, task_git_roots};
+use crate::planner::{self, task_git_roots};
 use anyhow::{Context, Result};
 use jchtools_file_core::{
     control::TaskCancelled,
@@ -9,7 +9,7 @@ use jchtools_file_core::{
 };
 use rayon::prelude::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
@@ -196,90 +196,175 @@ pub(super) fn execute_planned_moves(job: &mut Job) -> Result<()> {
         .into_iter()
         .map(|root| fsutil::fold_rel(&root))
         .collect();
-    // 包含尚未移动、未勾选或无法完成归类的根；只有成功移动后才从保护集中移除。
-    let mut pending_git_moves: HashSet<String> = actions
-        .iter()
-        .filter(|action| action.selected)
-        .map(|action| fsutil::fold_rel(&action.source))
-        .filter(|source| protected_git_roots.contains(source))
-        .collect();
-    // 仅遇到真实交换环才创建暂存；每个环在源目录旁独占建工作区，保证暂存同卷。
-    let mut stage_guards = Vec::new();
-    let mut staged: HashMap<i64, PathBuf> = HashMap::new();
-    while !actions.is_empty() {
-        if let Some(index) = actions.iter().position(|action| !action.selected) {
-            let action = actions.remove(index);
-            record_unselected(job, &action)?;
-            continue;
-        }
-        let available = actions.iter().enumerate().find(|(index, action)| {
-            let Some(target) = action.target.as_deref() else {
-                return true;
-            };
-            let target = fsutil::fold_rel(target);
-            let source = fsutil::fold_rel(&action.source);
-            // 普通 Move 暂候选中 Git 根的 C-14 Move；成功后其原路径方可接收归类目标。
-            let waits_for_git_move = pending_git_moves
-                .iter()
-                .any(|root| source.as_str() != root.as_str() && path_is_at_or_below(&target, root));
-            !waits_for_git_move
-                && !actions.iter().enumerate().any(|(other, candidate)| {
-                    other != *index
-                        && !staged.contains_key(&candidate.id)
-                        && fsutil::fold_rel(&candidate.source) == target
-                })
-        });
-        if let Some((index, _)) = available {
-            let action = actions.remove(index);
-            let staged_source = staged.remove(&action.id);
-            let had_stage = staged_source.is_some();
-            let source = match staged_source {
-                Some(path) => path,
-                None => fsutil::safe_join(&job.root, &action.source)?,
-            };
-            let folded_source = fsutil::fold_rel(&action.source);
-            pending_git_moves.remove(&folded_source);
-            let moved = execute_move_sequential(
-                job,
-                &action,
-                &source,
-                !had_stage && staged.is_empty(),
-                had_stage,
-                &protected_git_roots,
-            )?;
-            if moved {
-                protected_git_roots.remove(&folded_source);
+    // 未勾选项先按计划顺序结算，不占用移动源。
+    let mut unselected = actions.iter().filter(|action| !action.selected).peekable();
+    while unselected.peek().is_some() {
+        super::apply_batch(job, |job| {
+            for action in unselected.by_ref().take(super::APPLY_BATCH) {
+                record_unselected(job, action)?;
             }
-            continue;
+            Ok(())
+        })?;
+    }
+    actions.retain(|action| action.selected);
+    let sources: Vec<_> = actions
+        .iter()
+        .map(|a| fsutil::fold_rel(&a.source))
+        .collect();
+    let targets: Vec<_> = actions
+        .iter()
+        .map(|a| a.target.as_deref().map(fsutil::fold_rel))
+        .collect();
+    let mut schedule = MoveSchedule::new(&sources, &targets, &protected_git_roots);
+    // 交换环可能跨事务，暂存守卫随动作而非批次存活。
+    let mut staged = HashMap::new();
+    let mut remaining = actions.len();
+    while remaining > 0 {
+        super::apply_batch(job, |job| {
+            for _ in 0..remaining.min(super::APPLY_BATCH) {
+                let index = if let Some(index) = schedule.ready.pop_first() {
+                    index
+                } else {
+                    job.context.control.checkpoint()?;
+                    let index = schedule.cycle_source()?;
+                    let action = &actions[index];
+                    let source = fsutil::safe_join(&job.root, &action.source)?;
+                    match stage_move(&source, action.id) {
+                        Ok(stage) => {
+                            staged.insert(index, stage);
+                            schedule.release(index);
+                            continue;
+                        }
+                        Err(error) => {
+                            record_move_failure(job, action, &error)?;
+                            job.context
+                                .control
+                                .completed
+                                .fetch_add(1, Ordering::Relaxed);
+                            schedule.release(index);
+                            remaining -= 1;
+                            continue;
+                        }
+                    }
+                };
+                let action = &actions[index];
+                let stage = staged.remove(&index);
+                let original;
+                let source = if let Some((_, path)) = &stage {
+                    path
+                } else {
+                    original = fsutil::safe_join(&job.root, &action.source)?;
+                    &original
+                };
+                let protected = targets[index].as_deref().and_then(|target| {
+                    prefixes(target).find(|root| protected_git_roots.contains(*root))
+                });
+                let moved = execute_move_sequential(
+                    job,
+                    action,
+                    source,
+                    stage.is_none() && staged.is_empty(),
+                    stage.is_some(),
+                    protected,
+                )?;
+                if moved {
+                    protected_git_roots.remove(&sources[index]);
+                }
+                schedule.release(index);
+                remaining -= 1;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn prefixes(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/')
+        .map(move |(end, _)| &path[..end])
+        .chain(std::iter::once(path))
+}
+
+/// 仅在源释放时通知等待它的项；就绪集合按计划序号取最小值，保留原来的执行顺序。
+struct MoveSchedule {
+    ready: BTreeSet<usize>,
+    occupied: BTreeSet<usize>,
+    blockers: Vec<Vec<usize>>,
+    waiters: Vec<Vec<usize>>,
+    needed: Vec<usize>,
+}
+
+impl MoveSchedule {
+    fn new(sources: &[String], targets: &[Option<String>], git: &HashSet<String>) -> Self {
+        let mut owners: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, source) in sources.iter().enumerate() {
+            owners.entry(source).or_default().push(index);
         }
-        // 所有目标都被另一项源占用，形成环；暂存第一项源后，后续动作连续收敛。
-        job.context.control.checkpoint()?;
-        let action = &actions[0];
-        let source = fsutil::safe_join(&job.root, &action.source)?;
-        let stage = source
-            .parent()
-            .context("交换环源路径没有父目录")
-            .and_then(MoveStageGuard::new);
-        let staged_result = stage.and_then(|guard| {
-            let temporary = guard.directory.join("content").join(action.id.to_string());
-            let result = fsutil::move_file_preserving_times(&source, &temporary);
-            stage_guards.push(guard);
-            result.map(|()| temporary)
-        });
-        if let Err(error) = &staged_result {
-            let action = actions.remove(0);
-            pending_git_moves.remove(&fsutil::fold_rel(&action.source));
-            record_move_failure(job, &action, error)?;
-            job.context
-                .control
-                .completed
-                .fetch_add(1, Ordering::Relaxed);
-        } else if let Ok(temporary) = staged_result {
-            staged.insert(action.id, temporary);
+        let mut blockers = vec![Vec::new(); sources.len()];
+        let mut waiters = vec![Vec::new(); sources.len()];
+        let mut ready = BTreeSet::new();
+        for (index, target) in targets.iter().enumerate() {
+            if let Some(target) = target {
+                for root in prefixes(target) {
+                    // 精确占用及选中移动的 Git 祖先均须先释放。
+                    if root != target && !git.contains(root) {
+                        continue;
+                    }
+                    if let Some(indices) = owners.get(root) {
+                        for &owner in indices {
+                            if owner != index {
+                                blockers[index].push(owner);
+                                waiters[owner].push(index);
+                            }
+                        }
+                    }
+                }
+            }
+            if blockers[index].is_empty() {
+                ready.insert(index);
+            }
+        }
+        Self {
+            ready,
+            occupied: (0..sources.len()).collect(),
+            needed: blockers.iter().map(Vec::len).collect(),
+            blockers,
+            waiters,
         }
     }
-    drop(stage_guards);
-    Ok(())
+
+    fn release(&mut self, index: usize) {
+        self.occupied.remove(&index);
+        for waiter in self.waiters[index].drain(..) {
+            self.needed[waiter] -= 1;
+            if self.needed[waiter] == 0 {
+                self.ready.insert(waiter);
+            }
+        }
+    }
+
+    // 没有就绪项时每个未释放的源都仍有依赖。沿依赖进入环，不暂存环外等待者。
+    fn cycle_source(&self) -> Result<usize> {
+        let mut index = *self
+            .occupied
+            .first()
+            .context("移动依赖未完成但没有待释放的源")?;
+        let mut seen = HashSet::new();
+        while seen.insert(index) {
+            index = *self.blockers[index]
+                .iter()
+                .find(|owner| self.occupied.contains(*owner))
+                .context("未就绪的移动缺少依赖源")?;
+        }
+        Ok(index)
+    }
+}
+
+fn stage_move(source: &Path, id: i64) -> Result<(MoveStageGuard, PathBuf)> {
+    let guard = MoveStageGuard::new(source.parent().context("交换环源路径没有父目录")?)?;
+    let temporary = guard.directory.join("content").join(id.to_string());
+    fsutil::move_file_preserving_times(source, &temporary)?;
+    Ok((guard, temporary))
 }
 
 pub(super) struct MoveStageGuard {
@@ -371,7 +456,7 @@ fn execute_move_sequential(
     source: &Path,
     checkpoint: bool,
     restore_on_error: bool,
-    protected_git_roots: &HashSet<String>,
+    protected_root: Option<&str>,
 ) -> Result<bool> {
     let span =
         tracing::info_span!("task_action", action_id = action.id, action_kind = ?action.kind);
@@ -384,12 +469,6 @@ fn execute_move_sequential(
         }
         job.context
             .status(format!("执行 {:?}：{}", action.kind, action.source));
-        let protected_root = action.target.as_deref().and_then(|target| {
-            let target = fsutil::fold_rel(target);
-            protected_git_roots
-                .iter()
-                .find(|root| path_is_at_or_below(&target, root))
-        });
         let result = match protected_root {
             Some(root) => Err(anyhow::anyhow!(
                 "移动目标位于仍受保护的 Git 项目「{root}」内，按 H-06 保留源项"
@@ -397,14 +476,9 @@ fn execute_move_sequential(
             None => execute_move_at(job, action, source),
         };
         let moved = match result {
-            Ok(true) => {
+            Ok(()) => {
                 job.db.mark_action(action.id, "done")?;
                 true
-            }
-            Ok(false) => {
-                job.summary.skipped += 1;
-                job.db.mark_action(action.id, "skipped")?;
-                false
             }
             Err(error) => {
                 if restore_on_error {
@@ -482,7 +556,7 @@ fn record_move_failure(job: &mut Job, action: &Action, error: &anyhow::Error) ->
     Ok(())
 }
 
-fn execute_move_at(job: &mut Job, action: &Action, source: &Path) -> Result<bool> {
+fn execute_move_at(job: &mut Job, action: &Action, source: &Path) -> Result<()> {
     let target = fsutil::safe_join(
         &job.root,
         action.target.as_deref().context("移动操作缺少目标")?,
@@ -524,7 +598,7 @@ fn execute_move_at(job: &mut Job, action: &Action, source: &Path) -> Result<bool
         &action.reason,
         0,
     )?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -532,7 +606,7 @@ mod tests {
     use super::{execute_move_sequential, Action, ActionKind, MoveStageGuard};
     use crate::engine::test_support::Fixture;
     use jchtools_file_core::config::Config;
-    use std::{collections::HashSet, fs};
+    use std::fs;
 
     #[test]
     fn failed_staged_move_restores_original_or_retains_recoverable_payload() {
@@ -559,7 +633,7 @@ mod tests {
                 &staged,
                 false,
                 true,
-                &HashSet::new(),
+                None,
             )
             .unwrap());
             assert_eq!(job.db.action(action.id).unwrap().state, "failed");

@@ -167,7 +167,7 @@ fn blocked_rollback_retains_backup_and_subsequent_install_avoids_mixed_tree() {
     let mut swap = Swap::begin(pending.clone(), ".").unwrap();
     swap.apply(&plan, &fixture.root, Mode::Replace).unwrap();
     let lock = OpenOptions::new().read(true).share_mode(1).open(&old).unwrap();
-    swap.finish(false);
+    assert!(swap.finish(false).is_err());
     drop(lock);
     drop(plan);
 
@@ -175,6 +175,25 @@ fn blocked_rollback_retains_backup_and_subsequent_install_avoids_mixed_tree() {
     fixture.assert_activated(&fixture.stage);
     assert_eq!(fs::read(pending.join("0")).unwrap(), b"old background");
     assert!(pending.join(PENDING).is_file());
+}
+
+#[test]
+fn interrupted_first_install_activates_an_isolated_retry() {
+    for target in [".", ""] {
+        let fixture = Fixture::new();
+        let journal = fixture.root.join("JchTools-deployment-18000");
+        drop(Swap::begin(journal.clone(), target).unwrap());
+        assert_eq!(fixture.deploy(&fixture.root, "fresh"), 0);
+        fixture.assert_activated(&fixture.stage);
+        assert!(!fixture.root.join("JchTools.exe").exists());
+        assert_eq!(fs::read_to_string(journal.join(PENDING)).unwrap(), target);
+        if target.is_empty() {
+            assert_eq!(
+                fs::read_to_string(fixture.stage.join(".jchtools-deployment-isolated")).unwrap(),
+                "JchTools-deployment-18000\n"
+            );
+        }
+    }
 }
 
 #[test]
@@ -318,7 +337,7 @@ fn commit_keeps_cleanup_marker_when_backup_cannot_be_removed() {
         saved: Some(saved.clone()),
         installed: false,
     });
-    swap.finish(true);
+    swap.finish(true).unwrap();
     assert!(journal.join(CLEANUP).is_file());
     assert!(!journal.join(PENDING).exists());
     assert!(saved.is_file());
@@ -326,6 +345,32 @@ fn commit_keeps_cleanup_marker_when_backup_cannot_be_removed() {
     assert_eq!(fixture.deploy(&fixture.root, "fresh"), 0);
     fixture.assert_activated(&fixture.root);
     assert!(!journal.exists(), "下次部署应清理已提交的旧备份");
+}
+
+#[test]
+fn failed_cleanup_marker_creation_preserves_the_pending_backup() {
+    let fixture = Fixture::new();
+    let journal = fixture.root.join("JchTools-deployment-18002");
+    let mut swap = Swap::begin(journal.clone(), ".").unwrap();
+    fs::create_dir(journal.join(CLEANUP)).unwrap();
+    let saved = journal.join("0");
+    fs::write(&saved, b"old").unwrap();
+    let hold = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&saved)
+        .unwrap();
+    swap.files.push(Change {
+        target: fixture.root.join("JchTools.exe"),
+        saved: Some(saved.clone()),
+        installed: true,
+    });
+    assert!(swap.finish(true).is_err());
+    drop(hold);
+    assert_eq!(fs::read(journal.join(PENDING)).unwrap(), b".");
+    assert_eq!(fixture.deploy(&fixture.root, "fresh"), 0);
+    fixture.assert_activated(&fixture.stage);
+    assert_eq!(fs::read(saved).unwrap(), b"old");
 }
 
 #[test]
@@ -345,7 +390,7 @@ fn rollback_failure_keeps_pending_journal() {
         saved: Some(saved.clone()),
         installed: false,
     });
-    swap.finish(false);
+    assert!(swap.finish(false).is_err());
     assert!(journal.join(PENDING).is_file());
     assert!(saved.is_file());
     drop(hold);

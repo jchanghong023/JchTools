@@ -57,8 +57,15 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::read_configuration(path, |e| Err(format!("剪贴板配置无效：{e}")))
+    }
+
+    fn read_configuration(
+        path: &Path,
+        invalid: impl FnOnce(serde_json::Error) -> Result<Self, String>,
+    ) -> Result<Self, String> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("剪贴板配置无效：{e}")),
+            Ok(bytes) => serde_json::from_slice(&bytes).or_else(invalid),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("无法读取剪贴板配置：{e}")),
         }
@@ -323,7 +330,25 @@ impl Settings {
     pub fn save_configuration(&self, path: &Path) -> Result<(), String> {
         let _lock = lock_configuration(path)?;
         // 用户明确保存时仍能修复无法解析的旧配置；合法的接收进度以最新磁盘值为准。
-        let mut merged = Self::load(path).unwrap_or_else(|_| self.clone());
+        let mut merged = Self::read_configuration(path, |error| {
+            tracing::warn!(
+                event = "cross_clipboard_configuration_invalid",
+                path = %path.display(),
+                line = error.line(),
+                column = error.column(),
+                "配置格式损坏，按本次明确保存的设置重新写入"
+            );
+            Ok(self.clone())
+        })
+        .map_err(|error| {
+            tracing::warn!(
+                event = "cross_clipboard_configuration_read_failed",
+                path = %path.display(),
+                %error,
+                "无法核对最新接收进度，已停止保存"
+            );
+            format!("{error}。未保存设置，请稍后重试。")
+        })?;
         if merged.repository != self.repository || merged.paused != self.paused {
             merged.revision = merged.revision.wrapping_add(1);
             merged.repository.clone_from(&self.repository);

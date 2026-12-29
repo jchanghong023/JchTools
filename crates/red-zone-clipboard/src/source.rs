@@ -96,12 +96,29 @@ pub(super) struct Watch {
 
 type Ready = mpsc::SyncSender<Result<(), &'static str>>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Event {
+    Changed(u32),
+    Failed,
+}
+
+// 订阅成功后，只有收到停止信号才算正常退出；线程展开时也要唤醒后台。
+struct Listening<'a>(Option<&'a dyn Fn(Event)>);
+
+impl Drop for Listening<'_> {
+    fn drop(&mut self) {
+        if let Some(notify) = self.0 {
+            notify(Event::Failed);
+        }
+    }
+}
+
 impl Watch {
-    pub(super) fn start(on_change: impl Fn(u32) + Send + 'static) -> Result<Self, String> {
+    pub(super) fn start(on_change: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
         Self::start_with(on_change, listen)
     }
 
-    pub(super) fn start_with<F: Fn(u32) + Send + 'static>(
+    pub(super) fn start_with<F: Fn(Event) + Send + 'static>(
         on_change: F,
         run_listener: impl FnOnce(u64, &OwnedHandle, &Ready, F) + Send + 'static,
     ) -> Result<Self, String> {
@@ -224,7 +241,7 @@ impl Drop for Listener {
     }
 }
 
-fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl Fn(u32)) {
+fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl Fn(Event)) {
     let started = Instant::now();
     // The built-in static class supplies DefWindowProc behavior. We consume
     // WM_CLIPBOARDUPDATE in this thread's queue, so no callback pointer in the HWND is needed.
@@ -281,6 +298,7 @@ fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl 
     if ready.send(Ok(())).is_err() {
         return;
     }
+    let mut listening = Listening(Some(&on_change));
     let handle = stop.as_raw_handle();
     let mut msg = MSG::default();
     loop {
@@ -297,6 +315,7 @@ fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl 
             )
         };
         if event == WAIT_OBJECT_0 {
+            listening.0 = None;
             break;
         }
         if event == WAIT_FAILED {
@@ -312,6 +331,14 @@ fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl 
             continue;
         }
         if msg.message == WM_QUIT {
+            tracing::error!(
+                operation_id,
+                component = COMPONENT,
+                peer = PEER,
+                stage = "WM_QUIT",
+                outcome = "listener_exited",
+                "剪贴板监听收到意外退出消息"
+            );
             break;
         }
         if msg.hwnd == window && msg.message == WM_CLIPBOARDUPDATE {
@@ -327,7 +354,7 @@ fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl 
                     sequence = current,
                     "clipboard_notification"
                 );
-                on_change(current);
+                on_change(Event::Changed(current));
             }
         } else {
             // SAFETY: 消息来自当前线程的 PeekMessageW，结构在调用期间有效。

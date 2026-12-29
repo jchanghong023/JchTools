@@ -156,6 +156,40 @@ fn cancelled_recognition_discards_late_text_and_reports_only_json_error() {
 }
 
 #[test]
+fn cancelled_short_redirected_text_leaves_nothing_for_exit_to_flush() {
+    struct Pipe<'a>(&'a AtomicBool, usize);
+    impl Write for Pipe<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert_eq!(bytes, b"text");
+            self.1 += 1;
+            self.0.store(true, Ordering::Release);
+            Err(io::ErrorKind::Interrupted.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("重定向通道不能再次刷新")
+        }
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut pipe = Pipe(&cancel, 0);
+    let mut console = io::LineWriter::new(Vec::new());
+    let mut stderr = Vec::new();
+    let code = run_inner(
+        &args(&["--stdin"]),
+        &ok_recognize("text"),
+        || Ok(Arc::clone(&cancel)),
+        &|| jchtools_foundation::logging::FlushOnDrop,
+        super::stdout_target(false, &mut console, &mut pipe),
+        &mut stderr,
+    );
+    assert_eq!(code, 1);
+    assert_eq!(pipe.1, 1);
+    console.flush().expect("退出清理");
+    assert!(console.get_ref().is_empty());
+}
+
+#[test]
 fn cancellation_during_partial_output_stops_before_remaining_json() {
     struct CancellingWriter<'a>(&'a AtomicBool, Vec<u8>);
     impl Write for CancellingWriter<'_> {

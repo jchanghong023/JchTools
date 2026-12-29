@@ -184,6 +184,7 @@ begin
   Cli := ExpandConstant('{localappdata}\Microsoft\WindowsApps\jchocr.exe');
 #endif
   RememberCli;
+  RememberIcon;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -317,10 +318,11 @@ begin
   try
     if not WriteMarker(WorkerDir + 'activation-started', Attempt) then Abort;
     ActivatePackage;
+    PublishRequiredEntries(WorkerDir);
     PackageReady := True;
     Result := True;
   except
-    Log('本轮未核实新版落位：' + GetExceptionMessage);
+    Log('本轮未核实新版落位或入口，未切换卸载登记：' + GetExceptionMessage);
   end;
   if not Result then
   begin
@@ -337,15 +339,16 @@ begin
     Installed := FileExists(ActiveDir + '\' + DesktopExe) and
       ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir);
 #ifndef ReviewRemediationRoot
-    Installed := Installed and ShortcutHasTarget(VerifiedMainLink, ActiveDir + '\' + DesktopExe) and
-      WriteMarker(WorkerDir + 'verified-start-link', VerifiedMainLink);
+    Installed := Installed and ShortcutHasTarget(VerifiedMainLink, ActiveDir + '\' + DesktopExe);
 #endif
   except
+    Installed := False;
     Log('本轮未核实新版入口：' + GetExceptionMessage);
   end;
   ReleaseLease;
   if Installed then
   begin
+    RetirePriorIcon;
     if (not IsolatedInstall and CanLaunch) or WriteMarker(WorkerDir + 'no-launch', Attempt) then
       WriteMarker(WorkerDir + 'installed.result', ActiveDir + '\' + DesktopExe);
   end;

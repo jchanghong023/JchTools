@@ -1794,7 +1794,7 @@ fn handle_rejects_malformed_empty_and_poisoned_inputs() {
 #[test]
 fn watchdog_stopping_with_no_engine_reports_stopped() {
     let (sender, receiver) = mpsc::channel();
-    spawn_broker_watchdog(
+    let watchdog = spawn_broker_watchdog(
         Arc::new(Mutex::new(None)),
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicUsize::new(0)),
@@ -1807,6 +1807,7 @@ fn watchdog_stopping_with_no_engine_reports_stopped() {
     receiver
         .recv_timeout(Duration::from_secs(3))
         .expect("空引擎停止后看门狗应报告已回收");
+    watchdog.join().unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1855,7 +1856,7 @@ fn poisoned_engine_lock_is_staged_in_control_and_dispatch() {
         &AtomicBool::new(false),
         &mut pipe,
         &json!({}),
-        &json!({"id":"e1","command":"extract"}),
+        json!({"id":"e1","command":"extract"}),
         Path::new("synthetic-root"),
         Instant::now(),
     );

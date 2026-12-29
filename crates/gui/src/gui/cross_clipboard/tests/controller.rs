@@ -108,6 +108,7 @@ struct MemoryRuntime {
     io: Arc<Mutex<Transport>>,
     jobs: RefCell<VecDeque<Job>>,
     drop_tick: RefCell<Option<Tick>>,
+    restore_tick: RefCell<Option<Tick>>,
     receive_tick: RefCell<Option<Tick>>,
     paused: Cell<bool>,
     #[cfg(windows)]
@@ -124,6 +125,7 @@ impl MemoryRuntime {
             io: Arc::default(),
             jobs: RefCell::default(),
             drop_tick: RefCell::default(),
+            restore_tick: RefCell::default(),
             receive_tick: RefCell::default(),
             paused: Cell::default(),
             #[cfg(windows)]
@@ -137,6 +139,7 @@ impl MemoryRuntime {
     fn slot(&self, timer: Slot) -> &RefCell<Option<Tick>> {
         match timer {
             Slot::Drop => &self.drop_tick,
+            Slot::Restore => &self.restore_tick,
             Slot::Receive => &self.receive_tick,
         }
     }
@@ -152,6 +155,7 @@ impl MemoryRuntime {
     fn fire(&self, timer: Slot) {
         let tick = match timer {
             Slot::Drop => self.drop_tick.take(),
+            Slot::Restore => self.restore_tick.take(),
             Slot::Receive => self.receive_tick.borrow().clone(),
         };
         if let Some(tick) = tick {
@@ -243,6 +247,8 @@ fn configure(c: &Rc<ClipboardController<MemoryRuntime>>, ui: &AppWindow, repo: &
             .push_back(Ok("已装配".into()));
     }
     ui.clip().invoke_save_repository(repo.into());
+    let save = c.runtime.jobs.borrow_mut().pop_back().unwrap();
+    save();
     #[cfg(windows)]
     {
         let apply = c.runtime.jobs.borrow_mut().pop_back().unwrap();
@@ -460,6 +466,12 @@ fn changing_configuration_cancels_old_connection_probe_and_pause_is_persisted() 
             .push_back(Ok("已装配".into()));
     }
     ui.clip().invoke_pause_changed(true);
+    assert!(!ui.clip().get_paused());
+    assert!(!ui.clip().get_can_toggle_pause());
+    assert!(!ui.clip().get_can_configure());
+    assert!(c.runtime.run());
+    assert!(ui.clip().get_can_toggle_pause());
+    assert!(ui.clip().get_can_configure());
     #[cfg(windows)]
     assert!(c.runtime.run());
     assert!(ui.clip().get_paused());
@@ -494,6 +506,47 @@ fn closing_controller_cancels_pending_send_even_when_worker_already_exists() {
 }
 
 #[test]
+fn startup_configuration_recovery_restores_paused_repository_and_keeps_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = transport::settings_path(dir.path()).unwrap();
+    std::fs::create_dir_all(&path).unwrap();
+    let (ui, c) = controller(Ok(dir.path().to_path_buf()));
+    assert!(ui.clip().get_error().contains("无法读取剪贴板配置"));
+    ui.clip().set_address("git@host:draft".into());
+    std::fs::remove_dir(&path).unwrap();
+    Settings {
+        repository: "git@host:paused".into(),
+        paused: true,
+        ..Settings::default()
+    }
+    .save(&path)
+    .unwrap();
+    c.runtime.fire(Slot::Restore);
+    assert!(c.runtime.run());
+    assert!(ui.clip().get_error().is_empty());
+    assert_eq!(ui.clip().get_repository(), "git@host:paused");
+    assert_eq!(ui.clip().get_address(), "git@host:draft");
+    assert!(ui.clip().get_paused());
+}
+
+#[test]
+fn failed_pause_restores_controls_without_publishing_an_unsaved_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, c) = controller(Ok(dir.path().to_path_buf()));
+    configure(&c, &ui, "git@host:repo");
+    let path = transport::settings_path(dir.path()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    ui.clip().invoke_pause_changed(true);
+    assert!(!ui.clip().get_can_configure());
+    assert!(c.runtime.run());
+    assert!(ui.clip().get_can_configure());
+    assert!(!ui.clip().get_paused());
+    assert!(!ui.clip().get_error().is_empty());
+    assert_eq!(ui.clip().get_repository(), "git@host:repo");
+}
+
+#[test]
 fn unavailable_configuration_does_not_publish_unsaved_repository() {
     let (ui, _controller) = controller(Err("无配置目录".into()));
     assert_eq!(ui.clip().get_error().as_str(), "无配置目录");
@@ -514,7 +567,14 @@ fn receiver_does_not_observe_hidden_pages_and_never_applies_an_old_generation() 
         .attach
         .push_back(Err("后台启动失败".into()));
     ui.clip().invoke_save_repository("git@host:repo".into());
-    c.runtime.run();
+    assert!(ui.clip().get_repository().is_empty());
+    assert!(!ui.clip().get_can_configure());
+    ui.clip()
+        .invoke_save_repository("git@host:duplicate".into());
+    assert!(c.runtime.run());
+    assert_eq!(ui.clip().get_repository().as_str(), "git@host:repo");
+    assert!(ui.clip().get_can_configure());
+    assert!(c.runtime.run());
     assert!(ui.clip().get_error().contains("后台启动失败"));
     c.runtime.fire(Slot::Receive);
     assert!(!c.runtime.run());
@@ -631,6 +691,7 @@ fn exiting_with_queued_remote_log_copy_does_not_touch_the_clipboard() {
         .endpoint
         .push_back(("clipboard:log:5", Ok(serde_json::to_string(&row).unwrap())));
     ui.clip().invoke_save_repository("git@host:repo".into());
+    assert!(c.runtime.run());
     assert!(c.runtime.run());
     c.runtime.visible.set(true);
     ui.set_active_page(PageKey::CrossClipboard);

@@ -478,10 +478,24 @@ impl<'a> Session<'a> {
         if output.status.success() && !output.stdout_truncated {
             return Ok(());
         }
-        let explicitly_rejected = output.stdout.split(|byte| *byte == b'\n')
-            .any(|line| line.starts_with(b"!\t"));
-        let error = git_error(stage, &output.stderr);
-        if explicitly_rejected || error.contains("远端分支已变化") || error.contains("远端拒绝过大的请求") {
+        // --porcelain 将租约冲突写在标准输出的拒绝行，标准错误可能只有通用失败提示。
+        let rejection = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .find(|line| line.starts_with(b"!\t"));
+        let explicitly_rejected = rejection.is_some();
+        let error = match rejection {
+            Some(line)
+                if line
+                    .strip_suffix(b"\r")
+                    .unwrap_or(line)
+                    .ends_with(b"(stale info)") =>
+            {
+                format!("{stage}失败：{STALE_BRANCH}")
+            }
+            _ => git_error(stage, &output.stderr),
+        };
+        if explicitly_rejected || error.ends_with(STALE_BRANCH) || error.contains("远端拒绝过大的请求") {
             Err(error)
         } else {
             Err(unconfirmed(error))
@@ -712,11 +726,13 @@ fn object_id(output: Vec<u8>) -> Result<String, String> {
     Ok(text)
 }
 
+const STALE_BRANCH: &str = "远端分支已变化，本次未覆盖，请检查后重新发送。";
+
 fn git_error(stage: &str, stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     let has = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
     let reason = if has(&["(stale info)"]) {
-        "远端分支已变化，本次未覆盖，请检查后重新发送。"
+        STALE_BRANCH
     } else if has(&[
         "error: 413",
         "http 413",

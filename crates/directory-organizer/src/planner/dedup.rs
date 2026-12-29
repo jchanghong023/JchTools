@@ -158,7 +158,7 @@ pub(super) fn deduplicate(job: &mut Job, identities: &mut HashSet<String>) -> Re
     );
     // C-04：既有硬链接保护由扫描标识决定，不依赖组内最终保留者。
     // 保留者是独立文件时，同物理文件的两个目录项仍不得作为独立副本删除。
-    // 另一链接可能不在启用的名称候选中；只查询既有扫描记录，不扩大哈希范围。
+    // 另一链接可能已列入清理计划或不在名称候选中；查询全部扫描记录，不扩大哈希范围。
     let needs_link_check = groups.iter().any(|group| {
         group
             .duplicates
@@ -167,7 +167,7 @@ pub(super) fn deduplicate(job: &mut Job, identities: &mut HashSet<String>) -> Re
     });
     let linked_identities: HashSet<String> = if needs_link_check {
         let mut statement = job.db.conn.prepare(
-            "SELECT identity FROM files WHERE links>=2 AND (active=1 OR id IN (SELECT id FROM hash_candidates)) GROUP BY identity HAVING COUNT(*)>1",
+            "SELECT identity FROM files WHERE links>=2 GROUP BY identity HAVING COUNT(*)>1",
         )?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         let mut identities = HashSet::new();

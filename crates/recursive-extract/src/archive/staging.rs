@@ -100,15 +100,35 @@ impl Staging {
         }
         bail!("可表示的同卷解压临时区容器序号已用尽")
     }
+
+    fn owns_directory(&self) -> bool {
+        match fs::read_to_string(self.directory.join("OWNER")) {
+            Ok(owner) if owner == self.owner => true,
+            Ok(_) => {
+                tracing::debug!(event = "archive_staging_cleanup_skipped", path = %self.directory.display(), "工作区归属已变更，保留目录");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "archive_staging_cleanup_failed", stage = "read_owner",
+                    path = %self.directory.display(), error_kind = ?error.kind(),
+                    error_code = error.raw_os_error(), reason = %error,
+                    "无法读取工作区归属标记，保留目录"
+                );
+                self.context
+                    .emit(jchtools_file_core::control::Event::Error(format!(
+                    "本次解压临时区清理失败，已保留目录：{}；原因：无法读取归属标记 OWNER：{error}",
+                    self.directory.display()
+                )));
+                false
+            }
+        }
+    }
 }
+
 impl Drop for Staging {
     fn drop(&mut self) {
-        if !self.initialized
-            || fs::read_to_string(self.directory.join("OWNER"))
-                .ok()
-                .as_deref()
-                == Some(self.owner.as_str())
-        {
+        if !self.initialized || self.owns_directory() {
             // 内容清空后才移除标记；清理失败的残留仍须被后续扫描识别并保护。
             tracing::debug!(event = "archive_staging_cleanup_started", path = %self.directory.display(), initialized = self.initialized, "开始清理本次归档暂存区");
             let cleanup = if self.initialized {

@@ -2,7 +2,7 @@
 
 use crate::service::autostart::{autostart_update_required, AutostartValue};
 use crate::service::inference::{
-    ocr_error, redact_user_path, reload_plan, reuse_inference, stop_background_with_retry,
+    ocr_error, redact_user_path, reload_plan, reuse_inference, stop_background_retrying,
     verify_component, verify_font_assets, verify_manifest_file, warm_up_failure, worker,
     ReloadPlan, WORKER_STOP_ATTEMPTS,
 };

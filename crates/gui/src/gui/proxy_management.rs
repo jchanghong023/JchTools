@@ -275,6 +275,14 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
         .to_owned();
         if definition.unavailable {
             row.status = EnvStatus::Unavailable;
+            if enabled {
+                tracing::warn!(event = "proxy_env_check_incomplete", name, scope = %row.source,
+                    "代理环境变量生效值无法读取，跳过该项同步");
+                plan.notes.push(format!(
+                    "检查不完整：{name} 的{}生效值无法确认，跳过该项同步。",
+                    row.source
+                ));
+            }
             if user.unavailable && machine.raw.is_some() {
                 row.value = format!("{}；系统级：{}（未确认生效）", row.value, display_env(machine));
             }
@@ -1270,7 +1278,7 @@ mod tests {
                 ["symbolic-ref", "--quiet", "HEAD"] => (1, String::new()),
                 ["remote"] => (0, "origin\n".into()),
                 ["remote", "get-url", "--", "origin"] => (0, "https://repo.invalid/project\n".into()),
-                ["config", "--global", "--includes", "--null", "--show-origin", "--show-scope", "--get-all", "http.proxy"] => {
+                ["config", "--includes", "--null", "--show-origin", "--show-scope", "--get-all", "http.proxy"] => {
                     let mut text = String::new();
                     if let Some(value) = self.git_value.borrow().as_deref() {
                         text.push_str(&format!("global\0file:synthetic.cfg\0{value}\0"));
@@ -2380,6 +2388,26 @@ mod tests {
         assert!(!ui.get_proxy_sync_available());
         assert_eq!(ui.get_proxy_env_http_status().as_str(), "只显示");
         assert!(ui.get_proxy_conclusion().contains("只显示配置"));
+    }
+
+    #[test]
+    fn unreadable_effective_variable_prevents_an_all_clear_sync_preview() {
+        let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), Some("127.0.0.1"));
+        for user_unavailable in [true, false] {
+            let mut values = env(
+                [None, Some("http://shared:8080"), None, Some("127.0.0.1")],
+                [None; 4],
+            );
+            values.user[0].unavailable = user_unavailable;
+            values.machine[0].unavailable = !user_unavailable;
+            let (rows, plan) = plan_env(&proxy, values);
+            assert_eq!(rows[0].status.label(), "无法确认");
+            assert!(plan.changes.is_empty());
+            let preview = sync_confirm_text(&plan);
+            assert!(preview.contains("检查不完整"), "{preview}");
+            assert!(preview.contains("http_proxy"), "{preview}");
+            assert!(!preview.contains("已与系统代理一致"), "{preview}");
+        }
     }
 
     #[test]

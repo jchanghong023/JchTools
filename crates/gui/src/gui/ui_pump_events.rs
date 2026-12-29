@@ -137,15 +137,23 @@ impl UiPump {
                     self.finish_md_confirm(ui, text);
                 }
                 Event::MdDone(text) => {
+                    pending_status = None;
                     if self.apply_converter_terminal(ui, &text) {
                         if ui.get_active_page() != PageKey::MarkdownConverter {
                             ui.set_task_feedback(
                                 format!("转 Markdown：{}", ui.get_convert_status()).into(),
                             );
+                            // 转换有独立日志和指标，不把当前页共享字段写入转换历史。
+                            super::wiring::restore_after_background_task(
+                                ui,
+                                &self.state.borrow(),
+                                super::Tool::MarkdownConverter,
+                                &self.out,
+                            );
+                            self.log_dirty.set(false);
                         }
                         continue;
                     }
-                    pending_status = None;
                     terminal = true;
                     self.finish_md_task(ui, text);
                 }

@@ -181,7 +181,8 @@ function Assert-XbergBaseMembers([object[]]$Components, [string]$RepositoryRoot)
 function Expand-XbergComponent([string]$Archive, [object]$Component, [string]$Stage) {
     $members = Get-XbergMemberMap $Component
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    $Stage = ConvertTo-WindowsFileSystemPath $Stage
+    $zip = [IO.Compression.ZipFile]::OpenRead((ConvertTo-WindowsFileSystemPath $Archive))
     try {
         foreach ($entry in $zip.Entries) {
             $prefix = 'xberg-cli-x86_64-pc-windows-msvc/'
@@ -192,8 +193,8 @@ function Expand-XbergComponent([string]$Archive, [object]$Component, [string]$St
                 $members[$path].path -cne $path -or $entry.Length -ne $members[$path].size_bytes -or
                 (($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000 -or
                 ($entry.ExternalAttributes -band 0x400) -ne 0) {throw "Xberg ZIP 成员重复、不安全或与清单不同：$path"}
-            $target = Join-Path $Stage $path
-            if (Test-Path -LiteralPath $target) {
+            $target = [IO.Path]::Combine($Stage, $path.Replace('/','\'))
+            if ([IO.File]::Exists($target)) {
                 # 共享成员只提取一次，但两个归档均须各自与锁定摘要匹配。
                 $source = $entry.Open()
                 $hash = [Security.Cryptography.SHA256]::Create()
@@ -202,7 +203,7 @@ function Expand-XbergComponent([string]$Archive, [object]$Component, [string]$St
                 if ($digest -cne $members[$path].sha256) {throw "Xberg ZIP 共用成员 SHA-256 不匹配：$path"}
                 continue
             }
-            New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
             $source = $entry.Open()
             try {
                 $output = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
@@ -288,9 +289,10 @@ function Install-XbergBaseFiles([string]$Stage, [string]$Destination, [string]$R
 }
 
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-if ($ValidateOnly) {Assert-XbergPackage ([IO.Path]::GetFullPath($Destination)) $repository; return}
+$Destination = Resolve-WindowsBuildPath $Destination
+if ($ValidateOnly) {Assert-XbergPackage $Destination $repository; return}
 if (-not $CacheDirectory) {$CacheDirectory = Join-Path $repository '.tmp/xberg-release-cache'}
-$CacheDirectory = [IO.Path]::GetFullPath($CacheDirectory)
+$CacheDirectory = Resolve-WindowsBuildPath $CacheDirectory
 $cacheRoot = [IO.Path]::Combine($repository, '.tmp')
 if (-not $CacheDirectory.StartsWith($cacheRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Xberg 缓存目录必须位于仓库 .tmp 下'
@@ -300,7 +302,6 @@ for ($dir = $CacheDirectory; $dir -ne $repository; $dir = [IO.Path]::GetDirector
         throw "拒绝通过重解析点写入 Xberg 缓存：$dir"
     }
 }
-$Destination = [IO.Path]::GetFullPath($Destination)
 New-Item -ItemType Directory -Path $CacheDirectory -Force | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -357,12 +358,12 @@ try {
     [IO.File]::WriteAllText((Join-Path $stage 'jchtools-xberg-release.json'), ($receipt | ConvertTo-Json -Depth 12) + "`n", (New-Object Text.UTF8Encoding($false)))
     if ($FreshDestination) {
         # 只提交本次严格按成员清单展开的新目录；组装器在最终载荷位置复验。
-        [IO.Directory]::Move($stage, $Destination)
+        [IO.Directory]::Move((ConvertTo-WindowsFileSystemPath $stage), (ConvertTo-WindowsFileSystemPath $Destination))
     } else {
         Install-XbergBaseFiles $stage $Destination $repository
     }
     if (-not $Offline) {Save-XbergCacheLock $selectedRelease $cacheLock}
     Write-Host "已准备 Xberg 基础运行资产：$($release.tag_name)（document + snapshot，不下载 media/audio ZIP）"
 } finally {
-    Remove-Item -LiteralPath $workspace -Recurse -Force
+    Remove-Item -LiteralPath (ConvertTo-WindowsFileSystemPath $workspace) -Recurse -Force
 }

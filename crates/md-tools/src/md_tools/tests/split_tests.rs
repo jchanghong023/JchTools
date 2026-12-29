@@ -300,6 +300,62 @@ fn split_detects_conflicts_and_refuses_without_confirmation() {
     verify_split_output(&root.join("doc.md"), &out_dir, 2, 5);
 }
 
+#[test]
+fn split_only_replaces_preflight_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("doc.md");
+    fs::write(&input, "abcdef").unwrap();
+    let first = dir.path().join("doc_001.md");
+    let second = dir.path().join("doc_002.md");
+    fs::write(&first, "旧分片").unwrap();
+    let control = Control::default();
+    let plan = plan_splits(&input, 3, &control).unwrap();
+    let prepared =
+        crate::md_tools::PreparedSplit::inspect(&input, plan, dir.path(), &control).unwrap();
+    assert_eq!(prepared.conflicts(), std::slice::from_ref(&first));
+    fs::write(&second, "确认期间新增").unwrap();
+    assert!(prepared.run(true, &control, &|_| Ok(())).is_err());
+    assert_eq!(fs::read(first).unwrap(), b"abc");
+    assert_eq!(fs::read_to_string(second).unwrap(), "确认期间新增");
+    assert!(no_temp_files(dir.path()).is_empty());
+}
+
+#[test]
+fn split_preserves_unconfirmed_part_created_during_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("doc.md");
+    fs::write(&input, "abc").unwrap();
+    let control = Control::default();
+    let plan = plan_splits(&input, 3, &control).unwrap();
+    let target = dir.path().join("doc_001.md");
+    let result = run_split(&input, &plan, dir.path(), false, &control, &|_, _| {
+        fs::write(&target, "其他任务")?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(target).unwrap(), "其他任务");
+    assert!(no_temp_files(dir.path()).is_empty());
+}
+
+#[test]
+fn split_rejects_backwards_bounds_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("doc.md");
+    fs::write(&input, "abcdef").unwrap();
+    let plan = SplitPlan {
+        bounds: vec![3, 2, 6],
+        limit: 4,
+    };
+    let out = dir.path().join("parts");
+    assert!(
+        run_split(&input, &plan, &out, false, &Control::default(), &|_, _| Ok(
+            ()
+        ))
+        .is_err()
+    );
+    assert!(!out.join("doc_001.md").exists());
+}
+
 // 覆盖 M-10（原文件不修改、不删除）
 #[test]
 fn split_keeps_source_untouched() {

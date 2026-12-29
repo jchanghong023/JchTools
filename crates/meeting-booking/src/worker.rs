@@ -781,9 +781,13 @@ fn serve<T>(argument: Option<&str>, listen: impl FnOnce(&str) -> Result<T>) -> R
 }
 
 fn start_registered(id: &str) -> Result<()> {
+    start_registered_with(id, || sleep(Duration::from_secs(1)))
+}
+
+fn start_registered_with(id: &str, mut retry: impl FnMut()) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let guard = loop {
-        if let Some(guard) = store::lease()? {
+        if let Some(guard) = retry_storage(id, "申请租约", store::lease, &mut retry)? {
             break guard;
         }
         if Instant::now() >= deadline {
@@ -793,13 +797,21 @@ fn start_registered(id: &str) -> Result<()> {
     };
     use jchtools_foundation::background_runtime::Status;
     publish_status(Status::Starting, None);
-    change(id, |t| {
-        if t.launched == 0 || !t.phase.active() {
-            return Err("任务已结束".into());
-        }
-        t.launched = 0;
-        Ok(())
-    })?;
+    // 启动方已提交任务。持有租约重试本地事务，每次重新核对任务身份。
+    retry_storage(
+        id,
+        "确认启动",
+        || {
+            change(id, |t| {
+                if t.launched == 0 || !t.phase.active() {
+                    return Err("任务已结束".into());
+                }
+                t.launched = 0;
+                Ok(())
+            })
+        },
+        retry,
+    )?;
     run_registered(id, guard)
 }
 
@@ -856,24 +868,53 @@ fn recover_once() -> Result<()> {
     Ok(())
 }
 
-fn run_registered(id: &str, guard: std::fs::File) -> Result<()> {
+fn retry_storage<T>(
+    id: &str,
+    stage: &str,
+    mut operation: impl FnMut() -> Result<T>,
+    mut retry: impl FnMut(),
+) -> Result<T> {
     use jchtools_foundation::background_runtime::Status;
-    let _scope = tracing::info_span!("meeting_worker", task_id = id).entered();
-    let success = loop {
-        match run(id, api::open) {
-            Ok(success) => break success,
+    let mut retrying = false;
+    loop {
+        match operation() {
             Err(reason) if reason == store::DB => {
                 publish_status(Status::Failed, Some("无法访问预约状态，稍后恢复"));
                 tracing::error!(
                     event = "meeting_storage_retry",
                     task = id,
+                    stage,
+                    reason,
                     "无法访问预约状态，稍后恢复"
                 );
-                sleep(Duration::from_secs(1));
+                retrying = true;
+                retry();
             }
-            Err(reason) => return Err(reason),
+            result => {
+                if retrying {
+                    tracing::info!(
+                        event = "meeting_storage_retry_finished",
+                        task = id,
+                        stage,
+                        success = result.is_ok(),
+                        "预约存储重试结束"
+                    );
+                }
+                return result;
+            }
         }
-    };
+    }
+}
+
+fn run_registered(id: &str, guard: std::fs::File) -> Result<()> {
+    use jchtools_foundation::background_runtime::Status;
+    let _scope = tracing::info_span!("meeting_worker", task_id = id).entered();
+    let success = retry_storage(
+        id,
+        "执行预约",
+        || run(id, api::open),
+        || sleep(Duration::from_secs(1)),
+    )?;
     publish_status(Status::Pending, None);
     drop(guard);
     tracing::info!(event = "meeting_end", task = id, success, "会议预约结束");

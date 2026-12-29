@@ -44,7 +44,7 @@ export global ClipBridge {
     in property <bool> can-send;
     in property <bool> can-configure: true;
     in property <bool> can-test: true;
-    in property <bool> can-toggle-pause: true;
+    out property <bool> can-toggle-pause: root.can-configure;
     in property <string> test-feedback;
     in property <int> focus-request;
     in property <string> status;
@@ -198,7 +198,7 @@ export component CrossClipboardPage inherits ScrollView {
                         horizontal-stretch: 1; spacing: 2px;
                         Label { text: "仓库配置"; typography: TextRole.section; }
                         Muted {
-                            text: root.saved-address == "" ? "尚未设置仓库地址" : root.configuration-open ? "已设置仓库地址" : "已保存仓库地址";
+                            text: !ClipBridge.can-configure ? "正在保存配置…" : root.saved-address == "" ? "尚未设置仓库地址" : root.configuration-open ? "已设置仓库地址" : "已保存仓库地址";
                         }
                     }
                     if root.saved-address != "" && !ClipBridge.paused: AppButton {
@@ -232,7 +232,7 @@ export component CrossClipboardPage inherits ScrollView {
                         }
                         AppButton {
                             text: "测试连接";
-                            enabled: root.confirm-kind == 0 && ClipBridge.can-test && ClipBridge.address != "";
+                            enabled: root.confirm-kind == 0 && ClipBridge.can-configure && ClipBridge.can-test && ClipBridge.address != "";
                             clicked => { ClipBridge.test-connection(ClipBridge.address); }
                         }
                         AppButton {

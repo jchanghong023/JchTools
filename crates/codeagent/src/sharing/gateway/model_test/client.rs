@@ -1,5 +1,6 @@
 //! CS-20：作为普通客户端访问固定中心，仅读取有界 SSE 事件，不保存正文。
-use super::super::{http, response, transport, Fault, IO_POLL};
+use super::super::{has_output, http, response, transport, Fault, IO_POLL};
+use crate::sharing::{FIRST_OUTPUT_LIMIT, OUTPUT_IDLE_LIMIT, REQUEST_LIMIT};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::io::{self, BufReader, Read, Write};
@@ -125,7 +126,8 @@ impl Request {
         cancel: &dyn Fn() -> bool,
         mut preview: impl FnMut(&str, &str),
     ) -> Outcome {
-        let time = http::Time::new(started + Duration::from_secs(300), cancel, started);
+        let time = http::Time::new(started + REQUEST_LIMIT, cancel, started);
+        time.set_event_deadline(started + FIRST_OUTPUT_LIMIT);
         self.client.complete(
             &self.bodies[index],
             started,
@@ -261,6 +263,9 @@ pub(super) fn receive(
         if finished {
             return Err(Fault::Broken.into());
         }
+        if has_output(&chunk) {
+            time.set_event_deadline(arrival.get() + OUTPUT_IDLE_LIMIT);
+        }
         let choice = &chunk["choices"][0];
         // 速度按首末输出片段的间隔计算，首正文耗时单独记录。
         if ["content", "reasoning_content"].iter().any(|field| {
@@ -285,6 +290,5 @@ pub(super) fn receive(
             }
             finished = true;
         }
-        time.activity(Instant::now());
     }
 }

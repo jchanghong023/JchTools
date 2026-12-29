@@ -80,10 +80,10 @@ export component SettingsPage inherits ScrollView {
     in property <bool> open-welink-key;
     content-y: root.open-welink-key ? min(0px, max(-key-heading.y, root.visible-height - root.content-height)) : 0px;
     in property <BackgroundView> background-view;
-    in property <bool> busy;
+    in property <bool> settings-check-enabled;
+    in property <bool> settings-repair-enabled;
     in property <int> confirm-kind;
     in property <bool> convert-initializing;
-    in property <bool> convert-preparing;
     in property <string> convert-runtime-dir;
     in property <bool> convert-runtime-saving;
     in property <bool> settings-audio-failed;
@@ -212,7 +212,7 @@ export component SettingsPage inherits ScrollView {
                         wrap: char-wrap;
                     }
                     AppButton {
-                        text: "检查 / 修复组件"; enabled: !root.snap-initializing && root.confirm-kind == 0;
+                        text: "检查 / 修复组件"; enabled: root.settings-repair-enabled;
                         clicked => { root.snap-initialize(); }
                     }
                     AppButton {
@@ -332,9 +332,7 @@ export component SettingsPage inherits ScrollView {
                     detail: root.settings-release == "" ? "随安装包提供的文档与 OCR 组件" : root.settings-release;
                     AppButton {
                         text: "检查已安装组件";
-                        enabled: root.confirm-kind == 0 && (root.settings-loaded || root.settings-load-failed)
-                            && !root.busy && !root.convert-initializing && !root.convert-preparing
-                            && !root.convert-runtime-saving && !root.snap-initializing;
+                        enabled: root.settings-check-enabled;
                         clicked => { root.settings-action("check"); }
                     }
                 }
@@ -380,7 +378,7 @@ export component SettingsPage inherits ScrollView {
                     }
                     AppButton {
                         text: root.settings-audio-failed ? "重试音频资产下载" : "下载 / 补齐音频转写资产";
-                        enabled: root.settings-download-enabled && root.confirm-kind == 0;
+                        enabled: root.settings-download-enabled;
                         clicked => { root.settings-action("download"); }
                     }
                 }

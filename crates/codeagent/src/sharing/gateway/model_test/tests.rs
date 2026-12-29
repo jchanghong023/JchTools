@@ -85,6 +85,45 @@ fn global_retry_after_also_gates_a_successful_slot() {
 }
 
 #[test]
+fn model_request_distinguishes_first_output_and_total_deadlines() {
+    let request = Request::with_connector(
+        "offline_fixture",
+        "demo-model",
+        ("center.invalid", 8317),
+        Arc::new(|_, _, _, _| Err(Fault::Offline)),
+    );
+    for (elapsed, expected) in [
+        (170, Fault::Offline),
+        (180, Fault::Timeout),
+        (890, Fault::Timeout),
+        (900, Fault::Deadline),
+    ] {
+        let started = Instant::now() - Duration::from_secs(elapsed);
+        let result = request.run(0, started, &|| false, |_, _| {});
+        assert!(matches!(result, Err(Failure::Stream(fault)) if fault == expected));
+    }
+}
+
+#[test]
+fn only_output_renews_idle_wait() {
+    let role = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    for (output, expected) in [
+        (String::new(), 30),
+        (TEXT.to_owned(), 120),
+        (TEXT.replace("content", "reasoning_content"), 120),
+    ] {
+        let data = format!("{HEAD}{output}: heartbeat\n\n{role}{FINISH}{DONE}");
+        let started = Instant::now();
+        let time = http::Time::new(started + Duration::from_secs(900), &|| false, started);
+        time.set_event_deadline(started + Duration::from_secs(30));
+        let result = client::receive(data.as_bytes(), started, &time, |_| {});
+        assert_eq!(result.is_ok(), output == TEXT);
+        let left = time.remaining().unwrap();
+        assert!(left > Duration::from_secs(expected - 5) && left <= Duration::from_secs(expected));
+    }
+}
+
+#[test]
 fn connector_failure_prefers_cancellation_only_when_it_has_occurred() {
     use std::sync::atomic::Ordering;
 

@@ -433,6 +433,18 @@ mod lock_tests {
     }
 
     #[test]
+    fn mixed_rar_tail_is_counted_separately_from_part_volumes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        fs::create_dir(&root).unwrap();
+        for name in ["a.part1.rar", "a.part2.rar", "a.part1.r00", "a.part2.r00"] {
+            fs::write(root.join(name), b"volume").unwrap();
+        }
+        let count = count_archives_with(&root, &Config::default(), None).unwrap();
+        assert_eq!(count.archives, 3, "新式分卷一组，两个缺主包的老式族各一组");
+    }
+
+    #[test]
     fn ambiguous_volume_entries_enqueue_once() {
         let (temp, root) = ambiguous_volume_entries_fixture();
         let state = temp.path().join("state");

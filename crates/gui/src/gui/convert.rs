@@ -263,10 +263,17 @@ impl ReadinessJob {
 fn prepare_readiness(ui: &AppWindow, state: &RefCell<State>) -> Option<ReadinessJob> {
     // 刻意收窄：只看转 Markdown 自身的忙态，不含 snap_initializing（截图初始化
     // 不阻塞就绪检查）；与 gui_activity_in_flight 的五 getter 合取不同是故意的。
+    if ui.get_busy() {
+        let mut s = state.borrow_mut();
+        // 切页时其他文件任务占用执行槽，交给事件泵在空闲后按最新选择补查。
+        if s.runtime != RuntimeMode::MarkdownConverter {
+            s.convert_readiness_missed = true;
+        }
+        return None;
+    }
     if state.borrow().asset_checks.restoring()
         || ui.get_convert_initializing()
         || ui.get_convert_runtime_saving()
-        || ui.get_busy()
         || ui.get_convert_preparing()
     {
         return None;
@@ -836,6 +843,30 @@ mod tests {
             .iter()
             .flat_map(|record| record.fields.values())
             .all(|value| !value.contains("private-value")));
+    }
+
+    #[test]
+    fn opening_converter_during_another_file_task_defers_the_selected_check() {
+        let ui = model();
+        let state = RefCell::new(super::super::run::initial_state());
+        ui.set_active_page(PageKey::MarkdownConverter);
+        ui.set_convert_runtime_dir("runtime".into());
+        ui.set_convert_runtime_confirmed(true);
+        select_formats(&ui, &[FormatGroup::Pdf]);
+        ui.set_busy(true);
+        assert!(prepare_readiness(&ui, &state).is_none());
+        assert!(state.borrow().convert_readiness_missed);
+        ui.set_busy(false);
+        assert_eq!(
+            prepare_readiness(&ui, &state).unwrap().group,
+            FormatGroup::Pdf
+        );
+        assert!(!state.borrow().convert_readiness_missed);
+
+        state.borrow_mut().runtime = RuntimeMode::MarkdownConverter;
+        ui.set_busy(true);
+        assert!(prepare_readiness(&ui, &state).is_none());
+        assert!(!state.borrow().convert_readiness_missed);
     }
 
     #[test]

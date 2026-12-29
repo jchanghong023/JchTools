@@ -287,7 +287,17 @@ fn install_revalidates_exact_package_and_serializes_submission() -> Result<(), S
     let refused = || panic!("不能启动非本次已验证的安装包");
     let id = Uuid::new_v4();
     let guard = lock(&dir)?.ok_or("未取得操作锁")?;
-    assert!(launch(&dir, version, id, |_| Ok(false), |_, _| refused()).is_err());
+    let mut waits = Vec::new();
+    assert!(installation::launch_with(
+        &dir,
+        version,
+        id,
+        |_| Ok(false),
+        |_, _| refused(),
+        |delay| waits.push(delay),
+    )
+    .is_err());
+    assert_eq!(waits.len(), 19);
     drop(guard);
     assert!(launch(&dir, "98.0.0", id, |_| Ok(false), |_, _| refused()).is_err());
     fs::write(package, b"tampering").map_err(io_error)?;
@@ -479,6 +489,43 @@ fn installer_receipts_reopen_the_ready_package_without_claiming_success() -> Res
         assert_eq!(observe(dir)?.installable.as_deref(), Some(version));
         assert_eq!(fs::read(&package).map_err(io_error)?, b"verified installer");
     }
+    Ok(())
+}
+
+#[test]
+fn corrupt_display_result_is_reused_only_for_unchanged_package_metadata() -> Result<(), String> {
+    use std::time::{Duration, UNIX_EPOCH};
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    let version = "99.0.0";
+    let package = transfer::cache_fixture(dir, version, b"installer");
+    let stamp = |seconds| {
+        OpenOptions::new()
+            .write(true)
+            .open(&package)
+            .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .map_err(io_error)
+    };
+    let cache = DisplayCache::new(None);
+    fs::write(&package, b"tampered!").map_err(io_error)?;
+    stamp(1000)?;
+    let error = display_package(dir, &cache, false).expect_err("拒绝损坏的缓存包");
+    assert!(error.contains("SHA-256"));
+    // 保持显示用元数据不变：若页面重复散列，会提前读到修复后的内容。
+    fs::write(&package, b"installer").map_err(io_error)?;
+    stamp(1000)?;
+    record(dir, &Status::Checking)?;
+    assert_eq!(display_package(dir, &cache, true), Err(error.clone()));
+    assert_eq!(display_package(dir, &cache, false), Err(error));
+    assert!(
+        transfer::verified(dir, version).is_ok(),
+        "安装不复用页面结论"
+    );
+    stamp(2000)?;
+    assert_eq!(
+        display_package(dir, &cache, false)?.as_deref(),
+        Some(version)
+    );
     Ok(())
 }
 

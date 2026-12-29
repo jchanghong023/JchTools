@@ -458,7 +458,12 @@ export component AppWindow inherits StyledWindow {
     in-out property <string> settings-media-status: "尚未检查";
     in-out property <string> settings-release: "";
     in-out property <bool> settings-audio-failed: false;
-    out property <bool> settings-download-enabled: root.settings-loaded && root.convert-runtime-confirmed && !root.busy && !root.convert-initializing && !root.convert-preparing && !root.convert-runtime-saving && !root.snap-initializing && root.effective-confirm-kind == 0;
+    out property <bool> settings-repair-enabled: root.effective-confirm-kind == 0
+        && !root.snap-initializing && !root.convert-initializing && !root.convert-runtime-saving;
+    private property <bool> settings-components-idle: root.settings-repair-enabled
+        && !root.busy && !root.convert-preparing && !root.visual-transfer-active && !root.update-install-pending;
+    out property <bool> settings-check-enabled: root.settings-components-idle && (root.settings-loaded || root.settings-load-failed);
+    out property <bool> settings-download-enabled: root.settings-components-idle && root.settings-loaded && root.convert-runtime-confirmed;
     in-out property <string> settings-status: "正在读取配置…";
 
     callback convert-selection-changed();
@@ -809,10 +814,10 @@ if root.active-page == PageKey.git: GitPage {
     }
                 if root.active-page == PageKey.settings: settings-scroll := SettingsPage {
                     open-welink-key: root.open-welink-key;
-                    busy: root.busy;
+                    settings-check-enabled: root.settings-check-enabled;
+                    settings-repair-enabled: root.settings-repair-enabled;
                     confirm-kind: root.effective-confirm-kind;
                     convert-initializing: root.convert-initializing;
-                    convert-preparing: root.convert-preparing;
                     convert-runtime-dir: root.convert-runtime-dir;
                     convert-runtime-saving: root.convert-runtime-saving;
                     background-view: root.background-view;

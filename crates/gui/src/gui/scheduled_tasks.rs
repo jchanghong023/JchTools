@@ -25,7 +25,23 @@ type Selection = (Option<i64>, Option<i64>);
 struct PageData {
     tasks: Vec<scheduled::TaskStatus>,
     loaded_log: Option<i64>,
-    snapshot_error: bool,
+    errors: ObservationErrors,
+}
+
+#[derive(Default)]
+struct ObservationErrors {
+    status: Option<String>,
+    history: Option<String>,
+    log: Option<String>,
+}
+
+impl ObservationErrors {
+    fn message(&self) -> Option<&str> {
+        self.log
+            .as_deref()
+            .or(self.history.as_deref())
+            .or(self.status.as_deref())
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -181,6 +197,7 @@ fn observe<Db: TaskSource>(
     mut post: impl FnMut(u64, Message) -> bool,
 ) {
     let mut db = None;
+    let mut completed = None;
     while wait() {
         let Some(current) = request.upgrade().map(|latest| *lock(&latest)) else {
             break;
@@ -223,13 +240,29 @@ fn observe<Db: TaskSource>(
                     .upgrade()
                     .is_some_and(|latest| *lock(&latest) == current)
         };
-        if let Some(id) = current.selection.0 {
-            if selection_is_current() && !post(Message::History(id, db_ref.history(id))) {
+        if completed != Some(current) {
+            completed = None;
+        }
+        if let Some(id) = current.selection.0.filter(|_| selection_is_current()) {
+            let history = db_ref.history(id);
+            let evicted = completed.is_some() && history.as_ref().is_ok_and(|records| {
+                !records.iter().any(|record| Some(record.id) == current.selection.1)
+            });
+            if !post(Message::History(id, history)) {
                 break;
             }
+            if evicted {
+                completed = None;
+                continue;
+            }
         }
-        if let Some(id) = current.selection.1 {
-            if selection_is_current() && !post(Message::Log(id, db_ref.read_log(id))) {
+        if let Some(id) = current.selection.1.filter(|_| completed.is_none() && selection_is_current()) {
+            let log = db_ref.read_log(id);
+            // 只缓存已成功读取的终态；运行中和读取失败均由下一轮继续刷新。
+            if log.as_ref().is_ok_and(|log| log.record.status != "运行中") {
+                completed = Some(current);
+            }
+            if !post(Message::Log(id, log)) {
                 break;
             }
         }
@@ -323,6 +356,7 @@ fn parse_environment(text: &str) -> Result<BTreeMap<String, String>, String> {
         }
         environment.insert(key.to_string(), value.to_string());
     }
+    scheduled::validate_environment_names(&environment)?;
     Ok(environment)
 }
 
@@ -414,7 +448,7 @@ fn set_draft(ui: &AppWindow, task: &Task) {
 }
 
 fn new_draft(ui: &AppWindow, data: &Mutex<PageData>, editor: &Cell<(i64, bool)>) {
-    lock(data).snapshot_error = false;
+    lock(data).errors = ObservationErrors::default();
     editor.set((0, false));
     set_draft(
         ui,
@@ -436,8 +470,11 @@ fn new_draft(ui: &AppWindow, data: &Mutex<PageData>, editor: &Cell<(i64, bool)>)
 fn edit_draft(ui: &AppWindow, data: &Mutex<PageData>, editor: &Cell<(i64, bool)>, id: &str) {
     let Ok(id) = id.parse::<i64>() else { return };
     let mut data = lock(data);
-    data.snapshot_error = false;
+    data.errors = ObservationErrors::default();
     match data.task(id) {
+        Ok(task) if task.current_status == "配置损坏" => {
+            ui.set_scheduled_error(DAMAGED_TASK.into());
+        }
         Ok(task) => {
             editor.set((id, task.task.enabled));
             set_draft(ui, &task.task);
@@ -464,7 +501,7 @@ fn show_logs(ui: &AppWindow, data: &Mutex<PageData>, id: SharedString) {
     {
         let mut data = lock(data);
         data.loaded_log = None;
-        data.snapshot_error = false;
+        data.errors = ObservationErrors::default();
         let title = id.parse().ok().and_then(|task_id| data.task(task_id).ok())
             .map_or_else(SharedString::default, |task| task.task.name.as_str().into());
         ui.set_scheduled_log_title(title);
@@ -478,6 +515,7 @@ fn show_logs(ui: &AppWindow, data: &Mutex<PageData>, id: SharedString) {
 }
 
 fn select_run(ui: &AppWindow, data: &Mutex<PageData>, id: SharedString) {
+    observation_error(ui, data, |errors| errors.log = None);
     lock(data).loaded_log = None;
     ui.set_scheduled_selected_run(id);
     ui.set_scheduled_log_text("正在读取日志…".into());
@@ -521,18 +559,31 @@ fn log_dialog(start: Option<&std::path::Path>) -> Option<PathBuf> {
 }
 
 fn action_error(ui: &AppWindow, data: &Mutex<PageData>, error: String) {
-    lock(data).snapshot_error = false;
+    lock(data).errors = ObservationErrors::default();
     ui.set_scheduled_error(error.into());
 }
 
-fn status_error(ui: &AppWindow, data: &Mutex<PageData>, error: Option<String>) {
+fn observation_error(
+    ui: &AppWindow,
+    data: &Mutex<PageData>,
+    update: impl FnOnce(&mut ObservationErrors),
+) {
     let mut data = lock(data);
-    let replace = data.snapshot_error || (error.is_some() && ui.get_scheduled_error().is_empty());
-    if replace {
-        data.snapshot_error = error.is_some();
-        drop(data);
-        ui.set_scheduled_error(error.unwrap_or_default().into());
+    let current = ui.get_scheduled_error();
+    if !current.is_empty() && data.errors.message().is_none() {
+        return;
     }
+    update(&mut data.errors);
+    let message = data.errors.message().unwrap_or_default();
+    if current.as_str() != message {
+        let text = SharedString::from(message);
+        drop(data);
+        ui.set_scheduled_error(text);
+    }
+}
+
+fn status_error(ui: &AppWindow, data: &Mutex<PageData>, error: Option<String>) {
+    observation_error(ui, data, |errors| errors.status = error);
 }
 
 #[cfg(any(test, not(windows)))]
@@ -691,6 +742,7 @@ fn export_log(
 }
 
 const TASK_NOT_FOUND: &str = "任务不存在，请刷新后重试";
+const DAMAGED_TASK: &str = "任务配置损坏，只能禁用、删除或查看历史";
 
 fn task_command(
     ui: &AppWindow,
@@ -724,8 +776,11 @@ impl PageData {
     }
 
     fn toggle(&self, id: i64) -> Result<Command, &'static str> {
-        self.task(id)
-            .map(|entry| Command::Toggle(id, !entry.task.enabled))
+        let entry = self.task(id)?;
+        if !entry.task.enabled && entry.current_status == "配置损坏" {
+            return Err(DAMAGED_TASK);
+        }
+        Ok(Command::Toggle(id, !entry.task.enabled))
     }
 
     fn can_export(&self, selected_run: &str) -> bool {
@@ -802,7 +857,15 @@ impl Page {
             Input::Toggle(id) => {
                 return task_command(ui, data, id.as_str(), |id| lock(data).toggle(id))
             }
-            Input::Run(id) => return id.parse().ok().map(Command::Run),
+            Input::Run(id) => {
+                return task_command(ui, data, id.as_str(), |id| {
+                    if lock(data).task(id).is_ok_and(|task| task.current_status == "配置损坏") {
+                        Err(DAMAGED_TASK)
+                    } else {
+                        Ok(Command::Run(id))
+                    }
+                })
+            }
             Input::Stop(id, run) => return Some(Command::Stop(id.parse().ok()?, run.parse().ok()?)),
             Input::ShowLogs(id) => {
                 show_logs(ui, data, id);
@@ -1082,16 +1145,12 @@ fn apply_observation(
                 .map(|entry| ScheduledTaskRow {
                     id: entry.task.id.to_string().into(),
                     name: entry.task.name.clone().into(),
-                    period: format!(
-                        "每 {} {}",
-                        entry.task.interval,
-                        if entry.task.unit == IntervalUnit::Hours {
-                            "小时"
-                        } else {
-                            "分钟"
-                        }
-                    )
-                    .into(),
+                    period: if entry.current_status == "配置损坏" {
+                        "—".into()
+                    } else {
+                        let unit = if entry.task.unit == IntervalUnit::Hours { "小时" } else { "分钟" };
+                        format!("每 {} {unit}", entry.task.interval).into()
+                    },
                     enabled: entry.task.enabled,
                     running: entry.running,
                     run_id: entry.running_run.map_or_else(SharedString::default, |id| id.to_string().into()),
@@ -1117,15 +1176,30 @@ fn apply_observation(
         }
         Message::History(id, result) if selection(ui).0 == Some(id) => match result {
             Ok(records) => {
+                let evicted = selection(ui).1.is_some_and(|selected| {
+                    !records.iter().any(|record| record.id == selected)
+                });
+                if evicted {
+                    lock(data).loaded_log = None;
+                    ui.set_scheduled_selected_run("".into());
+                    ui.set_scheduled_log_text("执行记录已淘汰，请重新选择".into());
+                }
+                observation_error(ui, data, |errors| {
+                    errors.history = None;
+                    if evicted {
+                        errors.log = None;
+                    }
+                });
                 let rows = records
                     .iter()
                     .map(|record| ScheduledRunRow {
                         id: record.id.to_string().into(),
                         summary: format!(
-                            "{} · {} · {}",
+                            "{} · {} · {}{}",
                             timestamp(record.started_at),
                             record.trigger,
-                            record.status
+                            record.status,
+                            if record.truncated { " · 输出已截断" } else { "" }
                         )
                         .into(),
                     })
@@ -1134,17 +1208,18 @@ fn apply_observation(
                     ui.set_scheduled_runs(Rc::new(VecModel::from(rows)).into());
                 }
             }
-            Err(error) => action_error(ui, data, error),
+            Err(error) => observation_error(ui, data, |errors| errors.history = Some(error)),
         },
         Message::Log(id, result) if selection(ui).1 == Some(id) => match result {
             Ok(log) => {
+                observation_error(ui, data, |errors| errors.log = None);
                 lock(data).loaded_log = Some(id);
                 ui.set_scheduled_log_text(log_text(&log).into());
             }
             Err(error) => {
                 lock(data).loaded_log = None;
                 ui.set_scheduled_log_text("日志读取失败".into());
-                action_error(ui, data, error);
+                observation_error(ui, data, |errors| errors.log = Some(error));
             }
         },
         Message::History(_, _) | Message::Log(_, _) => {}
@@ -1267,6 +1342,7 @@ mod tests {
             "no_equals",
             " =x",
             "KEY=one\n KEY=two",
+            "Path=one\n PATH=two",
             "K\0EY=x",
             "KEY=\0x",
         ] {
@@ -1762,6 +1838,39 @@ mod tests {
     }
 
     #[test]
+    fn damaged_task_cannot_be_edited_started_or_reenabled() {
+        let (view, runtime, _observer) = controller();
+        let mut damaged = task(7, false);
+        damaged.current_status = "配置损坏".into();
+        damaged.task.enabled = true;
+        runtime.snapshot(&view, vec![damaged.clone()]);
+        assert_eq!(
+            view.get_scheduled_rows()
+                .row_data(0)
+                .unwrap()
+                .period
+                .as_str(),
+            "—"
+        );
+        view.invoke_scheduled_edit("7".into());
+        assert!(!view.get_scheduled_editor_open());
+        view.invoke_scheduled_run("7".into());
+        assert!(!view.get_scheduled_pending());
+        view.invoke_scheduled_toggle("7".into());
+        runtime.complete(&view);
+        damaged.task.enabled = false;
+        runtime.snapshot(&view, vec![damaged]);
+        view.invoke_scheduled_toggle("7".into());
+        assert!(!view.get_scheduled_pending());
+        view.invoke_scheduled_delete("7".into());
+        runtime.complete(&view);
+        assert_eq!(
+            *runtime.actions.requests.borrow(),
+            ["toggle:7:false", "delete:7"]
+        );
+    }
+
+    #[test]
     fn disabling_and_stopping_are_independent_and_deletion_waits_for_a_new_snapshot() {
         let (view, runtime, _observer) = controller();
         runtime.snapshot(&view, vec![task(7, true)]);
@@ -1968,7 +2077,7 @@ mod tests {
                 .unwrap()
                 .summary
                 .as_str(),
-            "1970-01-01 00:00:00 UTC · 手动 · 失败"
+            "1970-01-01 00:00:00 UTC · 手动 · 失败 · 输出已截断"
         );
         apply(3, Message::History(7, Err("加载历史失败".into())));
         assert_eq!(view.get_scheduled_error().as_str(), "加载历史失败");
@@ -2001,6 +2110,17 @@ mod tests {
         assert!(!lock(&data).can_export("10"));
         assert_eq!(view.get_scheduled_log_text().as_str(), "日志读取失败");
         assert_eq!(view.get_scheduled_error().as_str(), "日志已移除");
+        apply(3, Message::Log(10, Ok(log.clone())));
+        assert_eq!(view.get_scheduled_error().as_str(), "加载历史失败");
+        apply(3, Message::History(7, Ok(vec![log.record.clone()])));
+        assert!(view.get_scheduled_error().is_empty());
+        action_error(&view, &data, "保存失败".into());
+        apply(3, Message::History(7, Err("读取失败".into())));
+        apply(3, Message::History(7, Ok(vec![log.record.clone()])));
+        assert_eq!(view.get_scheduled_error().as_str(), "保存失败");
+        apply(3, Message::History(7, Ok(Vec::new())));
+        assert!(!lock(&data).can_export("10"));
+        assert!(view.get_scheduled_selected_run().is_empty());
 
         drop(active);
         apply(3, Message::Log(10, Ok(log)));
@@ -2023,6 +2143,59 @@ mod tests {
         fn read_log(&self, id: i64) -> Result<RunLog, String> {
             Ok(run_log(id))
         }
+    }
+
+    #[test]
+    fn observer_retries_failures_and_refreshes_only_live_output() {
+        struct Logs(Cell<u32>);
+        impl TaskSource for &Logs {
+            fn list(&self) -> Result<Snapshot, String> {
+                Ok(Snapshot {
+                    running: true,
+                    pid: Some(1),
+                    tasks: Vec::new(),
+                })
+            }
+            fn history(&self, _: i64) -> Result<Vec<RunRecord>, String> {
+                Ok(vec![run_log(10).record])
+            }
+            fn read_log(&self, id: i64) -> Result<RunLog, String> {
+                self.0.set(self.0.get() + 1);
+                let mut log = run_log(id);
+                match self.0.get() {
+                    1 => return Err("暂时不可读".into()),
+                    2 => {
+                        log.record.status = "运行中".into();
+                        log.record.ended_at = None;
+                    }
+                    _ => {}
+                }
+                Ok(log)
+            }
+        }
+        let source = Logs(Cell::new(0));
+        let active = Arc::new(());
+        let request = Arc::new(Mutex::new(Request {
+            selection: (Some(7), Some(10)),
+            revision: 0,
+        }));
+        let mut ticks = 0..6;
+        let mut rendered = 0;
+        observe(
+            &AtomicU64::new(0),
+            &Arc::downgrade(&active),
+            &Arc::downgrade(&request),
+            || ticks.next().is_some(),
+            || Ok(&source),
+            |_, message| {
+                if matches!(message, Message::Log(_, Ok(_))) {
+                    rendered += 1;
+                }
+                true
+            },
+        );
+        assert_eq!(source.0.get(), 3);
+        assert_eq!(rendered, 2);
     }
 
     #[test]

@@ -263,7 +263,7 @@ fn notice_publisher_losing_a_race_preserves_the_winners_notice_and_sibling_licen
     super::runtime::ensure_document_notice_with(root.path(), |prepared, target| {
         assert!(fs::read_to_string(prepared)?.contains("Xberg CLI"));
         fs::write(target, winner)?;
-        fs::hard_link(prepared, target)
+        crate::asset_util::publish_new_file(prepared, target)
     })
     .unwrap();
     assert_eq!(
@@ -281,8 +281,10 @@ fn notice_publish_survives_a_locked_temporary_file() {
     let root = tempfile::tempdir().unwrap();
     let mut file = None;
     super::runtime::ensure_document_notice_with(root.path(), |prepared, target| {
-        fs::hard_link(prepared, target)?;
-        file = Some(fs::OpenOptions::new().read(true).share_mode(3).open(prepared)?);
+        crate::asset_util::publish_new_file(prepared, target)?;
+        let locked = prepared.with_extension("lock");
+        fs::write(&locked, b"locked")?;
+        file = Some(fs::OpenOptions::new().read(true).share_mode(3).open(locked)?);
         Ok(())
     })
     .unwrap();

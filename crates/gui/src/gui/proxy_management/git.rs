@@ -87,9 +87,9 @@ impl<R: Fn(&mut Command) -> std::io::Result<Output>> Git<R> {
     }
 
     fn global_values(&self) -> Result<Vec<Value>, String> {
+        // --global 只选一个文件；让 Git 按正常顺序加载 XDG、用户配置及包含项，再筛选作用域。
         let args = [
             "config",
-            "--global",
             "--includes",
             "--null",
             "--show-origin",
@@ -97,8 +97,30 @@ impl<R: Fn(&mut Command) -> std::io::Result<Output>> Git<R> {
             "--get-all",
             PROXY_KEY,
         ];
-        self.run(&self.home, &args, "config_get")
+        tracing::info!(
+            event = "git_proxy_global_read",
+            key = PROXY_KEY,
+            includes = true,
+            "按 Git 配置顺序读取全部代理值，仅采用最后一个全局值"
+        );
+        let values = self.run(&self.home, &args, "config_get")
             .and_then(|text| parse_global_values(&text))
+            .inspect_err(|error| {
+                tracing::warn!(event = "git_proxy_global_read_failed", %error, "无法确认 Git 全局代理");
+            })?;
+        let effective = values.last();
+        tracing::info!(
+            event = "git_proxy_global_result",
+            key = PROXY_KEY,
+            count = values.len(),
+            source = effective.map(|item| logging::safe_error(&item.origin)),
+            explicit_empty = effective.is_some_and(|item| item.text.is_empty()),
+            endpoint = effective
+                .and_then(|item| normalize_proxy(&item.text))
+                .map(|url| logging::safe_endpoint(&url)),
+            "已筛选 Git 全局代理"
+        );
+        Ok(values)
     }
 
     fn user_files(&self, values: &[Value]) -> Option<Vec<PathBuf>> {
@@ -163,7 +185,7 @@ impl<R: Fn(&mut Command) -> std::io::Result<Output>> Git<R> {
             "已核对 Git 全局代理实际生效值"
         );
         if effective != wanted {
-            return Err("全局代理仍被 Git 包含文件覆盖；请查看页面显示的生效来源。".to_owned());
+            return Err("Git 全局代理复核不符，可能被其他全局配置或包含文件覆盖；请查看页面显示的生效来源。".to_owned());
         }
         Ok(())
     }
@@ -311,6 +333,9 @@ fn parse_global_values(output: &str) -> Result<Vec<Value>, String> {
     while let Some(scope) = fields.next() {
         let origin = fields.next().ok_or_else(malformed)?;
         let text = fields.next().ok_or_else(malformed)?;
+        if scope != "global" {
+            continue;
+        }
         values.push(Value {
             scope: scope.into(),
             origin: origin.into(),
@@ -514,7 +539,6 @@ mod tests {
 
     const GLOBAL_ALL: &[&str] = &[
         "config",
-        "--global",
         "--includes",
         "--null",
         "--show-origin",
@@ -608,6 +632,67 @@ mod tests {
         assert_eq!(config.effective.unwrap().text, "localhost:8888");
         let git = scripted_git(home.path(), [(GLOBAL_ALL, output(0, outside))]);
         assert!(git.save("").unwrap_err().contains("只读"));
+    }
+
+    #[test]
+    fn global_proxy_follows_both_user_files_and_rechecks_after_clear() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = home.path().join(".config/git/config");
+        let direct = home.path().join(".gitconfig");
+        std::fs::create_dir_all(xdg.parent().unwrap()).unwrap();
+        for file in [&xdg, &direct] {
+            std::fs::write(file, "").unwrap();
+        }
+        let xdg = xdg.canonicalize().unwrap();
+        let direct = direct.canonicalize().unwrap();
+        let xdg_only = concat!(
+            "system\0file:system.cfg\0system:80\0",
+            "global\0file:.config/git/config\0xdg:8080\0",
+            "local\0file:.git/config\0local:80\0",
+            "worktree\0file:.git/config.worktree\0tree:80\0",
+            "command\0command line:\0temporary:80\0"
+        );
+        let both = concat!(
+            "global\0file:.config/git/config\0xdg:8080\0",
+            "global\0file:.gitconfig\0home:9090\0",
+            "local\0file:.git/config\0local:80\0"
+        );
+        let unset_xdg = &[
+            "config",
+            "--file",
+            xdg.to_str().unwrap(),
+            "--unset-all",
+            "http.proxy",
+        ][..];
+        let unset_home = &[
+            "config",
+            "--file",
+            direct.to_str().unwrap(),
+            "--unset-all",
+            "http.proxy",
+        ][..];
+        let git = scripted_git(
+            home.path(),
+            [
+                (GLOBAL_ALL, output(0, xdg_only)),
+                (GLOBAL_ALL, output(0, both)),
+                (GLOBAL_ALL, output(0, both)),
+                (unset_xdg, output(0, [])),
+                (unset_home, output(0, [])),
+                (GLOBAL_ALL, output(0, xdg_only)),
+            ],
+        );
+        let global = git.global().unwrap();
+        assert!(global.editable);
+        assert_eq!(
+            global.effective.unwrap().shown(),
+            "xdg:8080（全局 file:.config/git/config）"
+        );
+        assert_eq!(
+            git.global().unwrap().effective.unwrap().shown(),
+            "home:9090（全局 file:.gitconfig）"
+        );
+        assert!(git.save("").is_err());
     }
 
     #[test]

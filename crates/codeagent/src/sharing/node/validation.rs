@@ -82,13 +82,34 @@ impl Validation {
     }
 
     pub(super) fn next(&self, now: Instant) -> Option<&str> {
-        self.catalog.models.iter().map(String::as_str).find(|id| {
-            self.models.get(*id).is_some_and(|model| match model.phase {
-                Phase::Pending => true,
-                Phase::Retry(_, at) => now >= at,
-                _ => false,
-            })
-        })
+        // 首次验证优先；到期重试按上次结束的代次轮转，不让慢模型反复抢占队首。
+        let mut retry = None;
+        let mut oldest = u64::MAX;
+        for id in &self.catalog.models {
+            let Some(model) = self.models.get(id) else {
+                continue;
+            };
+            match model.phase {
+                Phase::Pending => return Some(id),
+                Phase::Retry(_, at) if now >= at && model.stamp < oldest => {
+                    retry = Some(id.as_str());
+                    oldest = model.stamp;
+                }
+                _ => (),
+            }
+        }
+        retry
+    }
+
+    pub(super) fn defer(&mut self, ticket: &Ticket) {
+        // 发送前额度变化，不算验证失败，解除限制即可重新安排。
+        if let Some(model) = self
+            .models
+            .get_mut(&ticket.model)
+            .filter(|m| m.stamp == ticket.stamp)
+        {
+            model.phase = Phase::Pending;
+        }
     }
 
     pub(super) fn begin(&mut self, id: String) -> Option<Ticket> {
@@ -259,6 +280,25 @@ mod tests {
                 .map(|id| ((*id).into(), Uuid::new_v4()))
                 .collect(),
         })
+    }
+
+    #[test]
+    fn slow_timeouts_do_not_starve_first_checks_or_other_due_retries() {
+        let mut validation = Validation::default();
+        validation.catalog(catalog(&["A", "B", "C", "D"]));
+        let mut now = Instant::now();
+        for expected in ["A", "B", "C", "D", "A", "B", "C", "A"] {
+            assert_eq!(validation.next(now), Some(expected));
+            let ticket = validation.begin(expected.into()).unwrap();
+            now += Duration::from_secs(45);
+            let result = if expected == "D" {
+                Ok(())
+            } else {
+                Err(Fault::Timeout)
+            };
+            validation.end(&ticket, result, now);
+        }
+        assert!(validation.models["D"].proof().is_some());
     }
 
     #[test]

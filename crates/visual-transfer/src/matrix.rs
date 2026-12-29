@@ -4,7 +4,9 @@
 
 use super::packet::{self, Bytes, LANES, WORD_BYTES};
 
-const ACTIVE: usize = 193;
+/// 解码所需的最小宽度和高度（像素），每个有效单元至少占一个像素。
+pub const MIN_DECODE_SIZE: usize = 193;
+const ACTIVE: usize = MIN_DECODE_SIZE;
 const QUIET: usize = 4;
 const MARK: usize = 17;
 const LAST_MARK: usize = ACTIVE - MARK;
@@ -163,7 +165,7 @@ struct Grid {
 
 impl Grid {
     fn find(image: Image<'_>) -> Option<Self> {
-        if image.width < ACTIVE || image.height < ACTIVE {
+        if image.width < MIN_DECODE_SIZE || image.height < MIN_DECODE_SIZE {
             return None;
         }
         let threshold = contrast_threshold(image)?;

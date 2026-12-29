@@ -1487,6 +1487,66 @@ fn dated_records_expire_without_splitting_at_midnight() {
 }
 
 #[test]
+fn retention_removes_late_expired_records_between_recent_events() {
+    let temp = workspace();
+    let directory = temp.path().join(LOG_DIR);
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("info.log");
+    let first = info_record("first", 0);
+    let last = info_record("last", 0);
+    let mut expired = info_record("expired", 0);
+    expired.replace_range(..10, "2000-01-01");
+    std::fs::write(&path, format!("{first}{expired}{last}{expired}")).unwrap();
+    let (mut appender, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{first}{last}")
+    );
+
+    let queued = info_record("queued", 0);
+    appender
+        .append(1, format!("{expired}{queued}{expired}").as_bytes())
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{first}{last}{queued}")
+    );
+}
+
+#[test]
+fn overflow_evicts_oldest_events_even_when_written_last() {
+    let temp = workspace();
+    let directory = temp.path().join(LOG_DIR);
+    let (mut first, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
+    let (mut second, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
+    let recent = info_record("recent", RECORD_LIMIT);
+    let mut delayed = info_record("delayed", RECORD_LIMIT);
+    delayed.replace_range(
+        ..10,
+        &(time::OffsetDateTime::now_utc() - Duration::from_hours(48))
+            .date()
+            .to_string(),
+    );
+    let count = FILE_LIMIT as usize / RECORD_LIMIT;
+    for _ in 0..count * 3 / 4 {
+        first.append(1, recent.as_bytes()).unwrap();
+    }
+    for _ in 0..count / 4 {
+        second.append(1, delayed.as_bytes()).unwrap();
+    }
+    let incoming = info_record("incoming", 0);
+    first.append(1, incoming.as_bytes()).unwrap();
+    let saved = std::fs::read_to_string(directory.join("info.log")).unwrap();
+    assert!(saved.len() <= FILE_LIMIT as usize);
+    let history = saved.strip_suffix(&incoming).unwrap();
+    assert!(history.starts_with(&recent));
+    assert_eq!(history.matches(&recent).count(), count * 3 / 4);
+    assert!(history
+        .lines()
+        .all(|line| line.ends_with(&recent[recent.len() - 25..recent.len() - 1])));
+}
+
+#[test]
 fn inconsistent_history_tail_is_not_overwritten() {
     let temp = workspace();
     let directory = temp.path().join(LOG_DIR);
@@ -1626,8 +1686,9 @@ fn oversized_record_preserves_identity_and_error_metadata() {
     let directory = temp.path().join(LOG_DIR);
     let (appender, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
     let mut writer = ObservedWriter::new(appender);
+    let date = time::OffsetDateTime::now_utc().date();
     let record = format!(
-        "32026-10-11T00:00:00.000000Z [截图服务] [ERROR] thread_id=ThreadId(1) component=\"安全组件\" event=oversized_failure span_id=1 span=\"outer\" stage=\"外层阶段\" error_type=OuterContext error_code=1 elapsed_ms=999 detail=\"{}\" stage=\"连接失败\" error_type=ConnectionRefused error_code=10061 elapsed_ms=7 request_id=probe-id\n",
+        "3{date}T00:00:00.000000Z [截图服务] [ERROR] thread_id=ThreadId(1) component=\"安全组件\" event=oversized_failure span_id=1 span=\"outer\" stage=\"外层阶段\" error_type=OuterContext error_code=1 elapsed_ms=999 detail=\"{}\" stage=\"连接失败\" error_type=ConnectionRefused error_code=10061 elapsed_ms=7 request_id=probe-id\n",
         "诊断\\\"".repeat(RECORD_LIMIT)
     );
     writer
@@ -1635,7 +1696,7 @@ fn oversized_record_preserves_identity_and_error_metadata() {
         .unwrap();
     writer.flush().unwrap();
     let captured = std::fs::read_to_string(directory.join("error.log")).unwrap();
-    assert!(captured.starts_with("2026-10-11T00:00:00.000000Z [截图服务] [ERROR]"));
+    assert!(captured.starts_with(&format!("{date}T00:00:00.000000Z [截图服务] [ERROR]")));
     assert!(captured.ends_with(&format!("run_id={:016x}\n", diagnostic_run_id())));
     assert_eq!(captured.lines().count(), 1);
     assert!(captured.len() <= RECORD_LIMIT);

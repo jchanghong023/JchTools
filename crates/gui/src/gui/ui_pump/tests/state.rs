@@ -98,6 +98,8 @@ fn directory_reply_needs_current_generation_path_tool_and_idle_workflow() {
     apply_idle_directory_messages(&ui, &state);
     assert!(ui.get_status().contains("目录不存在或无法访问"));
 
+    *ui.md_input_dir.borrow_mut() = "最新目录".into();
+    *ui.git_repo.borrow_mut() = "最新目录".into();
     for (tool, expected) in [
         (Tool::Organizer, "分析」只读"),
         (Tool::Md, "目录已就绪"),
@@ -120,6 +122,58 @@ fn directory_reply_needs_current_generation_path_tool_and_idle_workflow() {
             .unwrap();
         apply_idle_directory_messages(&ui, &state);
         assert!(ui.get_status().contains(expected));
+    }
+}
+
+#[test]
+fn md_and_git_probe_only_their_own_input_and_ignore_replaced_paths() {
+    let (pump, ui) = fixture();
+    let mut state = pump.state.borrow_mut();
+    ui.set_directory("解压目录".into());
+    for (tool, field, path, prompt) in [
+        (Tool::Md, &ui.md_input_dir, "合并目录", "合并或拆分"),
+        (Tool::Git, &ui.git_repo, "仓库目录", "Git 仓库"),
+    ] {
+        state.tool = tool;
+        invalidate(&ui, &state);
+        assert!(ui.get_status().contains(prompt));
+        *field.borrow_mut() = path.into();
+        invalidate(&ui, &state);
+        let request = state
+            .idle_directory_queue
+            .lock()
+            .unwrap()
+            .pending
+            .take()
+            .unwrap();
+        assert_eq!(request.directory, path);
+        *field.borrow_mut() = "已更改".into();
+        state
+            .idle_directory_sender
+            .send(IdleDirectoryMessage {
+                request,
+                exists: true,
+            })
+            .unwrap();
+        apply_idle_directory_messages(&ui, &state);
+        assert_eq!(ui.get_status(), "正在检查目录…");
+        let latest = state
+            .idle_directory_queue
+            .lock()
+            .unwrap()
+            .pending
+            .take()
+            .unwrap();
+        assert_eq!(latest.directory, "已更改");
+        state
+            .idle_directory_sender
+            .send(IdleDirectoryMessage {
+                request: latest,
+                exists: false,
+            })
+            .unwrap();
+        apply_idle_directory_messages(&ui, &state);
+        assert!(ui.get_status().contains("目录不存在或无法访问"));
     }
 }
 

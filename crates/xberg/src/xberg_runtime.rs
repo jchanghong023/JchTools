@@ -239,10 +239,18 @@ pub fn check_capabilities(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let capabilities = request(root, json!({"command":"capabilities"}), timeout, cancel)
+    validate_capabilities(&capability_snapshot(root, timeout, cancel)?, command)
+}
+
+/// 一轮组件检查只握手一次，各场景分别校验同一份应答。
+pub fn capability_snapshot(
+    root: &Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    request(root, json!({"command":"capabilities"}), timeout, cancel)
         .and_then(checked)
-        .map_err(capability_handshake_failure)?;
-    validate_capabilities(&capabilities, command)
+        .map_err(capability_handshake_failure)
 }
 
 fn capability_handshake_failure(error: String) -> String {
@@ -442,7 +450,7 @@ pub(super) fn diagnostic_error_kind(response: &Value) -> &'static str {
     }
 }
 
-fn validate_capabilities(capabilities: &Value, command: &str) -> Result<(), String> {
+pub fn validate_capabilities(capabilities: &Value, command: &str) -> Result<(), String> {
     let supports = |name: &str| {
         capabilities["commands"]
             .as_array()

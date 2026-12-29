@@ -88,8 +88,12 @@ fn status_record_round_trip_and_publish() {
         result: CheckResult::Updated,
     };
     publish_to(&connection, &published).unwrap();
-    assert_eq!(read_status(&connection, || Ok(true)).unwrap().pid, Some(42));
-    let stale = read_status(&connection, || Ok(false)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (control, service) = prepare_service(dir.path(), 42).unwrap().unwrap();
+    drop(control);
+    assert_eq!(read_status(&connection, dir.path()).unwrap().pid, Some(42));
+    drop(service);
+    let stale = read_status(&connection, dir.path()).unwrap();
     assert!(!stale.running);
     assert_eq!(stale.pid, None);
     assert_eq!(stale.result, CheckResult::Updated);
@@ -127,11 +131,11 @@ fn startup_refreshes_once_without_catching_up_or_honoring_obsolete_settings() {
             "running": false, "pid": null, "interval_seconds": 1,
             "last_check": last_check, "result": result,
         }).to_string());
-        let state = read_status(&db, || Ok(false)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = read_status(&db, dir.path()).unwrap();
         assert_eq!(state.interval_seconds, 1800);
         assert_eq!(state.last_check.as_deref(), last_check);
         assert_eq!(state.detail, None);
-        let dir = tempfile::tempdir().unwrap();
         let path = sync_request_path(dir.path(), 42);
         let publish = |state: &Status| publish_to(&db, state);
         let mut poll = ServicePoll::new(Some(&db), 42, publish);
@@ -925,6 +929,71 @@ fn manual_receipt_reports_its_own_failure_even_after_a_new_periodic_check() {
 }
 
 #[test]
+fn manual_sync_waits_for_async_start_before_opening_control_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let request = sync_request_path(root, 43);
+    let mut lock = None;
+    let mut service = ServicePoll::new(None, 43, |_| Ok(()));
+    sync_local_now_with(
+        false,
+        || Ok(root.to_owned()),
+        || Ok(()),
+        || {
+            if lock.is_none() {
+                assert!(
+                    !root.join(CONTROL_LOCK).exists(),
+                    "启动前客户端不应抢占维护锁"
+                );
+                let (control, worker) = prepare_service(root, 43).unwrap().unwrap();
+                drop(control);
+                lock = Some(worker);
+            } else {
+                assert!(request.exists());
+                service.tick(
+                    &Intake::default(),
+                    &request,
+                    Instant::now(),
+                    |_| (Ok(CheckResult::Updated), "手动检查".into()),
+                    |_| Ok(()),
+                );
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(service.state.last_check.as_deref(), Some("手动检查"));
+}
+
+#[test]
+fn readiness_waits_for_worker_identity_even_when_sqlite_keeps_previous_pid() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = open_db(root).unwrap();
+    publish_to(
+        &db,
+        &Status {
+            running: true,
+            pid: Some(42),
+            ..Status::default()
+        },
+    )
+    .unwrap();
+    let (control, _service) = prepare_service(root, 43).unwrap().unwrap();
+    let mut control = Some(control);
+    let status = ensure_started_at(
+        root,
+        || panic!("已有后台实例"),
+        || {
+            drop(control.take().expect("完成身份登记后应立即就绪"));
+        },
+    )
+    .unwrap();
+    assert!(control.is_none());
+    assert_eq!(status.pid, Some(43));
+    assert_eq!(read_record(&db).unwrap().pid, Some(42));
+}
+
+#[test]
 fn manual_client_submits_after_lock_and_pid_publication_without_waiting_for_sqlite() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -1243,14 +1312,22 @@ fn cancelled_refresh_from_stop_keeps_previous_result_and_check_time() {
     let intake = Intake::default();
     let now = Instant::now();
     poll.tick(&intake, &path, now, |_| (Ok(CheckResult::Updated), "first".into()), |_| Ok(()));
+    let mut checked = false;
     poll.tick(
-        &intake, &path, now,
-        |_| (Err(Failure {
-            result: CheckResult::TestFailed,
-            detail: "业务测试失败：codeagent -p hello：CodeAgent 刷新已取消；未同步凭证".into(),
-        }), "cancelled".into()),
+        &intake, &path, now + PERIOD,
+        |cancel| {
+            checked = true;
+            assert!(!cancel());
+            intake.phase(Phase::Stop);
+            assert!(cancel());
+            (Err(Failure {
+                result: CheckResult::TestFailed,
+                detail: "业务测试失败：codeagent -p hello：CodeAgent 刷新已取消；未同步凭证".into(),
+            }), "cancelled".into())
+        },
         |_| Ok(()),
     );
+    assert!(checked, "第二轮刷新必须实际执行");
     assert_eq!(poll.state.result, CheckResult::Updated);
     assert_eq!(poll.state.last_check.as_deref(), Some("first"));
 }

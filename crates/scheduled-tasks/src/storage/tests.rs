@@ -159,9 +159,126 @@ fn invalid_save_writes_nothing_and_corrupt_config_errors() {
     let db = open().unwrap();
     db.execute("UPDATE tasks SET config='{坏配置' WHERE id=?1", [id])
         .unwrap();
-    drop(db);
-    assert!(Observer::open().unwrap().list().is_err());
-    assert!(set_enabled(id, false).is_err());
+    db.execute("UPDATE tasks SET next_run=1,manual=1 WHERE id=?1", [id])
+        .unwrap();
+    let other = save(&task_at(root.path(), "正常调度")).unwrap();
+    request_run(other).unwrap();
+    let starts = poll().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].task.id, other);
+    let snapshot = crate::list().unwrap();
+    assert_eq!(snapshot.tasks[0].current_status, "配置损坏");
+    assert_eq!(snapshot.tasks[0].next_run, None);
+    assert!(request_run(id).is_err());
+    assert!(set_enabled(id, true).is_err());
+    bad.id = id;
+    assert!(save(&bad).is_err(), "过期编辑不能覆盖损坏的配置");
+    set_enabled(id, false).unwrap();
+    let raw: String = db
+        .query_row("SELECT config FROM tasks WHERE id=?1", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(raw, "{坏配置");
+    assert_eq!(
+        raw_one(&db, "SELECT manual FROM tasks WHERE id=?1", id),
+        Some(0)
+    );
+    delete(id).unwrap();
+    assert_eq!(crate::list().unwrap().tasks[0].task.id, other);
+}
+
+#[test]
+fn corrupt_period_does_not_block_recovery_or_erase_history() {
+    let root = TestStateRoot::new();
+    let mut task = task_at(root.path(), "旧配置");
+    let id = save(&task).unwrap();
+    request_run(id).unwrap();
+    let run = poll().unwrap().pop().unwrap();
+    LogWriter::new(run.run_id)
+        .unwrap()
+        .write(b"tail", b"", true)
+        .unwrap();
+    let db = open().unwrap();
+    task.interval = 0;
+    db.execute(
+        "UPDATE tasks SET next_run=1,config=?1 WHERE id=?2",
+        params![serde_json::to_string(&task).unwrap(), id],
+    )
+    .unwrap();
+    recover().unwrap();
+    assert!(poll().unwrap().is_empty());
+    set_enabled(id, false).unwrap();
+    let history = history(&db, id).unwrap();
+    assert_eq!(history[0].status, "中断");
+    assert!(history[0].truncated);
+    assert_eq!(read_log(&db, run.run_id).unwrap().stdout, "tail");
+}
+
+#[test]
+fn deleted_legacy_identity_never_targets_a_replacement() {
+    let root = TestStateRoot::new();
+    let old = legacy_database();
+    insert_legacy_task(&old, 57, "原任务", "echo ok", root.path());
+    drop(old);
+    let stale = crate::list().unwrap().tasks.remove(0).task;
+    delete(stale.id).unwrap();
+    let replacement = save(&task_at(root.path(), "新任务")).unwrap();
+    assert_ne!(replacement, stale.id);
+    assert!(save_edit(&stale, false).is_err());
+    assert_eq!(crate::list().unwrap().tasks[0].task.name, "新任务");
+    delete(replacement).unwrap();
+    assert!(save(&task_at(root.path(), "再次新增")).unwrap() > replacement);
+}
+
+#[test]
+fn duplicate_environment_is_rejected_only_on_save() {
+    let root = TestStateRoot::new();
+    let mut task = task_at(root.path(), "已有配置");
+    let id = save(&task).unwrap();
+    task.environment.insert("Path".into(), "one".into());
+    task.environment.insert("PATH".into(), "two".into());
+    assert!(save(&task).is_err());
+    let db = open().unwrap();
+    db.execute(
+        "UPDATE tasks SET config=?1,next_run=1 WHERE id=?2",
+        params![serde_json::to_string(&task).unwrap(), id],
+    )
+    .unwrap();
+    let start = poll().unwrap().pop().unwrap();
+    assert_eq!(start.task.environment, task.environment);
+    assert!(save_edit(&start.task, false)
+        .unwrap_err()
+        .contains("环境变量"));
+}
+
+#[test]
+fn terminal_log_reads_the_published_file_after_observing_completion() {
+    let root = TestStateRoot::new();
+    let id = save(&task_at(root.path(), "发布输出")).unwrap();
+    request_run(id).unwrap();
+    let start = poll().unwrap().pop().unwrap();
+    let mut writer = LogWriter::new(start.run_id).unwrap();
+    writer.write(b"old", b"", false).unwrap();
+    let db = open().unwrap();
+    let log = read_log_with(&db, start.run_id, |path| {
+        let file = File::open(path)?;
+        writer.write(b"final", b"", false).unwrap();
+        finish(
+            id,
+            start.run_id,
+            start.started,
+            start.started + 1,
+            "成功",
+            Some(0),
+        )
+        .unwrap();
+        Ok(file)
+    })
+    .unwrap();
+    assert_eq!(log.stdout, "old");
+    assert_eq!(log.record.status, "运行中");
+    let final_log = read_log(&db, start.run_id).unwrap();
+    assert_eq!(final_log.record.status, "成功");
+    assert_eq!(final_log.stdout, "final");
 }
 
 #[test]
@@ -262,7 +379,10 @@ fn claiming_an_empty_directory_records_the_effective_snapshot() {
     task.working_directory.clear();
     task.id = save(&task).unwrap();
     request_run(task.id).unwrap();
-    let run = poll_in(|| Ok(root.path().to_path_buf())).unwrap().pop().unwrap();
+    let run = poll_in(&mut open_poll().unwrap(), || Ok(root.path().to_path_buf()))
+        .unwrap()
+        .pop()
+        .unwrap();
     assert_eq!(run.inherited_directory.as_deref(), Some(root.path()));
     assert_eq!(crate::read_log(run.run_id).unwrap().record.working_directory, root.path().to_string_lossy());
     assert!(crate::list().unwrap().tasks[0].task.working_directory.is_empty());
@@ -307,6 +427,7 @@ fn history_finish_and_read_log_roundtrip() {
     let log = Observer::open().unwrap().read_log(start.run_id).unwrap();
     assert_eq!((log.stdout.as_str(), log.stderr.as_str()), ("x", "y"));
     assert!(log.record.truncated, "截断标记与正文同时发布");
+    assert!(crate::history(id).unwrap()[0].truncated);
     drop(writer);
 
     finish(
@@ -323,6 +444,7 @@ fn history_finish_and_read_log_roundtrip() {
     assert_eq!(history[0].status, "成功");
     assert_eq!(history[0].exit_code, Some(0));
     assert_eq!(history[0].duration_ms, Some(1_500));
+    assert!(history[0].truncated);
     assert_eq!(history[0].trigger, "手动");
     assert_eq!(history[0].command, "echo ok");
     let snapshot = Observer::open().unwrap().list().unwrap();
@@ -445,6 +567,29 @@ fn recover_interrupts_and_advances_without_creating_a_preset() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].id, run_id);
     assert_eq!(history[0].status, "中断");
+}
+
+#[test]
+fn polling_reuses_the_connection_until_a_database_error() {
+    let _root = TestStateRoot::new();
+    let mut db = PollDb::default();
+    let create = |conn: &mut Connection| {
+        conn.execute_batch("CREATE TEMP TABLE session(value)")
+            .map_err(|e| e.to_string())
+    };
+    let session_count = |conn: &mut Connection| {
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_temp_schema WHERE name='session'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|e| e.to_string())
+    };
+    db.with(create).unwrap();
+    assert!(db.poll().unwrap().is_empty());
+    assert_eq!(db.with(session_count).unwrap(), 1, "轮询应沿用原连接");
+    assert!(db.with(create).is_err(), "同一连接不能重复创建同名临时表");
+    assert_eq!(db.with(session_count).unwrap(), 0, "出错后应重新打开连接");
 }
 
 #[test]
@@ -680,6 +825,21 @@ fn assert_legacy_history(task_id: i64, run_id: i64, stdout: &str, stderr: &str) 
     assert_eq!((run.command.as_str(), run.working_directory.as_str()), ("old command", "old folder"));
     let log = crate::read_log(run_id).unwrap();
     assert_eq!((log.stdout.as_str(), log.stderr.as_str()), (stdout, stderr));
+}
+
+#[test]
+fn upgrade_recovers_the_tagged_truncation_of_old_completed_runs() {
+    let root = TestStateRoot::new();
+    let old = legacy_database();
+    insert_legacy_task(&old, 7, "历史", "echo ok", root.path());
+    insert_legacy_run(&old, 7, 42, "历史", "stdout", "stderr");
+    LogWriter::new(42)
+        .unwrap()
+        .write(b"tail", b"", true)
+        .unwrap();
+    drop(old);
+    assert!(crate::history(7).unwrap()[0].truncated);
+    assert!(crate::read_log(42).unwrap().record.truncated);
 }
 
 #[test]

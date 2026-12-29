@@ -2,6 +2,7 @@ use crate::asset_util::{
     ensure_not_cancelled, publish_new_file, valid_component_tag, validate_relative_path,
     verify_file_inner, verify_file_with_cancel, AssetDownloader, VerificationError,
 };
+use jchtools_file_core::{fsutil::snapshot, hash_cache::identity_is_degenerate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -355,7 +356,7 @@ pub(super) fn download_audio_runtime_with_cleanup(
     ensure_not_cancelled(cancel)?;
     with_audio_staging_with(&root, &mut progress, remove_staging, |staging, progress| {
         progress(format!("正在下载 {} 的可选音频资产…", receipt.tag));
-        let archive = staging.join(AUDIO_ARCHIVE);
+        let archive = staging.path.join(AUDIO_ARCHIVE);
         downloader.download(
             &receipt.audio_assets.url,
             &archive,
@@ -365,7 +366,7 @@ pub(super) fn download_audio_runtime_with_cleanup(
             progress,
         )?;
         verify_file_with_cancel(&archive, audio.size_bytes, &audio.sha256, cancel)?;
-        let extracted = staging.join("extracted");
+        let extracted = staging.path.join("extracted");
         fs::create_dir(&extracted).map_err(|error| format!("创建音频解包目录失败：{error}"))?;
         crate::asset_util::extract_zip_safely(&archive, &extracted, cancel)?;
         let mut actual = BTreeSet::new();
@@ -389,10 +390,25 @@ pub(super) fn download_audio_runtime_with_cleanup(
     })
 }
 
-fn with_audio_staging<T>(
+// 清理决策属于本次事务，不依赖磁盘上的恢复提示文件是否可写、可读。
+pub(super) struct AudioStaging<'a> {
+    path: &'a Path,
+    retain: bool,
+}
+
+impl<'a> AudioStaging<'a> {
+    pub(super) fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            retain: false,
+        }
+    }
+}
+
+pub(super) fn with_audio_staging<T>(
     root: &Path,
     progress: &mut impl FnMut(String),
-    operation: impl FnOnce(&Path, &mut dyn FnMut(String)) -> Result<T, String>,
+    operation: impl FnOnce(&mut AudioStaging<'_>, &mut dyn FnMut(String)) -> Result<T, String>,
 ) -> Result<T, String> {
     with_audio_staging_with(root, progress, |path| fs::remove_dir_all(path), operation)
 }
@@ -401,13 +417,13 @@ fn with_audio_staging_with<T>(
     root: &Path,
     progress: &mut impl FnMut(String),
     remove_staging: impl FnOnce(&Path) -> std::io::Result<()>,
-    operation: impl FnOnce(&Path, &mut dyn FnMut(String)) -> Result<T, String>,
+    operation: impl FnOnce(&mut AudioStaging<'_>, &mut dyn FnMut(String)) -> Result<T, String>,
 ) -> Result<T, String> {
     let staging = root.join(format!(".audio-staging-{}", Uuid::new_v4()));
     fs::create_dir(&staging).map_err(|error| format!("创建音频暂存目录失败：{error}"))?;
-    let result = operation(&staging, progress);
-    // 回滚失败的备份必须保留供恢复，绝不以清理吞掉原文件。
-    if !staging.join("recovery-required").exists() {
+    let mut transaction = AudioStaging::new(&staging);
+    let result = operation(&mut transaction, progress);
+    if !transaction.retain {
         if let Err(error) = remove_staging(&staging) {
             tracing::warn!(event = "audio_staging_cleanup_failed", error_kind = ?error.kind(), "音频暂存目录清理失败");
             progress(format!("警告：音频暂存目录清理失败：{error}"));
@@ -421,7 +437,7 @@ pub(super) fn install_audio_members(
     root: &Path,
     source: &Path,
     members: &[AssetFile],
-    staging: &Path,
+    staging: &mut AudioStaging<'_>,
     cancel: &AtomicBool,
     commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
@@ -438,7 +454,7 @@ pub(super) fn install_audio_members(
                 continue;
             }
             ensure_not_cancelled(cancel)?;
-            verify_member(source, member, cancel)?;
+            // 下载解包和离线迁移均已核对来源；发布前只需独立核对实际暂存副本。
             let target = safe_member_path(root, &member.path)?;
             let parent = target.parent().ok_or("音频成员缺少父目录")?;
             let mut missing = Vec::new();
@@ -452,7 +468,7 @@ pub(super) fn install_audio_members(
                     .map_err(|error| format!("创建音频成员目录失败：{error}"))?;
                 directories.push(directory);
             }
-            let prepared = staging.join(format!("member-{index}"));
+            let prepared = staging.path.join(format!("member-{index}"));
             fs::copy(safe_member_path(source, &member.path)?, &prepared)
                 .map_err(|error| format!("暂存音频成员失败：{error}"))?;
             // Windows FlushFileBuffers 需要写权限；仅打开本次自有暂存文件。
@@ -462,13 +478,16 @@ pub(super) fn install_audio_members(
                 .and_then(|file| file.sync_all())
                 .map_err(|error| format!("同步音频暂存成员失败：{error}"))?;
             verify_file_with_cancel(&prepared, member.size_bytes, &member.sha256, cancel)?;
+            let identity = snapshot(&prepared)
+                .map_err(|error| format!("读取音频暂存成员身份失败：{error}"))?
+                .identity;
             ensure_not_cancelled(cancel)?;
             safe_member_path(root, &member.path)?;
             if target.exists() {
                 if !target.is_file() {
                     return Err("音频目标被非普通文件占用".into());
                 }
-                let backup = staging.join(format!("backup-{index}"));
+                let backup = staging.path.join(format!("backup-{index}"));
                 fs::rename(&target, &backup)
                     .map_err(|error| format!("备份已有音频成员失败：{error}"))?;
                 backups.push((target.clone(), backup));
@@ -476,37 +495,89 @@ pub(super) fn install_audio_members(
             // 同卷以 create-new 语义发布，绝不覆盖并发出现的文件。
             publish_new_file(&prepared, &target)
                 .map_err(|error| format!("安装音频成员失败：{error}"))?;
-            installed.push(target);
+            installed.push((member, identity));
         }
         ensure_not_cancelled(cancel)?;
         commit()
     })();
     if let Err(error) = result {
         let mut recovery = Vec::new();
-        for path in installed.iter().rev() {
-            if let Err(error) = fs::remove_file(path) {
-                recovery.push(format!("删除本轮音频成员失败：{error}"));
+        for (member, identity) in installed.iter().rev() {
+            if let Err(error) = remove_installed_member(root, member, identity) {
+                recovery.push(format!("未删除音频成员 {}：{error}", member.path));
             }
         }
         for (target, backup) in backups.iter().rev() {
             if let Err(error) = publish_new_file(backup, target) {
-                recovery.push(format!("恢复原音频成员失败：{error}"));
+                recovery.push(format!("恢复原音频成员 {} 失败：{error}", target.display()));
             }
         }
         for directory in directories.iter().rev() {
             let _ = fs::remove_dir(directory);
         }
         if !recovery.is_empty() {
-            let _ = fs::write(staging.join("recovery-required"), b"keep backups");
+            staging.retain = true;
+            if let Err(marker_error) = File::create_new(staging.path.join("recovery-required")) {
+                recovery.push(format!("恢复标记写入失败：{marker_error}"));
+            }
+            let reason = recovery.join("；");
+            tracing::warn!(event = "audio_rollback_incomplete", staging = %staging.path.display(), %reason, "音频回滚未完成，保留暂存目录");
             return Err(format!(
-                "{error}；{}；原文件备份保留于 {}",
-                recovery.join("；"),
-                staging.display()
+                "{error}；{reason}；原文件备份保留于 {}",
+                staging.path.display()
             ));
         }
         return Err(error);
     }
     Ok(())
+}
+
+// 只撤销本轮发布且内容未变的文件。即使安装因取消中断，回滚也必须完成核验。
+fn remove_installed_member(root: &Path, member: &AssetFile, identity: &str) -> Result<(), String> {
+    let path = safe_member_path(root, &member.path)?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_READ};
+        // 核验期间禁止改写和替换，最后按同一把句柄删除，不再按路径删除。
+        File::options()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .map_err(|error| format!("锁定回滚目标失败：{error}"))?
+    };
+    if identity_is_degenerate(identity)
+        || snapshot(&path).map_err(|error| error.to_string())?.identity != identity
+    {
+        return Err("无法确认文件属于本轮安装".into());
+    }
+    verify_file_inner(&path, member.size_bytes, &member.sha256, None)
+        .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        };
+        let disposition = FILE_DISPOSITION_INFO {
+            DeleteFile: true.into(),
+        };
+        // SAFETY: 句柄在调用期间有效且具有删除权限；参数类型和长度对应 FileDispositionInfo。
+        let result = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const disposition).cast(),
+                std::mem::size_of_val(&disposition) as u32,
+            )
+        };
+        if result == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    fs::remove_file(path).map_err(|error| error.to_string())
 }
 
 /// 离线迁移兼容音频成员后，交由 broker 在空闲边界提交唯一随包运行目录。
@@ -614,7 +685,7 @@ fn migrate_audio_into_bundled(
     previous: Option<&Path>,
     old_media_ready: bool,
     receipt: &ComponentReceipt,
-    staging: &Path,
+    staging: &mut AudioStaging<'_>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
     activate: &mut dyn FnMut(&Path, bool) -> Result<(), String>,

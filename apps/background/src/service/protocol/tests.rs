@@ -102,6 +102,7 @@ fn diagnostic_command_maps_every_known_command() {
         "open-settings",
         "save-settings",
         "save-copy-settings",
+        "save-autostart",
         "attach-main-exe",
         "retry-load",
         "capture",

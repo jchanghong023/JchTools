@@ -10,9 +10,9 @@ component ImportChoice inherits HorizontalLayout {
     Panel {
         appearance: PanelStyle.inset; border-radius: Design.control-radius; horizontal-stretch: 0;
         HorizontalLayout { padding: 2px; spacing: 2px;
-            Pill { text: "增量导入"; width: 76px; active: !root.replace; enabled: root.confirm-kind == 0 && S.ready && !S.accounts-busy;
+            Pill { text: "增量导入"; width: 76px; active: !root.replace; enabled: root.confirm-kind == 0 && S.can-choose-import;
                 clicked => { root.replace = false; } }
-            Pill { text: "全量覆盖"; width: 76px; active: root.replace; enabled: root.confirm-kind == 0 && S.ready && !S.accounts-busy;
+            Pill { text: "全量覆盖"; width: 76px; active: root.replace; enabled: root.confirm-kind == 0 && S.can-choose-import;
                 clicked => { root.replace = true; } }
         }
     }

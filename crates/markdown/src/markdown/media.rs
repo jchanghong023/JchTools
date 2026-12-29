@@ -1,4 +1,3 @@
-use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -9,12 +8,11 @@ use jchtools_file_core::fsutil;
 
 /// T-14：媒体目录名 = 产物主干（空白折叠为下划线，去掉尾部点/空格）+ `_media`。
 /// 与目标所在输出父目录内已有普通项同名时追加序号让路；链接/junction 直接拒绝。
-/// 同一批次内已分配的媒体目录也计入占用，避免空白折叠后的名称碰撞。
+/// 层级输出与媒体目录按完整目标路径统一登记，父目录大小写差异不拆分占用。
 pub(super) fn media_dir_name_reserved(
     parent: &Path,
     target: &Path,
     occupied: &mut OccupiedIndex,
-    reserved_dir: impl Fn(&Path) -> bool,
 ) -> Result<String, String> {
     let stem = target
         .file_stem()
@@ -28,13 +26,8 @@ pub(super) fn media_dir_name_reserved(
     let mut candidate = format!("{base}_media");
     let mut sequence = 1u32;
     loop {
-        if occupied.contains(OsStr::new(&candidate)) {
-            sequence = sequence.saturating_add(1);
-            candidate = format!("{base}_{sequence}_media");
-            continue;
-        }
         let path = parent.join(&candidate);
-        if reserved_dir(&path) {
+        if occupied.contains(path.as_os_str()) {
             sequence = sequence.saturating_add(1);
             candidate = format!("{base}_{sequence}_media");
             continue;
@@ -48,7 +41,7 @@ pub(super) fn media_dir_name_reserved(
                 candidate = format!("{base}_{sequence}_media");
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                occupied.insert(OsString::from(&candidate));
+                occupied.insert(path.into_os_string());
                 return Ok(candidate);
             }
             Err(error) => {

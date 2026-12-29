@@ -302,6 +302,7 @@ fn sweep_entries(
                 "整理收尾目录项名称不能无损表示，按保留处理",
             );
             keep = true;
+            notes.push(format!("{}：目录项名称不能无损表示", entry.path().display()));
             continue;
         };
         let child_rel = if rel.is_empty() {
@@ -309,16 +310,20 @@ fn sweep_entries(
         } else {
             format!("{rel}/{name}")
         };
-        let Ok(metadata) = entry.metadata() else {
-            log_sweep_failure(
-                "metadata",
-                "metadata_unavailable",
-                &entry.path().to_string_lossy(),
-                None,
-                "整理收尾目录项元数据不可用，按保留处理",
-            );
-            keep = true;
-            continue;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                log_sweep_failure(
+                    "metadata",
+                    "metadata_unavailable",
+                    &entry.path().to_string_lossy(),
+                    error.raw_os_error(),
+                    "整理收尾目录项元数据不可用，按保留处理",
+                );
+                keep = true;
+                notes.push(format!("{}：无法读取目录项元数据：{error}", entry.path().display()));
+                continue;
+            }
         };
         if scope_filter.prunes(&child_rel, &name, &metadata) {
             // 超出本次处理范围的条目仍在盘上：本目录不是实际为空，也不会被删除。

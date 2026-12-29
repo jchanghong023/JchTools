@@ -172,6 +172,35 @@ fn parse_non_utf8_argument_is_treated_as_relative_path() {
 }
 
 #[test]
+fn local_inputs_stop_at_the_shared_image_budget() {
+    use super::super::cli::local_bytes_from;
+    let dir = temp_dir("large-image");
+    let path = dir.join("large.png");
+    std::fs::write(&path, b"abcd").expect("写入图片夹具");
+    for input in [
+        Input::File(path),
+        Input::Stdin,
+        Input::Base64("YWJjZA==".into()),
+        Input::Base64("-".into()),
+    ] {
+        let mut stdin = Cursor::new(b"YWJjZA==");
+        let error = local_bytes_from(input, &mut stdin, std::fs::File::open, 3)
+            .expect_err("超过预算必须拒绝");
+        assert_eq!((error.code, error.kind), (2, "input"));
+        assert_eq!(error.diagnostic_reason, Some("message_budget_exceeded"));
+        assert!(error.message.contains("3 字节"));
+    }
+    std::fs::remove_dir_all(dir).expect("清理图片夹具");
+    let mut stream = Cursor::new(b"abcdefghi");
+    assert!(local_bytes_from(Input::Stdin, &mut stream, std::fs::File::open, 3).is_err());
+    assert_eq!(stream.position(), 4);
+    let mut text = Cursor::new(b" YW\nJj  ");
+    let image = local_bytes_from(Input::Base64("-".into()), &mut text, std::fs::File::open, 3)
+        .expect("忽略空白后恰好符合预算");
+    assert_eq!(image, b"abc");
+}
+
+#[test]
 fn local_file_reads_exact_bytes() {
     let dir = temp_dir("file-ok");
     let path = dir.join("image.bin");
@@ -216,9 +245,12 @@ fn local_permission_denial_is_actionable_and_does_not_fall_back_to_stdin() {
     use std::io;
 
     let path = std::env::temp_dir().join("jchocr-unreadable-image");
-    let failure = local_bytes_from(Input::File(path), &mut FailingReader, |_| {
-        Err(io::ErrorKind::PermissionDenied.into())
-    })
+    let failure = local_bytes_from(
+        Input::File(path),
+        &mut FailingReader,
+        |_| Err(io::ErrorKind::PermissionDenied.into()),
+        3,
+    )
     .expect_err("unreadable image");
     assert_eq!((failure.code, failure.kind), (2, "input"));
     assert_eq!(failure.diagnostic_reason, Some("local_image"));

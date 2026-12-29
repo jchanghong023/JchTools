@@ -141,7 +141,8 @@ fn inspect_parses_slashed_upstream_branch_structurally() {
     std::fs::create_dir(&child).unwrap();
     let git = FakeGit::new(vec![
         ok(&["rev-parse", "--show-toplevel"], &format!("{}\n", dir.path().display())),
-        ok(&["symbolic-ref", "--short", "HEAD"], "feature/demo\n"),
+        // 同名标签会让 --short 返回 heads/feature/demo，配置键必须仍以 feature/demo 查询。
+        ok(&["symbolic-ref", "HEAD"], "refs/heads/feature/demo\n"),
         ok(
             &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
             "origin/feature/demo\n",
@@ -169,7 +170,7 @@ fn inspect_without_refs_heads_prefix_keeps_merge_value() {
     let dir = tempfile::tempdir().unwrap();
     let git = FakeGit::new(vec![
         any_ok(&format!("{}\n", dir.path().display())),
-        any_ok("main\n"),
+        any_ok("refs/heads/main\n"),
         any_ok("main\n"),
         any_ok(".\n"),
         any_ok("main\n"),
@@ -198,14 +199,14 @@ fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
 
     let git = FakeGit::new(vec![
         any_ok(&top_level),
-        fail(&["symbolic-ref", "--short", "HEAD"], 1, ""),
+        fail(&["symbolic-ref", "HEAD"], 1, ""),
     ]);
     let error = inspect_with(&git, root).unwrap_err();
     assert!(format!("{error:#}").contains("detached HEAD"), "{error:#}");
 
     let git = FakeGit::new(vec![
         any_ok(&top_level),
-        any_ok("main\n"),
+        any_ok("refs/heads/main\n"),
         any_fail(128, "", "no upstream"),
     ]);
     let error = inspect_with(&git, root).unwrap_err();
@@ -216,7 +217,7 @@ fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
 
     let git = FakeGit::new(vec![
         any_ok(&top_level),
-        any_ok("main\n"),
+        any_ok("refs/heads/main\n"),
         any_ok("origin/main\n"),
         any_fail(1, "", ""),
     ]);
@@ -228,7 +229,7 @@ fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
 
     let git = FakeGit::new(vec![
         any_ok(&top_level),
-        any_ok("main\n"),
+        any_ok("refs/heads/main\n"),
         any_ok("origin/main\n"),
         any_ok("origin\n"),
         err(&["config", "--get", "branch.main.merge"], "config boom"),

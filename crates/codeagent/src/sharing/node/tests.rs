@@ -25,6 +25,7 @@ type Probe = dyn Fn(&str, &str, &mut dyn FnMut(Event) -> bool, &dyn Fn() -> bool
 #[derive(Clone)]
 struct Fake {
     now: NaiveDateTime,
+    elapsed: Arc<Mutex<TimeDelta>>,
     token: Arc<Mutex<String>>,
     call: Arc<Call>,
     probe: Arc<Probe>,
@@ -39,6 +40,7 @@ impl Fake {
                 .unwrap()
                 .and_hms_opt(12, 0, 0)
                 .unwrap(),
+            elapsed: Arc::new(Mutex::new(TimeDelta::zero())),
             token: Arc::new(Mutex::new("synthetic-token".to_owned())),
             call: Arc::new(|_, emit, _| {
                 let _ = emit(Event::Started);
@@ -64,7 +66,7 @@ impl Fake {
 
 impl Services for Fake {
     fn now(&self) -> NaiveDateTime {
-        self.now
+        self.now + *lock(&self.elapsed)
     }
 
     fn token(&self) -> Result<String, String> {
@@ -1499,6 +1501,154 @@ fn cs17_midnight_crossing_uses_the_same_attempt_day_for_quota_and_settlement() {
     );
     assert_eq!(ledger.today(TODAY).unwrap(), (0, false));
     assert_eq!(ledger.today(TOMORROW).unwrap(), (20, false));
+}
+
+#[test]
+fn cs17_gateway_start_rechecks_quota_and_pins_the_send_day_for_jobs_and_probes() {
+    for automatic in [false, true] {
+        for (connect_crosses_midnight, exhausted) in [(true, false), (true, true), (false, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+            let config = config(Some(10));
+            let node = Arc::new(Node::new(
+                Uuid::new_v4(),
+                Arc::clone(&ledger),
+                config.clone(),
+                Intake::default(),
+            ));
+            let mut fake = Fake::new();
+            fake.now += TimeDelta::hours(12) - TimeDelta::seconds(1);
+            let usage = Totals {
+                input: 6,
+                output: 4,
+                total: 10,
+            };
+            if exhausted {
+                ledger.local(Uuid::new_v4(), TOMORROW, Some(usage)).unwrap();
+            }
+            let elapsed = Arc::clone(&fake.elapsed);
+            let exchange = move |emit: &mut dyn FnMut(Event) -> bool| {
+                if connect_crosses_midnight {
+                    *lock(&elapsed) += TimeDelta::seconds(2);
+                }
+                let admitted = emit(Event::Started);
+                assert_eq!(admitted, !exhausted);
+                if !admitted {
+                    return Err(Fault::Cancelled);
+                }
+                *lock(&elapsed) += TimeDelta::seconds(2);
+                assert!(emit(Event::Usage(usage)));
+                Ok(())
+            };
+            if automatic {
+                node.catalog(catalog(&[&config.model]));
+                fake.probe = Arc::new(move |_, _, emit, _| exchange(emit));
+                let (task, token, day) = node.prepare_probe(Instant::now(), &fake).unwrap();
+                task.run(&token, day, &fake);
+                drop(task);
+                assert_eq!(node.states()[&config.model] == "可用", !exhausted);
+                if exhausted {
+                    node.update(Config {
+                        daily_limit: None,
+                        ..config.clone()
+                    });
+                    assert!(node.prepare_probe(Instant::now(), &fake).is_some());
+                }
+            } else {
+                verify(&node, &config, &fake);
+                fake.call = Arc::new(move |_, emit, _| (Sample::default(), exchange(emit).err()));
+                let mut request = job(&config, TODAY, false);
+                let generation = Uuid::new_v4();
+                request.proof = node.report_with(generation, &fake).proofs[&config.model];
+                let mut started = None;
+                let result = node.execute(
+                    generation,
+                    &request,
+                    &mut |event| {
+                        if let Event::StartedOn(day) = event {
+                            started = Some(day);
+                        }
+                        true
+                    },
+                    &|| false,
+                    &fake,
+                );
+                assert_eq!(
+                    result,
+                    if exhausted {
+                        Err(Fault::Limited)
+                    } else {
+                        Ok(())
+                    }
+                );
+                let day = if connect_crosses_midnight {
+                    TOMORROW
+                } else {
+                    TODAY
+                };
+                assert_eq!(started, (!exhausted).then_some(day));
+            }
+            let (charged, empty) = if connect_crosses_midnight {
+                (TOMORROW, TODAY)
+            } else {
+                (TODAY, TOMORROW)
+            };
+            assert_eq!(ledger.today(charged).unwrap(), (10, false));
+            assert_eq!(ledger.today(empty).unwrap(), (0, false));
+        }
+    }
+}
+
+#[test]
+fn cs17_only_outstanding_failed_writes_pause_quota_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+    let config = config(Some(100));
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::clone(&ledger),
+        config.clone(),
+        Intake::default(),
+    ));
+    let fake = Fake::new();
+    verify(&node, &config, &fake);
+    let generation = Uuid::new_v4();
+    let ready = || node.report_with(generation, &fake).advert.ready;
+    node.settle(Uuid::new_v4(), TODAY, None);
+    assert!(ready());
+    let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_pending BEFORE INSERT ON local_attempts WHEN NEW.total IS NULL
+         BEGIN SELECT RAISE(FAIL, '拒绝登记'); END;",
+    )
+    .unwrap();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    node.settle(first, TODAY, None);
+    node.settle(second, TODAY, None);
+    assert!(!ready());
+    let usage = Some(Totals {
+        input: 1,
+        output: 2,
+        total: 3,
+    });
+    node.settle(first, TODAY, usage);
+    assert!(!ready());
+    node.settle(second, TODAY, usage);
+    assert_eq!(ledger.today(TODAY).unwrap(), (6, true));
+    assert!(ready());
+    assert_eq!(
+        run(
+            &node,
+            generation,
+            &job(&config, TODAY, false),
+            &fake,
+            &|| false
+        ),
+        Ok(None)
+    );
+    assert!(ready());
+    assert_eq!(ledger.today(TODAY).unwrap(), (16, true));
 }
 
 #[test]

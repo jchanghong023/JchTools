@@ -42,6 +42,8 @@ export global Meeting {
     in-out property <bool> stopping;
     in-out property <bool> success;
     in-out property <bool> pending;
+    out property <bool> can-stop: loaded && !pending && !saving && active && !stopping;
+    in-out property <string> poll-error;
     in-out property <string> status;
     in-out property <string> error;
     in-out property <MeetingFormErrors> form-errors;
@@ -77,6 +79,7 @@ export component W3Settings inherits Surface {
             AppButton { text: "保存"; primary: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = false; Meeting.action("save"); } }
         }
         if Meeting.feedback != "": Muted { text: Meeting.feedback; wrap: char-wrap; }
+        if Meeting.poll-error != "": Muted { text: Meeting.poll-error; wrap: char-wrap; tone: Tone.error; }
         if Meeting.active: Muted { text: "更换或清除凭据后，任务将等待原账号恢复。"; tone: Tone.warning; }
     }
 }
@@ -250,7 +253,7 @@ export component MeetingPage inherits ScrollView {
                     Rectangle { horizontal-stretch: 1; }
                     AppButton { text: "启动"; width: 80px; primary: true; enabled: root.confirm-kind == 0 && root.searchable && !Meeting.success && Meeting.saved != "" && (!Meeting.specific || (!Meeting.querying && !Meeting.search-failed && Meeting.selected > 0));
                         clicked => { Meeting.action("start"); } }
-                    AppButton { text: "停止"; width: 80px; enabled: root.confirm-kind == 0 && root.ready && Meeting.active && !Meeting.stopping; clicked => { Meeting.action("stop"); } }
+                    AppButton { text: "停止"; width: 80px; enabled: root.confirm-kind == 0 && Meeting.can-stop; clicked => { Meeting.action("stop"); } }
                 }
                 if Meeting.form-errors.interval != "": HorizontalLayout {
                     padding-left: 72px + Design.space-sm;
@@ -273,6 +276,7 @@ export component MeetingPage inherits ScrollView {
                             padding-right: Design.space-sm;
                             Label { text: Meeting.status; wrap: char-wrap; emphasized: true; tone: Meeting.success ? Tone.success : Tone.normal; }
                             if Meeting.error != "": Label { text: Meeting.error; wrap: char-wrap; tone: Tone.error; }
+                            if Meeting.poll-error != "": Label { text: Meeting.poll-error; wrap: char-wrap; tone: Tone.error; }
                         }
                     }
                     if root.editable && !Meeting.fresh && Meeting.task-id != "": AppButton { text: "新建预约"; small: true; enabled: root.confirm-kind == 0; clicked => { Meeting.action("new"); } }

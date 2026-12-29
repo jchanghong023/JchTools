@@ -1,6 +1,7 @@
 use super::space::{record_archive_skip, volume_scope_allowed};
 use anyhow::{ensure, Context, Result};
 use jchtools_file_core::{
+    control::Control,
     fsutil, rules,
     task::{enqueue_archive, Job},
 };
@@ -55,7 +56,11 @@ pub(crate) fn volume_family_key(name: &str) -> Option<String> {
         return rules::archive_entry_key(&format!("{stem}.001"));
     }
     let tail = rules::old_style_tail(&lower)?;
-    rules::archive_entry_key(&format!("{}.{}", tail.stem, tail.main_ext))
+    // partN.rar 已归入新式族，不能同时充当 partN.r00 的老式主包。
+    Some(format!(
+        "single:{}",
+        fsutil::fold_rel(&format!("{}.{}", tail.stem, tail.main_ext))
+    ))
 }
 
 pub(super) fn potential_archive_member(name: &str) -> bool {
@@ -67,11 +72,13 @@ pub(super) fn enqueue_nested_groups(
     directories: BTreeMap<PathBuf, BTreeMap<String, PathBuf>>,
     depth: u32,
     quarantine_origins: &HashSet<PathBuf>,
+    restricted: &HashSet<PathBuf>,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
     for (parent, members) in directories {
         let mut groups: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
         for (name, path) in members {
+            job.context.control.checkpoint()?;
             if let Some(key) = volume_family_key(&name) {
                 groups.entry(key).or_default().push((name, path));
             }
@@ -88,6 +95,8 @@ pub(super) fn enqueue_nested_groups(
             job.context.control.archives_discovered.fetch_add(1, Ordering::Relaxed);
             if quarantine_origins.contains(&parent) {
                 record_archive_skip(job, &relative, "", "新成员已落盘；隔离容器同名目录不继续递归解压")?;
+            } else if paths.iter().any(|path| restricted.contains(path)) {
+                record_archive_skip(job, &relative, "", "同组有分卷被排除；已落盘的分卷原位保留，不继续递归解压")?;
             } else if volume_scope_allowed(job, &relative, &paths)? {
                 enqueue_archive(job, entry, depth)?;
             }
@@ -316,7 +325,7 @@ pub(super) fn x10_volume_precheck(
     // part1 入口（缺首卷组由扫描按代表入队）。整组按失败包处置并报告缺首卷，
     // 不把余卷当独立包或交给引擎猜。附录 E：a.part02+a.part03 缺 01 → 一组
     // 缺首卷失败，不当两个完整 rar 解压。
-    if let Some(reason) = missing_part_rar_first(archive) {
+    if let Some(reason) = missing_part_rar_first(archive, named) {
         anyhow::bail!("part rar 分卷族缺首卷：{archive_rel}（{reason}）");
     }
     // X-10：.000 不是入口；它即使与 .001 或后续卷共存也使整组非法。
@@ -404,14 +413,17 @@ pub(super) fn missing_old_style_main(archive: &Path) -> bool {
     let Some(tail) = rules::old_style_tail(&lower) else {
         return false;
     };
-    !fs::symlink_metadata(archive.with_file_name(format!("{}.{}", tail.stem, tail.main_ext)))
+    let Some(main) = tail.main_name() else {
+        return true;
+    };
+    !fs::symlink_metadata(archive.with_file_name(main))
         .is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
 /// X-10：该文件是 partN（N≥2）的分卷、且同目录没有同主干同宽度的 part1 入口。
 /// 返回缺首卷的说明；不是该形态或入口在场时返回 None。任意补零写法均以卷号 1 为入口，
-/// 同主干宽度冲突由 volume_set 另行判为命名歧义。
-fn missing_part_rar_first(archive: &Path) -> Option<String> {
+/// 同主干宽度冲突由卷集解析另行判为命名歧义。
+fn missing_part_rar_first(archive: &Path, named: &VolumeSet) -> Option<String> {
     let name = archive.file_name().and_then(|s| s.to_str())?;
     let lower = name.to_ascii_lowercase();
     let (stem, digits) = split_rar_part(&lower)?;
@@ -422,38 +434,19 @@ fn missing_part_rar_first(archive: &Path) -> Option<String> {
     // 入口按卷号数值判定（X-10「位数超过最小宽度时自然增长」）：`part1` 在场
     // 即有入口，任何写法（part1/part01/part001）都算——按当前卷的补零宽度拼
     // `part01` 会把完整无补零 10+ 卷集（…part9 + part10）误判成缺首卷。
-    if sibling_part_number_one(archive, stem) {
+    if named.paths.iter().any(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                part_digits(&name.to_ascii_lowercase())
+                    .is_some_and(|digits| digits.trim_start_matches('0') == "1")
+            })
+    }) {
         return None;
     }
     Some(format!(
         "未找到 {stem} 命名族的入口卷（part1，任意补零写法）"
     ))
-}
-
-/// 同目录下同主干的 part rar 卷里是否存在卷号 1（任意补零写法）。
-fn sibling_part_number_one(archive: &Path, stem: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(archive.parent().unwrap_or_else(|| Path::new("."))) else {
-        // 无法枚举兄弟卷时保守视为入口在场，交由引擎整包校验兜底。
-        return true;
-    };
-    let stem_key = fsutil::fold_rel(stem);
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().into_string().ok() else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        let Some((sibling_stem, sibling_digits)) = split_rar_part(&lower) else {
-            continue;
-        };
-        if fsutil::fold_rel(sibling_stem) == stem_key
-            && sibling_digits.trim_start_matches('0') == "1"
-            && entry.file_type().is_ok_and(|kind| kind.is_file())
-        {
-            // 卷号 1 的任意补零写法（part1/part01/part001）都是该族入口。
-            return true;
-        }
-    }
-    false
 }
 
 /// X-10：该文件是数字尾卷族的规范编号（≥ 2）、且同目录没有 `.001` 入口
@@ -486,7 +479,7 @@ fn part_padding_width(digits: &str) -> Option<usize> {
 
 /// X-10：单个 part rar 候选的两处歧义状态更新——补零宽度与已见卷号写法的记录，
 /// 任一冲突即写入歧义描述。判定结果与消息文本与原内联写法一致；
-/// 主体自身（首卷）的无条件初始化仍留在 volume_set。
+/// 主体自身（首卷）的无条件初始化仍留在卷集解析中。
 fn note_part_candidate(
     digits: &str,
     padded_width: &mut Option<usize>,
@@ -516,37 +509,113 @@ fn note_part_candidate(
     }
 }
 
-/// 分卷组解析：返回主体自身 + 同目录下的兄弟卷（X-05 删除与 X-06 隔离的处置单位）。
-/// 非分卷包（命名不能匹配任何分卷方案）返回只含主体自身的单项集合，且**不枚举目录**：
-/// 单卷 7z/tar/gz 等格式没有可匹配的兄弟卷命名，逐包扫描目录是纯粹的重复工作。
-/// 识别口径与旧 protect_volumes 一致：分卷识别只走 rar_part_stem，不用 starts_with
-/// 宽匹配（report.partial.rar 不是分卷）。
-pub(super) fn volume_set(archive: &Path) -> Result<VolumeSet> {
+type Families = HashMap<String, HashSet<PathBuf>>;
+
+/// 本轮队列共享的目录索引。只索引名称，链接与文件类型在取出候选族时判定。
+/// 发布、删除和隔离同步更新已建立的索引；不缓存中途取消或读取失败的半份目录。
+#[derive(Default)]
+pub(super) struct VolumeIndex {
+    directories: HashMap<PathBuf, Families>,
+}
+
+impl VolumeIndex {
+    fn directory(&mut self, dir: &Path, control: &Control, planning: bool) -> Result<&Families> {
+        control.checkpoint()?;
+        if !self.directories.contains_key(dir) {
+            let mut families = Families::new();
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if planning && error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(self.directories.entry(dir.to_owned()).or_default());
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("无法枚举分卷目录：{}", dir.display()))
+                }
+            };
+            for entry in entries {
+                control.checkpoint()?;
+                let entry =
+                    entry.with_context(|| format!("读取分卷目录项失败：{}", dir.display()))?;
+                if let Some(key) = entry.file_name().to_str().and_then(volume_family_key) {
+                    families.entry(key).or_default().insert(entry.path());
+                }
+            }
+            tracing::debug!(event = "archive_volume_index_ready", path = %dir.display(), families = families.len(), "目录分卷索引已建立");
+            self.directories.insert(dir.to_owned(), families);
+        }
+        Ok(&self.directories[dir])
+    }
+
+    pub(super) fn occupied(&mut self, dir: &Path, control: &Control) -> Result<&Families> {
+        self.directory(dir, control, true)
+    }
+
+    pub(super) fn published(&mut self, path: &Path) {
+        if let Some(families) = path.parent().and_then(|dir| self.directories.get_mut(dir)) {
+            if let Some(key) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(volume_family_key)
+            {
+                families.entry(key).or_default().insert(path.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn removed(&mut self, path: &Path) {
+        let Some(families) = path.parent().and_then(|dir| self.directories.get_mut(dir)) else {
+            return;
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(key) = volume_family_key(name) else {
+            return;
+        };
+        if let Some(paths) = families.get_mut(&key) {
+            if !paths.remove(path) && cfg!(windows) {
+                // 引擎确认的连续卷名可能与磁盘实际拼写大小写不同。
+                let folded = fsutil::fold_rel(name);
+                paths.retain(|other| {
+                    other
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_none_or(|n| fsutil::fold_rel(n) != folded)
+                });
+            }
+            if paths.is_empty() {
+                families.remove(&key);
+            }
+        }
+    }
+
+    pub(super) fn resolve(&mut self, archive: &Path, control: &Control) -> Result<VolumeSet> {
+        resolve_volumes(self, archive, control)
+    }
+}
+
+/// 普通 7z/tar/gz 等无兄弟卷的格式不枚举目录。
+fn resolve_volumes(
+    index: &mut VolumeIndex,
+    archive: &Path,
+    control: &Control,
+) -> Result<VolumeSet> {
     let name = archive
         .file_name()
         .and_then(|s| s.to_str())
         .context("无效压缩包名称")?
         .to_ascii_lowercase();
-    let (stem, scheme) = if let Some(stem) = rar_part_stem(&name) {
-        (stem.to_string(), VolumeScheme::RarParts)
+    let scheme = if rar_part_stem(&name).is_some() {
+        VolumeScheme::RarParts
     } else if numbered_entry(&name) {
-        // X-10：主包完整名带白名单扩展名（含复合扩展名），再带最少三位数字后缀。
-        // 入口侧（rules）只放行白名单主包名；这里复用规范编号语法，按末点去掉编号。
-        let (stem, _) = name.rsplit_once('.').context("无效数字分卷名")?;
-        (stem.to_string(), VolumeScheme::Numbered)
+        VolumeScheme::Numbered
     } else if let Some(tail) = rules::old_style_tail(&name) {
-        // X-10：老式族尾卷按其族方案成组——主包缺位时（尾卷组已按缺主包入队），
-        // 失败处置与隔离仍能按整组移动；主包在场时尾卷不会单独走到这里（不单独入队）。
-        let scheme = if tail.main_ext == "zip" {
-            VolumeScheme::SplitZip
-        } else {
-            VolumeScheme::OldRar
-        };
-        (tail.stem.to_string(), scheme)
-    } else if let Some(stem) = name.strip_suffix(".rar") {
-        (stem.to_string(), VolumeScheme::OldRar)
-    } else if let Some(stem) = name.strip_suffix(".zip") {
-        (stem.to_string(), VolumeScheme::SplitZip)
+        if tail.main_ext == "zip" { VolumeScheme::SplitZip } else { VolumeScheme::OldRar }
+    } else if name.ends_with(".rar") {
+        VolumeScheme::OldRar
+    } else if name.ends_with(".zip") {
+        VolumeScheme::SplitZip
     } else {
         return Ok(VolumeSet {
             paths: vec![archive.to_path_buf()],
@@ -554,27 +623,9 @@ pub(super) fn volume_set(archive: &Path) -> Result<VolumeSet> {
             part_ambiguity: None,
         });
     };
-    // 语法只折叠 ASCII；主干用文件系统序数键，不能先 Unicode 展开再猜测卷归属。
-    let stem_key = fsutil::fold_rel(&stem);
-    let matches_candidate = |candidate: &str| -> bool {
-        match scheme {
-            VolumeScheme::RarParts => {
-                rar_part_stem(candidate).is_some_and(|stem| fsutil::fold_rel(stem) == stem_key)
-            }
-            VolumeScheme::Numbered => candidate.rsplit_once('.').is_some_and(|(stem, digits)| {
-                fsutil::is_numbered_volume_digits(digits) && fsutil::fold_rel(stem) == stem_key
-            }),
-            VolumeScheme::OldRar | VolumeScheme::SplitZip => rules::old_style_tail(candidate)
-                .is_some_and(|tail| {
-                    (tail.main_ext == "rar") == (scheme == VolumeScheme::OldRar)
-                        && fsutil::fold_rel(tail.stem) == stem_key
-                }) || candidate.rsplit_once('.').is_some_and(|(stem, extension)| {
-                    extension == (if scheme == VolumeScheme::OldRar { "rar" } else { "zip" })
-                        && fsutil::fold_rel(stem) == stem_key
-                }),
-            VolumeScheme::Single => false,
-        }
-    };
+    let parent = archive.parent().context("压缩包缺少目录")?;
+    let key = volume_family_key(&name).context("无法识别分卷命名族")?;
+    let families = index.directory(parent, control, false)?;
     let mut paths = vec![archive.to_path_buf()];
     // X-10 part rar 命名歧义检测：混用补零宽度或同一卷号有不同写法都不猜测归属。
     // 键为去前导零的十进制串，正整数卷号不受机器整数宽度限制。
@@ -590,32 +641,32 @@ pub(super) fn volume_set(archive: &Path) -> Result<VolumeSet> {
             padded_width = part_padding_width(digits);
         }
     }
-    for entry in fs::read_dir(archive.parent().context("压缩包缺少目录")?)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+    for path in families.get(&key).into_iter().flatten() {
+        control.checkpoint()?;
+        if path == archive {
             continue;
-        };
-        let candidate = name.to_ascii_lowercase();
-        // 主体自身已在集合里（如 part1.rar 对主干同判）；大小写不敏感路径上可能重复命名，去重交给文件系统唯一性。
-        if matches_candidate(&candidate) && entry.path() != archive {
-            let metadata = entry.metadata()?;
-            // 链接卷必须参与组范围判定，否则解码器会自行打开它。只读链接自身元数据。
-            if !metadata.is_file() && !fsutil::is_link(&metadata) {
-                continue;
-            }
-            if matches!(scheme, VolumeScheme::RarParts) {
-                if let Some(digits) = part_digits(&candidate) {
-                    note_part_candidate(
-                        digits,
-                        &mut padded_width,
-                        &mut part_seen,
-                        &mut part_ambiguity,
-                    );
-                }
-            }
-            paths.push(entry.path());
         }
+        let metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("读取候选分卷属性失败：{}", path.display()))?;
+        if !metadata.is_file() && !fsutil::is_link(&metadata) {
+            continue;
+        }
+        if scheme == VolumeScheme::RarParts {
+            let candidate = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("无效分卷名称")?
+                .to_ascii_lowercase();
+            if let Some(digits) = part_digits(&candidate) {
+                note_part_candidate(
+                    digits,
+                    &mut padded_width,
+                    &mut part_seen,
+                    &mut part_ambiguity,
+                );
+            }
+        }
+        paths.push(path.clone());
     }
     if part_ambiguity.is_none()
         && padded_width.is_some_and(|width| {

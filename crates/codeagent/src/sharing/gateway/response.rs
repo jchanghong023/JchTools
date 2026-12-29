@@ -125,7 +125,10 @@ fn clean_tool(call: &mut Value) -> Result<(), Fault> {
 }
 
 #[derive(Default)]
-pub(super) struct ToolIdentities(BTreeMap<u64, ToolIdentity>);
+pub(super) struct ToolIdentities {
+    calls: BTreeMap<u64, ToolIdentity>,
+    required: bool,
+}
 
 #[derive(Default)]
 struct ToolIdentity {
@@ -135,7 +138,9 @@ struct ToolIdentity {
 
 impl ToolIdentities {
     pub(super) fn observe(&mut self, chunk: &Value) -> Result<bool, Fault> {
-        let delta = &chunk["choices"][0]["delta"];
+        let choice = &chunk["choices"][0];
+        self.required = choice["finish_reason"] == "tool_calls";
+        let delta = &choice["delta"];
         let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
         let mut has_tokens = nonempty(&delta["content"]) || nonempty(&delta["reasoning_content"]);
         if let Some(tools) = delta["tool_calls"].as_array() {
@@ -143,7 +148,7 @@ impl ToolIdentities {
                 let index = tool["index"].as_u64().ok_or(Fault::Broken)?;
                 let id = nonempty(&tool["id"]);
                 let name = nonempty(&tool["function"]["name"]);
-                let identity = self.0.entry(index).or_default();
+                let identity = self.calls.entry(index).or_default();
                 identity.id |= id;
                 identity.name |= name;
                 has_tokens |= id || name || nonempty(&tool["function"]["arguments"]);
@@ -153,7 +158,8 @@ impl ToolIdentities {
     }
 
     pub(super) fn complete(&self) -> bool {
-        self.0.values().all(|tool| tool.id && tool.name)
+        (!self.required || !self.calls.is_empty())
+            && self.calls.values().all(|tool| tool.id && tool.name)
     }
 }
 

@@ -2,6 +2,7 @@ const
   PayloadFile = 0;
   ExternalCli = 1;
   InstallMarker = 2;
+  StampKey = '"build_stamp_utc"';
 type
   TTrackedFile = record
     Path, Digest: String;
@@ -14,7 +15,8 @@ var
   UninstallLink, MainLink, DesktopLink, QuickLink: String;
   OldUninstallLink, OldMainLink, OldDesktopLink, OldQuickLink: String;
   ExpectedBytes: Int64;
-  PriorCli, PriorCliRecord: String;
+  PriorCli, PriorCliRecord, PriorIcon: String;
+  ShortcutPublicationFailed: Boolean;
   EntryRoot, EntryDir, EntryUninstaller, VerifiedMainLink: String;
 
 function ReadEntryOrigin(const Directory: String; var Root, PriorDir, Uninstaller: String): Boolean;
@@ -201,6 +203,68 @@ begin
   if not Result and (EntryRoot <> '') then Result := ShortcutHasTarget(Path, EntryRoot + '\' + DesktopExe);
 end;
 
+// 用旧包构建时间和原卸载登记版本还原唯一文件名，不按通配符清理用户目录。
+procedure RememberIcon;
+var
+  Path, Version, Stamp, Line: String;
+  Lines: TArrayOfString;
+  Size: Int64;
+  I: Integer;
+begin
+  if PreviousDir = '' then Exit;
+  try
+    Version := ExistingValue('{#UninstallKey}', 'DisplayVersion');
+    if Version = '' then Exit;
+    for I := 1 to Length(Version) do
+      if Pos(Version[I], '0123456789.') = 0 then Exit;
+    Path := PreviousDir + '\BUILD-INFO.json';
+    if ((PayloadAttributes(Path) and $410) <> 0) or not FileSize64(Path, Size) or
+      (Size > 65536) or not LoadStringsFromFile(Path, Lines) then Exit;
+    for I := 0 to GetArrayLength(Lines) - 1 do
+    begin
+      Line := Trim(Lines[I]);
+      if Pos(StampKey, Line) = 1 then
+      begin
+        if Stamp <> '' then Exit;
+        Line := Trim(Copy(Line, Length(StampKey) + 1, MaxInt));
+        if Copy(Line, 1, 1) <> ':' then Exit;
+        Line := Trim(Copy(Line, 2, MaxInt));
+        Stamp := Copy(Line, 2, 15);
+        if Line <> '"' + Stamp + '",' then Exit;
+      end;
+    end;
+    if (Length(Stamp) <> 15) or (Copy(Stamp, 9, 1) <> '-') then Exit;
+    for I := 1 to Length(Stamp) do
+      if (I <> 9) and (Pos(Stamp[I], '0123456789') = 0) then Exit;
+    if Copy(Version, Length(Version) - 1, 2) = '.0' then
+      Delete(Version, Length(Version) - 1, 2);
+    Path := PreviousDir + '\app-' + Version + '-' + Stamp + '.ico';
+    if ((PayloadAttributes(Path) and $410) = 0) and
+      SameText(DigestOf(Path), '{#GetSHA256OfFile("..\resources\app.ico")}') then
+    begin
+      PriorIcon := Path;
+      Log('已核实旧包图标：' + Path);
+    end;
+  except
+    Log('无法确认旧包图标归属，保留原文件：' + GetExceptionMessage);
+  end;
+end;
+
+procedure RetirePriorIcon;
+begin
+  if (PriorIcon = '') or SameInstallPath(PriorIcon, ActiveDir + '\app-{#PackageSuffix}.ico') then Exit;
+  try
+    CheckPathAncestors(PreviousDir);
+    if ShortcutPublicationFailed or ((PayloadAttributes(PriorIcon) and $410) <> 0) or
+      not SameText(DigestOf(PriorIcon), '{#GetSHA256OfFile("..\resources\app.ico")}') then
+      Log('快捷方式未完全迁移或图标归属已变化，保留：' + PriorIcon)
+    else if DeleteFile(PriorIcon) then Log('已清理废弃的旧包图标：' + PriorIcon)
+    else Log('旧包图标清理失败：' + PriorIcon + '：' + SysErrorMessage(DLLGetLastError));
+  except
+    Log('保留旧包图标：' + PriorIcon + '：' + GetExceptionMessage);
+  end;
+end;
+
 procedure UpdateShortcut(const Path, Target, Icon: String);
 var
   Created, Parameters, Pending: String;
@@ -239,6 +303,7 @@ begin
     if Enabled then UpdateShortcut(Path, Target, Icon)
     else RetireShortcut(Path, Target);
   except
+    ShortcutPublicationFailed := True;
     Log('保留原快捷方式：' + Path + '：' + GetExceptionMessage);
   end;
 end;
@@ -253,15 +318,14 @@ begin
     Result := ExpandConstant('{userprograms}\秒启工具箱') + ' (' + IntToStr(Index - 32) + ').lnk';
 end;
 
-procedure UpdateShortcuts;
+procedure PublishStartLink;
 var
-  Target, Icon, Uninstaller, Candidate: String;
+  Target, Icon, Candidate: String;
   I: Integer;
 begin
 #ifndef ReviewRemediationRoot
   Target := ActiveDir + '\' + DesktopExe;
   Icon := ActiveDir + '\app-{#PackageSuffix}.ico';
-  Uninstaller := ExpandConstant('{uninstallexe}');
   VerifiedMainLink := '';
   for I := 0 to 64 do
   begin
@@ -275,6 +339,18 @@ begin
     end;
   end;
   if VerifiedMainLink = '' then RaiseException('没有可核实的新版开始菜单入口。');
+#endif
+end;
+
+procedure UpdateShortcuts;
+var
+  Target, Icon, Uninstaller, Candidate: String;
+  I: Integer;
+begin
+#ifndef ReviewRemediationRoot
+  Target := ActiveDir + '\' + DesktopExe;
+  Icon := ActiveDir + '\app-{#PackageSuffix}.ico';
+  Uninstaller := ExpandConstant('{uninstallexe}');
   for I := 0 to 64 do
   begin
     Candidate := StartLinkCandidate(I);
@@ -458,6 +534,30 @@ begin
   if not SaveStringsToUTF8File(Path, Lines, False) then RaiseException('无法写入文件清单。');
 end;
 
+procedure RememberMissingCliRecord;
+var
+  Marker, Packaged, Data, Prior, Sha: String;
+  Split: Integer;
+begin
+  if PreviousDir = '' then Exit;
+  Marker := PreviousDir + '\.jchtools-cli-pending';
+  if not FileOrDirExists(Marker) then Exit;
+  Packaged := PreviousDir + '\jchocr.exe';
+  CheckPathAncestors(PreviousDir);
+  Data := ReadMarker(Marker);
+  Split := Pos(':', Data);
+  if (Split = 0) or not ExactCliRecord(Marker, Data) or
+    ((PayloadAttributes(Packaged) and $410) <> 0) then Exit;
+  Prior := Copy(Data, 1, Split - 1);
+  Sha := Copy(Data, Split + 1, MaxInt);
+  if (Prior <> 'missing') and not ValidCliDigest(Prior) and
+    not ((Pos('registered-', Prior) = 1) and ValidCliDigest(Copy(Prior, 12, MaxInt))) then Exit;
+  if not ValidCliDigest(Sha) or (Sha <> DigestOf(Packaged)) then Exit;
+  // 只授权替换旧记录，绝不据此覆盖后来出现的外部命令。
+  PriorCliRecord := Data;
+  Log('外部命令缺失，已按旧包核实可迁移的补齐记录：' + Marker);
+end;
+
 procedure RememberCli;
 var
   Sha, Registered: String;
@@ -468,7 +568,11 @@ begin
     CheckPathAncestors(ExtractFileDir(Cli));
     if PayloadAttributes(Cli) = $FFFFFFFF then
     begin
-      if not FileOrDirExists(Cli) then PriorCli := 'missing';
+      if not FileOrDirExists(Cli) then
+      begin
+        PriorCli := 'missing';
+        RememberMissingCliRecord;
+      end;
       Exit;
     end;
     if (PayloadAttributes(Cli) and $410) <> 0 then RaiseException('WindowsApps 命令不是普通文件：' + Cli);
@@ -547,19 +651,32 @@ begin
     Log('入口未写入正确目标：' + Key + ' / ' + Name);
 end;
 
-procedure PublishEntries;
+procedure PublishRequiredEntries(const FactsDir: String);
 var
-  Mode, Path, Target: String;
+  Path, Target: String;
 begin
   Path := ActiveDir + '\update-installed';
   Target := ActiveDir + '\' + DesktopExe;
   if not FileOrDirExists(Path) and not SaveStringToFile(Path, '', False) then
     Log('未能写入安装标记：' + Path);
   PersistEntryOrigin;
-  UpdateShortcuts;
+  PublishStartLink;
+  if not FileExists(Target) then RaiseException('未能核实新版主程序：' + Target);
+#ifndef ReviewRemediationRoot
+  if not WriteMarker(FactsDir + 'verified-start-link', VerifiedMainLink) then
+    RaiseException('无法记录已核实的新版启动入口：' + VerifiedMainLink);
+#endif
   RegisterValue('{#InstallLocationKey}', 'InstallDir', ActiveDir);
   if not ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir) then
     RaiseException('新版实际目录未获登记确认：' + ActiveDir);
+end;
+
+procedure PublishEntries;
+var
+  Mode, Target: String;
+begin
+  Target := ActiveDir + '\' + DesktopExe;
+  UpdateShortcuts;
   RegisterValue('{#UninstallKey}', 'DisplayIcon', Target);
   try
     GuardActivationIdentity(False);

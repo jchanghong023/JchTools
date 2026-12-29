@@ -8,14 +8,15 @@ use super::readiness::{
 use super::readiness::{check_readiness_for, snapshot_readiness};
 
 use crate::asset_util::{
-    atomic_replace_dir, atomic_replace_file, cleanup_stale_staging_dirs, ensure_not_cancelled,
-    extract_zip_safely, finalize_staging, take_initialization_lease, verify_file_with_cancel,
-    AssetDownloader,
+    atomic_replace_file, cleanup_stale_staging_dirs, ensure_not_cancelled, extract_zip_safely,
+    finalize_staging, take_initialization_lease, verify_file_with_cancel, AssetDownloader,
 };
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
+
+const NOTICE: &str = "licenses/THIRD_PARTY_NOTICES.md";
 
 /// 下载、校验并原子安装清单中的非内置可选资产（O-06）。
 ///
@@ -109,8 +110,9 @@ fn initialize_task(
         // 失败或进程崩溃都会残留 .staging-<uuid>，download.zip 残留可达约 291MB）。
         cleanup_stale_staging(&root);
         ensure_not_cancelled(cancel)?;
-        if check_ready().is_ok() {
-            ensure_not_cancelled(cancel)?;
+        let ready = check_ready().is_ok();
+        ensure_not_cancelled(cancel)?;
+        if ready && root.join(NOTICE).is_file() {
             tracing::debug!(
                 event = "asset_initialize_reused",
                 result = "already_ready",
@@ -119,22 +121,31 @@ fn initialize_task(
             progress("截图 OCR 组件已就绪".to_string());
             return Ok(());
         }
-        ensure_not_cancelled(cancel)?;
         stage = "manifest";
         let manifest = manifest()?;
         let staging = root.join(format!(".staging-{}", Uuid::new_v4().simple()));
         stage = "create_staging";
         fs::create_dir_all(&staging).map_err(|error| format!("创建临时目录失败：{error}"))?;
-        let result = initialize_staged_with(
-            &manifest,
-            cancel,
-            progress,
-            &staging,
-            &root,
-            downloader,
-            check_inference,
-            check_ready,
-        );
+        let result = if ready {
+            tracing::info!(
+                event = "asset_notice_missing",
+                "截图 OCR 组件已就绪，补齐许可声明"
+            );
+            publish_notice(&manifest, &staging, &root, cancel).map(|()| {
+                progress("截图 OCR 组件已就绪".to_string());
+            })
+        } else {
+            initialize_staged_with(
+                &manifest,
+                cancel,
+                progress,
+                &staging,
+                &root,
+                downloader,
+                check_inference,
+                check_ready,
+            )
+        };
         stage = "finalize_staging";
         finalize_staging(result, &staging, progress)
     })();
@@ -235,7 +246,6 @@ pub(super) fn initialize_staged_at_component(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn initialize_staged_with(
-
     manifest: &SnapAssetManifest,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
@@ -283,18 +293,10 @@ pub(super) fn initialize_staged_with(
         stage = "worker_readiness";
         worker_readiness_with_cancel(&manifest.workers[0], Some(cancel))?;
         progress("复用已校验的工作进程".to_string());
-        let notice_stage = staging.join("licenses");
-        stage = "notice_create";
-        fs::create_dir_all(&notice_stage)
-            .map_err(|error| format!("创建许可证目录失败：{error}"))?;
-        stage = "notice_write";
-        write_notice(&notice_stage.join("THIRD_PARTY_NOTICES.md"), manifest)?;
-        // O-06：校验及许可证写入期间均可取消；提交后不假报取消。
         stage = "final_readiness";
         final_check()?;
-        ensure_not_cancelled(cancel)?;
         stage = "notice_install";
-        atomic_replace_dir(&notice_stage, &root.join("licenses"))?;
+        publish_notice(manifest, staging, root, cancel)?;
         progress("截图 OCR 组件初始化完成".to_string());
         Ok(())
     })();
@@ -319,6 +321,43 @@ pub(super) fn initialize_staged_with(
         ),
     }
     result
+}
+
+/// 只提交声明文件，保留同目录下已校验的补充许可证。
+fn publish_notice(
+    manifest: &SnapAssetManifest,
+    staging: &Path,
+    root: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    ensure_not_cancelled(cancel)?;
+    let staged = staging.join("THIRD_PARTY_NOTICES.md");
+    write_notice(&staged, manifest).inspect_err(|error| {
+        tracing::error!(event = "asset_notice_failed", stage = "write", %error, "暂存截图 OCR 许可声明失败");
+    })?;
+    let licenses = root.join("licenses");
+    let metadata = fs::create_dir_all(&licenses)
+        .and_then(|()| fs::symlink_metadata(&licenses))
+        .map_err(|error| {
+            tracing::error!(event = "asset_notice_failed", stage = "directory", %error, "准备截图 OCR 许可证目录失败");
+            format!("准备许可证目录失败：{error}")
+        })?;
+    if jchtools_file_core::fsutil::is_link(&metadata) {
+        tracing::error!(
+            event = "asset_notice_failed",
+            stage = "directory_link",
+            "许可证目录指向其他位置"
+        );
+        return Err("不能在指向其他位置的许可证目录中发布声明".to_string());
+    }
+    // O-06：提交前最后一次检查取消，提交后不假报取消。
+    ensure_not_cancelled(cancel)?;
+    fs::rename(staged, root.join(NOTICE)).map_err(|error| {
+        tracing::error!(event = "asset_notice_failed", stage = "publish", %error, "发布截图 OCR 许可声明失败");
+        format!("发布许可证声明失败：{error}")
+    })?;
+    tracing::info!(event = "asset_notice_published", "已发布截图 OCR 许可声明");
+    Ok(())
 }
 
 /// 目标位置已持有校验通过的副本时跳过安装；否则先复核取消状态，再原子落位
