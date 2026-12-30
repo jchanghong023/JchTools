@@ -1,4 +1,4 @@
-# JchTools Python 静态检查（scripts/ 下项目自己维护的脚本）
+# JchTools Python 静态检查（scripts/ 和 e2e/ 下项目自己维护的工具）
 # 固定基线：Ruff select ALL + 固定例外集；BasedPyright all 模式零容忍。
 # 例外集是本质量基线的固定组成，不得为让检查通过而扩大；每条附理由。
 
@@ -35,5 +35,5 @@ ignore = [
 [tool.basedpyright]
 typeCheckingMode = "all"
 failOnWarnings = true
-include = ["scripts"]
+include = ["scripts", "e2e"]
 

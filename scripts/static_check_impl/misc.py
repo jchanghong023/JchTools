@@ -58,10 +58,14 @@ def scope_and_delivery() -> str:
             raise AssertionError(str(path))
     for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
         source = "\n".join(line for line in read_text(workflow).splitlines() if not line.lstrip().startswith("#"))
-        if re.search(r"\bscripts[/\\](?:ut|static_check)\.py\b|\bcargo\s+test\b", source):
-            detail = f"{workflow.relative_to(ROOT)} 不得将 UT 或静态检查接入交付流水线"
+        if re.search(
+            r"\bscripts[/\\](?:ut|static_check)\.py\b|\bcargo\s+test\b|\be2e\.py\b|\bscripts\.e2e\b|\bpy\.?test\b",
+            source,
+            re.IGNORECASE,
+        ):
+            detail = f"{workflow.relative_to(ROOT)} 不得将 UT、E2E、pytest 或静态检查接入交付流水线"
             raise AssertionError(detail)
-    return "产品源码没有 todo!/unimplemented!；交付流水线未调用 UT 或静态入口。"
+    return "产品源码没有 todo!/unimplemented!；交付流水线未调用 UT、E2E、pytest 或静态入口。"
 
 
 _REQUIREMENT_DOCS = [

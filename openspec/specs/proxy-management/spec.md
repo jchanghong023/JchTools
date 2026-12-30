@@ -112,7 +112,11 @@ Git 区域 MUST 显示 HTTP 和 HTTPS 共用的全局 `http.proxy` 及来源，�
 
 ### Requirement: PM-06 可选仓库只读诊断
 
-页面 MAY 提供可选仓库路径输入，填写后 MUST 以该仓库范围显示 Git 生效代理值与来源，并显示默认远程的地址协议；远程为 SSH 时 MUST 提示代理配置对 SSH 不生效；本地配置覆盖全局时 MUST 标明来自本地。该能力 MUST 只读，不修改仓库本地配置。
+页面 MAY 提供可选仓库路径输入，
+<!-- verify: repository-proxy-source; by: e2e -->
+填写后 MUST 以该仓库范围显示 Git 生效代理值与来源，并显示默认远程的地址协议；远程为 SSH 时 MUST 提示代理配置对 SSH 不生效；本地配置覆盖全局时 MUST 标明来自本地。
+<!-- verify: repository-files-preserved; by: e2e -->
+该能力 MUST 只读，不修改仓库本地配置。
 
 #### Scenario: PM-06 本地配置覆盖全局
 - **WHEN** 所填仓库的本地配置设了代理且盖住全局值
@@ -120,6 +124,7 @@ Git 区域 MUST 显示 HTTP 和 HTTPS 共用的全局 `http.proxy` 及来源，�
 
 #### Scenario: PM-06 SSH 远程提示
 - **WHEN** 所填仓库远程是 SSH 地址
+<!-- verify: ssh-proxy-diagnosis; by: e2e -->
 - **THEN** 明确提示代理配置对 SSH 不生效，http/https 代理状态不作为该远程连通结论
 
 ### Requirement: PM-07 双路径联网延迟测试
@@ -132,6 +137,7 @@ Git 区域 MUST 显示 HTTP 和 HTTPS 共用的全局 `http.proxy` 及来源，�
 
 #### Scenario: PM-07 两条路径对照
 - **WHEN** 用户点击开始测试
+<!-- verify: dual-path-latency; by: special -->
 - **THEN** 三个站点各显示系统代理路径与命令行路径的结果，能看出仅一条路径失败的情况
 
 #### Scenario: PM-07 Google 失败不定性

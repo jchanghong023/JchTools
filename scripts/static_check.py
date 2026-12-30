@@ -18,6 +18,7 @@ import re
 import shutil
 import sys
 import tempfile
+from itertools import chain
 from pathlib import Path
 
 try:
@@ -109,7 +110,7 @@ def _script_network_violations(unsafe_tls: re.Pattern[str]) -> list[str]:
         |['"]curl(?:\.exe)?['"]""",
         re.IGNORECASE | re.VERBOSE | re.MULTILINE,
     )
-    for path in (ROOT / "scripts").rglob("*"):
+    for path in chain((ROOT / "scripts").rglob("*"), (ROOT / "e2e").rglob("*")):
         if path.suffix not in {".ps1", ".py"} or path == Path(__file__).resolve():
             continue
         source = read_text(path)

@@ -214,7 +214,7 @@ python scripts/publish-github.py --release --resume --record "<记录路径>" --
 
 ### 单元测试
 
-开发验证只用离线隔离的 Rust 单元测试。在仓库根目录运行这一条命令：
+离线隔离的 Rust 单元测试（UT）在仓库根目录运行：
 
 ```powershell
 python scripts/ut.py
@@ -222,7 +222,24 @@ python scripts/ut.py
 
 每次运行全部 24 个包（含根 bin、统一后台、截图核心、`jchocr` 及其余工作区包）。独立测试程序按可用 CPU 数并行，最多同时运行 8 个；同一程序内的用例串行执行，避免环境变量和日志状态互相干扰。逐包报告产品可执行行覆盖率，并在 `uncovered.txt` 列出未覆盖行，供查漏补缺，不设最低比例。仅生成代码且无产品可执行行的包标为 `N/A`。测试失败、包清单不符或覆盖数据采集失败仍不通过。
 
-测试不访问网络、不启动外部程序或桌面窗口、不读真实注册表与账号，外部依赖一律以替身替代，日常可直接运行，无需另行授权。静态检查独立运行 `python scripts/static_check.py`，不与 UT 混跑。产品构建、打包与发布见上方各节。
+UT 不访问网络、不启动外部程序或桌面窗口、不读真实注册表与账号，外部依赖一律以替身替代，日常可直接运行，无需另行授权。静态检查独立运行 `python scripts/static_check.py`，不与 UT 混跑。产品构建、打包与发布见上方各节。
+
+### 端到端功能验收
+
+按[全局约束 P-24](openspec/specs/application-contract/spec.md#requirement-p-24-需求驱动的端到端功能验收)，只在开发机上按日常使用方式操作原版工具箱，不使用虚拟机或沙箱。Python 3.13 首次使用时运行 `python -m pip install pytest pywinauto pywin32 psutil`。这些依赖不随产品安装。
+
+```powershell
+python scripts/e2e.py        # 只看计划，不编译、不启动
+python scripts/e2e.py --run  # 增量编译当前工作区的主程序并在本机验收
+```
+
+常规验收使用本轮临时资料，实际执行递归解压、目录整理、MD 合并与拆分，用系统 Git 逐文件推送到本机临时上游、只读诊断仓库代理，并核对切换工具后的目录和跨机剪贴板草稿。不会发送草稿。结果写入 `.tmp/e2e-<唯一编号>/report.json`。外观和布局由人工检查。
+
+`python scripts/e2e.py --special` 只列专项。获准后在 `--run --special` 后用 `--condition` 指定一个流程：`proxy-management/dual-path-latency` 会由工具箱测试三个既定站点；`system-pressure-logging/live-csv` 会使用当前源码离线组装完整开发目录，启动、停止压力记录并核对实际 CSV。已有记录文件不会被覆盖。
+
+默认复用 Cargo 构建缓存，只启动本次构建确认的 `JchTools.exe`。编译失败或无法确认产物时停止，不回退到安装版或旧文件。报告分列编译和验收耗时。此方式与直接调试主界面一样，不组装随包后台和模型；要验收已备好的完整开发目录，加 `--payload DIR` 指定 `JchTools.exe` 所在目录，跳过编译。
+
+程序会像平时一样使用已有设置，可能刷新凭据、运行已启用的任务和检查更新。请保持窗口在前台；执行器不接管已打开的主窗口，结束时只关闭本轮主窗口，后台照常运行。常规验收不卸载、重装或清除应用数据，不替代单元测试和静态检查。
 
 ## 需求与工程入口
 

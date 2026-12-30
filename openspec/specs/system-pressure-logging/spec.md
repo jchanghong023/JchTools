@@ -27,6 +27,7 @@
 
 #### Scenario: SPL-02 主动停止
 - **WHEN** 用户点击停止记录，或确认从托盘退出整个应用，且后台确认采集已停止
+<!-- verify: stopped-records-preserved; by: special -->
 - **THEN** 状态显示已停止，不再追加或改写采集数据，已有 CSV 文件保留
 
 ### Requirement: SPL-03
@@ -35,10 +36,13 @@
 
 #### Scenario: SPL-03 采集与磁盘口径
 - **WHEN** 后台正在运行且完成一个采样周期
-- **THEN** 输出带时间的 CPU、内存及每块物理磁盘的上述指标；磁盘指标反映 I/O 繁忙程度和吞吐，不用空间占用率替代；同盘多个分区只对应一个磁盘统计对象
+<!-- verify: sampled-load; by: special -->
+- **THEN** 输出带时间的 CPU、内存及每块物理磁盘的上述指标；
+- **AND** 磁盘指标反映 I/O 繁忙程度和吞吐，不用空间占用率替代；同盘多个分区只对应一个磁盘统计对象
 
 #### Scenario: SPL-03 指标不可用
 - **WHEN** 本次采样无法取得某项指标，包括尚无足够的间隔数据
+<!-- verify: initial-interval-unavailable; by: special -->
 - **THEN** 该指标明确标示不可用，仍可区分真实的零负载与采样缺失，不生成虚假负载值
 
 ### Requirement: SPL-04
@@ -55,7 +59,9 @@
 
 #### Scenario: SPL-04 不足 20 分钟
 - **WHEN** 本轮记录尚未达到 20 分钟且完成采样
-- **THEN** 每次采样后更新固定 CSV，可读取已有数据，不等待窗口满后才输出，不生成其他历史数据文件
+<!-- verify: live-csv; by: special -->
+- **THEN** 每次采样后更新固定 CSV，可读取已有数据，不等待窗口满后才输出，
+- **AND** 不生成其他历史数据文件
 
 #### Scenario: SPL-04 循环保留
 - **WHEN** 持续记录超过 20 分钟并更新文件

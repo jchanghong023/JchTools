@@ -28,7 +28,9 @@ JchTools MUST 遵守本条行为：输入验证：用户输入或选择一个本
 
 #### Scenario: G-02 完整行为与适用边界
 - **WHEN** 用户通过 Git 工具处理所选仓库的逐文件提交与推送，且涉及本条规定的条件
-- **THEN** 输入验证：用户输入或选择一个本地 Git 项目目录。开始之前至少验证：目录存在、是有效 Git repository、当前存在检出的 branch、当前 branch 已配置 upstream；任一不满足时明确报错并禁止开始。使用当前 branch 与其已配置的 upstream，不自动切换 branch，不自动修改 remote 配置。
+- **THEN** 输入验证：用户输入或选择一个本地 Git 项目目录。开始之前至少验证：目录存在、是有效 Git repository、当前存在检出的 branch、当前 branch 已配置 upstream；任一不满足时明确报错并禁止开始。
+<!-- verify: current-upstream; by: e2e -->
+- **AND** 使用当前 branch 与其已配置的 upstream，不自动切换 branch，不自动修改 remote 配置。
 
 ### Requirement: G-03
 
@@ -44,10 +46,15 @@ JchTools MUST 遵守本条行为：变更类型：处理新增、修改、删除
 
 #### Scenario: G-04 完整行为与适用边界
 - **WHEN** 用户通过 Git 工具处理所选仓库的逐文件提交与推送，且涉及本条规定的条件
-- **THEN** 变更类型：处理新增、修改、删除、重命名四类变更；Git 已识别的 rename 作为一个逻辑变更处理（一次 commit + 一次 push，不拆成删除与新增两次）。每个逻辑文件变更单独 commit + push。
+- **THEN** 变更类型：处理新增、修改、删除、重命名四类变更；
+<!-- verify: rename-published-once; by: e2e -->
+- **AND** Git 已识别的 rename 作为一个逻辑变更处理（一次 commit + 一次 push，不拆成删除与新增两次）。
+<!-- verify: publish-per-file; by: e2e -->
+- **AND** 每个逻辑文件变更单独 commit + push。
 
 #### Scenario: G-04 仅登记文件名的新增文件
 - **WHEN** 用户用 `git add -N` 仅登记了新增文件名，工作区中已有文件内容
+<!-- verify: publish-intent-content; by: e2e -->
 - **THEN** 工具 SHALL 按普通新增文件自动暂存完整内容，单独提交并推送，不把文件名登记当成已暂存完整内容。
 
 ### Requirement: G-05
@@ -72,6 +79,7 @@ JchTools MUST 遵守本条行为：Commit Message 格式：每个文件的提交
 
 #### Scenario: G-07 完整行为与适用边界
 - **WHEN** 用户通过 Git 工具处理所选仓库的逐文件提交与推送，且涉及本条规定的条件
+<!-- verify: relative-commit-messages; by: e2e -->
 - **THEN** Commit Message 格式：每个文件的提交信息固定为 `update: <相对路径>`，其中路径必须是相对于 Git 仓库根目录的路径（分隔符统一 `/`），全部提交统一采用这一格式；rename 的提交信息使用新路径。
 
 ### Requirement: G-08
@@ -152,7 +160,9 @@ JchTools MUST 遵守本条行为：进度：界面至少显示「已完成 / 总
 
 #### Scenario: G-16 完整行为与适用边界
 - **WHEN** 用户通过 Git 工具处理所选仓库的逐文件提交与推送，且涉及本条规定的条件
-- **THEN** 进度：界面至少显示「已完成 / 总数」（如 `38 / 120`）；每完成一个文件的 commit + push 后更新一次完成数；失败并正在 retry 的当前文件不得算入已完成数量。
+<!-- verify: published-progress; by: e2e -->
+- **THEN** 进度：界面至少显示「已完成 / 总数」（如 `38 / 120`）；
+- **AND** 每完成一个文件的 commit + push 后更新一次完成数；失败并正在 retry 的当前文件不得算入已完成数量。
 
 ### Requirement: G-17
 
