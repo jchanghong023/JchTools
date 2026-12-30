@@ -63,7 +63,7 @@ component MessageBar inherits Panel {
                 selection-foreground-color: Design.selected-ink;
             }
         }
-        AppButton { text: "关闭"; small: true; enabled: root.enabled; clicked => { root.dismissed(); } }
+        AppButton { text: "关闭"; accessible-label: "关闭提示"; small: true; enabled: root.enabled; clicked => { root.dismissed(); } }
     }
 }
 

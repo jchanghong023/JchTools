@@ -777,6 +777,7 @@ export component DirectoryPicker inherits Surface {
         Ico { width: 20px; height: 20px; tint: Design.text-muted; }
         Label { width: 64px; text: root.title; emphasized: true; }
         path-field := Field {
+            accessible-label: root.title;
             placeholder-text: root.hint; enabled: root.enabled; horizontal-stretch: 1;
             edited(_) => { root.edited(); }
         }
