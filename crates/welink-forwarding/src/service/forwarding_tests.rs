@@ -57,6 +57,7 @@ struct Fixture<'a> {
     receipt: ReceiptFixture,
     begin: Instant,
     elapsed: Cell<Duration>,
+    last_tick: Cell<(Duration, Instant)>,
     paused: Cell<bool>,
     waits: Cell<usize>,
     disconnected: Cell<bool>,
@@ -81,6 +82,7 @@ impl<'a> Fixture<'a> {
             },
             begin: Instant::now(),
             elapsed: Cell::new(Duration::ZERO),
+            last_tick: Cell::new((Duration::ZERO, Instant::now())),
             paused: Cell::new(false),
             waits: Cell::new(0),
             disconnected: Cell::new(false),
@@ -155,10 +157,16 @@ impl<'a> Forwarding for Fixture<'a> {
     }
 
     fn wait(&self, run: &Run, _: Duration) {
-        assert!(
-            self.begin.elapsed() < Duration::from_secs(2),
-            "worker did not settle"
-        );
+        // 只检测同一模拟时刻的停滞，不把逐秒落盘的总耗时当成上传卡死。
+        let (tick, since) = self.last_tick.get();
+        if tick == self.elapsed.get() {
+            assert!(
+                since.elapsed() < Duration::from_secs(2),
+                "worker did not settle"
+            );
+        } else {
+            self.last_tick.set((self.elapsed.get(), Instant::now()));
+        }
         let status = run.snapshot_at(self.now());
         if status.phase == Phase::Stopping {
             return;
