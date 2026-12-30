@@ -34,6 +34,7 @@ from scripts.release_cnb import (
     release_file,
 )
 from scripts.release_evidence import SummaryError, confirm_delivery
+from scripts.release_github import GitHub, GitHubLoginRequired
 from scripts.release_local import app_version, child_environment, executable, invoke_package, publish_lock
 from scripts.release_record import (
     CNB_LOCAL_ORIGIN,
@@ -108,13 +109,29 @@ def assets_cached() -> bool:
         return False
 
 
-def build(work: Path, group: str | None, *, debug: bool) -> Path:
+def dependency_metadata(journal: Journal) -> bytes | None:
+    # CNB 只查询构建依赖，不检查 GitHub 产品仓库、发布权限或前序。
+    if shutil.which("gh") is None:
+        journal.event("构建依赖", "未安装 gh，使用原有 HTTPS 查询")
+        return None
+    gh = GitHub(journal)
+    try:
+        return gh.dependency_metadata()
+    except GitHubLoginRequired:
+        metadata = gh.dependency_metadata_with_git_login()
+        if metadata is None:
+            journal.event("构建依赖", "gh 无可用授权，使用原有 HTTPS 查询")
+        return metadata
+
+
+def build(work: Path, group: str | None, journal: Journal, *, debug: bool) -> Path:
     options = ["-Debug"] if debug else ["-ExpectedVersion", app_version()]
-    if debug and assets_cached():
+    offline = debug and assets_cached()
+    if offline:
         options.append("-Offline")
     if group is not None:
         options.extend(("-VerifyCnbGroup", group))
-    invoke_package(work, options, debug=debug)
+    invoke_package(work, options, debug=debug, gh_metadata=None if offline else dependency_metadata(journal))
     files = list(work.glob(f"{INSTALLER_PREFIX}*.exe"))
     require(len(files) == 1 and files[0].stat().st_size > 0, "本次未生成唯一有效的安装包，已停止上传。")
     return files[0]
@@ -188,7 +205,8 @@ def build_official(
     sender = build_sender(work, commit, journal) if include_linux else None
     if sender is None:
         journal.event("CentOS 7 构建", "NOT RUN", reason="未指定 --include-linux")
-    invoke_package(staging, ["-CnbOfficial", "-ExpectedVersion", version, "-CnbPreviousIndex", before])
+    invoke_package(staging, ["-CnbOfficial", "-ExpectedVersion", version, "-CnbPreviousIndex", before],
+                   gh_metadata=dependency_metadata(journal))
     path = staging / RECORD_NAME
     data = mapping(parse_json(path.read_text(encoding="utf-8-sig")))
     suffix = text(data.get("suffix"))
@@ -210,7 +228,7 @@ def build_official(
 def prepare_verification(group: str) -> None:
     work = ROOT / ".tmp" / f"cnb-verification-{uuid.uuid4().hex}"
     work.mkdir(parents=True)
-    installer = build(work, group, debug=False)
+    installer = build(work, group, Journal(work / "delivery.jsonl"), debug=False)
     actual = digest(installer)
     suffix = installer.stem.removeprefix(INSTALLER_PREFIX)
     record = {
@@ -267,8 +285,8 @@ def snapshot_metadata(repo: Maven, work: Path, artifact: str, extension: str, up
     return metadata
 
 
-def publish_debug(repo: Maven, work: Path) -> None:
-    installer = build(work, repo.verify_group, debug=True)
+def publish_debug(repo: Maven, work: Path, journal: Journal) -> None:
+    installer = build(work, repo.verify_group, journal, debug=True)
     expected = digest(installer)
     dist = ROOT / "dist" if repo.verify_group is None else ROOT / "dist" / repo.verify_group
     dist.mkdir(parents=True, exist_ok=True)
@@ -511,7 +529,7 @@ def main() -> None:
         else:
             repo = Maven(args.verify_group, credentials(), journal)
             with publish_lock(f"cnb-{repo.group}"):
-                publish_debug(repo, scratch)
+                publish_debug(repo, scratch, journal)
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
         journal.event("发布尝试", "未完成；已写入状态以远端回读为准", error=str(error))
         raise

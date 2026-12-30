@@ -45,9 +45,11 @@ def child_environment(*, keep: frozenset[str] = NO_SECRETS) -> dict[str, str]:
 
 def invoke_package(destination: Path, options: list[str], *, debug: bool = False,
                    gh_metadata: bytes | None = None) -> None:
-    # CNB 打包可用独立的依赖查询授权；GitHub 正式打包不可继承发布凭据。
-    github = any(option.casefold() == "-githubofficial" for option in options)
-    environment = child_environment(keep=NO_SECRETS if github else DEPENDENCY_AUTH)
+    # 只有未通过 gh 选版的在线 CNB 构建才需要在 PowerShell 中查询依赖。
+    use_https = gh_metadata is None and "-Offline" not in options and "-GithubOfficial" not in options
+    environment = child_environment(keep=DEPENDENCY_AUTH if use_https else NO_SECRETS)
+    if gh_metadata is not None:
+        options = [*options, "-GhMetadata"]
     for key in ("JCHTOOLS_CNB_VERIFY_GROUP", "GITHUB_OUTPUT"):
         _ = environment.pop(key, None)
     if debug:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 import time
@@ -32,7 +31,6 @@ from scripts.release_record import (
     RELEASE_ID,
     REPOSITORY,
     ROOT,
-    XBERG_SOURCE,
     Journal,
     load_record,
     mapping,
@@ -128,13 +126,7 @@ def build(gh: GitHub, work: Path, pending: Path, prior: dict[str, object] | None
     gh.check_repository(commit)
     check_pending(gh, prior, version, supersede)
     previous = before_publish(gh, version, supersede)
-    # 用已认证的 gh 在线选版，只将本轮 API 响应交给打包进程。
-    pin = (ROOT / "scripts/7zip.version").read_text(encoding="ascii").strip()
-    require(re.fullmatch(r"[0-9]{2}\.[0-9]{2}", pin) is not None, "7-Zip 版本无效。")
-    releases = {
-        "sevenZip": gh.api(f"repos/ip7z/7zip/releases/tags/{pin}"),
-        "xberg": gh.api(XBERG_SOURCE.removeprefix("https://api.github.com/")),
-    }
+    metadata = gh.dependency_metadata()
     identity = uuid.uuid4().hex
     original = work / "original"
     entry: dict[str, object] = {"github_release_id": identity, "version": version, "original": str(original),
@@ -147,7 +139,7 @@ def build(gh: GitHub, work: Path, pending: Path, prior: dict[str, object] | None
     save_pending(pending, entry)
     started = time.monotonic()
     try:
-        invoke_package(original, options, gh_metadata=json.dumps(releases).encode("ascii"))
+        invoke_package(original, options, gh_metadata=metadata)
     except (OSError, subprocess.CalledProcessError):
         # 明确失败且没有生成原件才释放预留；进程意外中断不走此分支。
         if not original.exists():

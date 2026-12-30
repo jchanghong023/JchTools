@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [switch]$Offline,
+    [switch]$GhMetadata,
     [switch]$GithubOfficial,
     [ValidatePattern('(?-i:\A[0-9a-f]{32}\z)')][string]$GithubReleaseId,
     [ValidatePattern('(?-i:\A[0-9a-f]{64}\z)')][string]$GithubPrevious,
@@ -161,8 +162,8 @@ try {
         $releaseId = if ($GithubOfficial) {$GithubReleaseId} else {[guid]::NewGuid().ToString('N')}
     }
     $ghReleases = $null
-    if ($GithubOfficial) {
-        if (-not [Console]::IsInputRedirected) {throw 'GitHub 正式构建必须由发布入口通过 gh 在线查询依赖。'}
+    if ($GithubOfficial -or $GhMetadata) {
+        if ($Offline -or -not [Console]::IsInputRedirected) {throw '通过 gh 查询的构建依赖必须从在线发布入口传入。'}
         $ghReleases = [Console]::In.ReadToEnd() | ConvertFrom-Json
         if (-not $ghReleases.sevenZip -or -not $ghReleases.xberg) {throw '缺少 gh 查询的 7-Zip 或 Xberg 发布信息。'}
     }

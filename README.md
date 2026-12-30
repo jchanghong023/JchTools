@@ -171,7 +171,9 @@ Git 工具及跨机剪贴板优先保留 Git 和环境的显式配置，缺省�
 
 ### CNB 安装包发布
 
-真实发布或隔离联调须单独授权。由一名发布者串行操作同一渠道；当前结果未决时不并行推进下一版。CNB 正式发布由 Windows 发布机独立完成，不等待 GitHub、`gh`、GitHub 同版安装包或两端一致。应用更新以 CNB 正式索引为准，从不切换到 GitHub。
+真实发布或隔离联调须单独授权。由一名发布者串行操作同一渠道；当前结果未决时不并行推进下一版。CNB 正式发布由 Windows 发布机独立完成，不等待 GitHub 产品发布或两端一致。应用更新以 CNB 正式索引为准，从不切换到 GitHub。
+
+CNB 联网打包优先用 `gh api` 查询 7-Zip 和 Xberg 正式版本。若 `gh` 默认登录不可用且未指定 `GH_TOKEN` 或 `GITHUB_TOKEN`，仅为这两项查询临时使用本仓库已有的 Git 登录，不弹出登录窗口、不修改账号配置。未安装 `gh` 或没有可用登录时，保留原有 HTTPS 查询方式。离线调试打包和使用原件续办不查询 GitHub。
 
 在已登录 CNB 的 Windows 发布机上执行 `python scripts/publish-cnb.py --release`，默认只构建并发布 Windows 安装包，不启动 WSL。需先通过 `cnb login` 或 `CNB_TOKEN` 授权，凭证不写入脚本、命令行或日志。脚本先取得本机发布锁，核对匿名索引前序和所选产物的目标版本坐标，再在线确认当时最新的正式 Xberg、构建一次 Windows Release 安装包。只有这次新正式发布明确加 `--include-linux` 时，才用 WSL 编译并发布同版的 CentOS 7.9 x86_64 `jchsend`；此时默认 WSL 发行版须能运行 `tools/jchsend/build.sh`，具备 C 编译器、链接器、`readelf` 和 X11 构建所需的库。Xberg、7-Zip 等构建依赖仍按原批准的 GitHub 来源获取和校验，不需要 `gh`，也不表示要发布 GitHub 产品。拒绝预发布号、已占用版本和版本回退；任何构建失败都不会上传旧包。
 

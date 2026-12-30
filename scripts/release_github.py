@@ -16,8 +16,10 @@ from scripts.release_local import child_environment, executable
 from scripts.release_record import (
     RELEASE_ID,
     REPOSITORY,
+    ROOT,
     SUFFIX,
     VERSION_PATTERN,
+    XBERG_SOURCE,
     mapping,
     number,
     parse_json,
@@ -83,6 +85,10 @@ def timed(journal: Journal, stage: str) -> Generator[None]:
         journal.event(stage, "耗时", seconds=round(time.monotonic() - start, 3))
 
 
+class GitHubLoginRequired(RuntimeError):
+    """gh 未登录或登录已失效，不等同于 GitHub 服务或校验失败。"""
+
+
 class GitHub:
     def __init__(self, journal: Journal) -> None:
         self.gh: str = executable("gh")
@@ -115,10 +121,53 @@ class GitHub:
         status = re.match(rb"HTTP/\S+ ([0-9]{3})", split[0])
         self.journal.event("GitHub API", "返回", endpoint=endpoint, exit_code=result.returncode,
                            http=status[1].decode() if status else "未知")
+        if result.returncode == 4 or (status and status[1] == b"401"):
+            raise GitHubLoginRequired("gh 未登录或授权已失效，请检查 gh auth status。")
         if optional and status and status[1] == b"404":
             return None
         require(result.returncode == 0 and len(split) == HTTP_RESPONSE_PARTS, f"GitHub 无法读取 {endpoint}。")
         return mapping(parse_json(split[1]))
+
+    def dependency_metadata_with_git_login(self) -> bytes | None:
+        """仅为读取公开依赖临时使用本仓库的 Git 登录，不切换发布账号。"""
+        if any(self._base_env.get(key) for key in GITHUB_AUTH):
+            # 显式配置的账号失效时不擅自换用另一身份。
+            return None
+        env = child_environment()
+        env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_ASKPASS="")
+        try:
+            result = subprocess.run(
+                [executable("git"), "credential", "fill"], cwd=ROOT, env=env,
+                input=f"url=https://github.com/{REPOSITORY}.git\n\n".encode("ascii"),
+                capture_output=True, check=False, timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            self.journal.event("构建依赖", "读取 Git 登录超时")
+            return None
+        if result.returncode:
+            self.journal.event("构建依赖", "未取得本仓库 Git 登录", exit_code=result.returncode)
+            return None
+        password = next((line[9:] for line in result.stdout.splitlines() if line.startswith(b"password=")), b"")
+        if not password or not password.isascii():
+            return None
+        self.journal.event("构建依赖", "使用本仓库 Git 登录通过 gh 查询公开版本")
+        self._base_env["GH_TOKEN"] = password.decode("ascii")
+        try:
+            return self.dependency_metadata()
+        except GitHubLoginRequired:
+            return None
+        finally:
+            del self._base_env["GH_TOKEN"]
+
+    def dependency_metadata(self) -> bytes:
+        """只将本次在线查询的两个正式发布响应交给组装器，不传递 gh 凭据。"""
+        pin = (ROOT / "scripts/7zip.version").read_text(encoding="ascii").strip()
+        require(re.fullmatch(r"[0-9]{2}\.[0-9]{2}", pin) is not None, "7-Zip 版本无效。")
+        releases = {
+            "sevenZip": self.api(f"repos/ip7z/7zip/releases/tags/{pin}"),
+            "xberg": self.api(XBERG_SOURCE.removeprefix("https://api.github.com/")),
+        }
+        return json.dumps(releases).encode("ascii")
 
     def pages(self, endpoint: str, *, timeout: int | None = None) -> list[object]:
         result = self.run("api", "--paginate", "--slurp", endpoint, "-H", "Cache-Control: no-cache", timeout=timeout)
