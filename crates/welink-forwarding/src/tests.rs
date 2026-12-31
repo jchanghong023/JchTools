@@ -51,6 +51,15 @@ fn state_request_routes_actions_and_rejects_non_status_responses() {
         assert_eq!(status.pending, 4);
         assert_eq!(status.error.as_deref(), Some("未确认"));
     }
+    let legacy = request_with(Action::Status, |_| Ok(
+        r#"{"phase":"Retrying","pending":1,"error":"等待 WeLink 恢复","recovering_secs":60}"#.into()
+    )).unwrap();
+    assert!(legacy.reminder().unwrap().contains("登录 WeLink"));
+    let typed = request_with(Action::Status, |_| Ok(
+        r#"{"phase":"Retrying","pending":1,"cause":"Upload","error":"DB Key 只是诊断关键词","recovering_secs":60}"#.into()
+    )).unwrap();
+    assert!(typed.reminder().unwrap().contains("GreeneTrans"));
+    assert!(!typed.reminder().unwrap().contains("DB Key"));
     assert_eq!(
         request_with(Action::Status, |_| Ok(
             r#"{"phase":"other","pending":0}"#.into()

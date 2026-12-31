@@ -34,6 +34,7 @@ use crate::{
 };
 
 pub(super) use crate::greene_trans::Transfer;
+use crate::{Cause, Failure};
 
 pub(super) const ATTACHMENT_LIMIT: u64 = 128 * 1024 * 1024;
 const ARCHIVE_LIMIT: u64 = 256 * 1024 * 1024;
@@ -294,7 +295,7 @@ fn local_time(timestamp: i64) -> Result<DateTime<Local>, String> {
         .ok_or_else(|| "WeLink 消息时间无效，无法创建待发包".to_string())
 }
 
-pub(super) fn pack(account: &Path, messages: &[Message], output: &Path) -> Result<(), String> {
+pub(super) fn pack(account: &Path, messages: &[Message], output: &Path) -> Result<(), Failure> {
     pack_with_limit(account, messages, output, ARCHIVE_LIMIT)
 }
 
@@ -383,11 +384,11 @@ fn pack_with_limit(
     messages: &[Message],
     output: &Path,
     archive_limit: u64,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     use std::fmt::Write as _;
 
-    let first = messages.first().ok_or("没有可打包的 WeLink 消息")?;
-    let time = local_time(first.time)?;
+    let first = messages.first().ok_or_else(|| Cause::Other.failure("没有可打包的 WeLink 消息"))?;
+    let time = local_time(first.time).map_err(Failure::storage)?;
     let suffix = if let Some(last) = messages.last().filter(|_| messages.len() > 1) {
         format!("-{}", last.id)
     } else {
@@ -411,7 +412,7 @@ fn pack_with_limit(
         files,
     } in messages
     {
-        let stamp = local_time(*time)?.format("%Y-%m-%d %H:%M:%S").to_string();
+        let stamp = local_time(*time).map_err(Failure::storage)?.format("%Y-%m-%d %H:%M:%S").to_string();
         let Some(info) = attachment(files) else {
             let _ = write!(transcript, "[{stamp}]");
             if !text.is_empty() {
@@ -494,19 +495,19 @@ fn pack_with_limit(
 
     let transcript_overhead = ZIP_END_BYTES + zip_entry_overhead(&transcript_path);
     let mut transcript_size = transcript.len() as u64;
-    let parent = output.parent().ok_or(PACK_ERROR)?;
-    let mut transcript_scratch = tempfile::tempfile_in(parent).map_err(|_| PACK_ERROR)?;
+    let parent = output.parent().ok_or_else(|| Failure::storage(PACK_ERROR))?;
+    let mut transcript_scratch = tempfile::tempfile_in(parent).map_err(|_| Failure::storage(PACK_ERROR))?;
     let mut references = Vec::new();
     if transcript_overhead + transcript_size > archive_limit {
         let (size, _) = prepare_member(&mut transcript_scratch, &transcript_path, transcript_size, |zip| {
             write_transcript(zip, &transcript, &references)
-        })?;
+        }).map_err(Failure::storage)?;
         if transcript_overhead + size > archive_limit {
-            return Err(ARCHIVE_LIMIT_ERROR.into());
+            return Err(Cause::Oversize.failure(ARCHIVE_LIMIT_ERROR));
         }
     }
-    let mut zip = ZipWriter::new(File::create(output).map_err(|_| PACK_ERROR)?);
-    let mut scratch = tempfile::tempfile_in(parent).map_err(|_| PACK_ERROR)?;
+    let mut zip = ZipWriter::new(File::create(output).map_err(|_| Failure::storage(PACK_ERROR))?);
+    let mut scratch = tempfile::tempfile_in(parent).map_err(|_| Failure::storage(PACK_ERROR))?;
     let mut attachments_size = 0;
     for PlannedAttachment {
         skipped,
@@ -522,7 +523,7 @@ fn pack_with_limit(
         }
         let (size, prepared) = prepare_member(&mut scratch, &member, payload, |zip| {
             copy_pack_data(&mut file, zip, payload)
-        })?;
+        }).map_err(Failure::storage)?;
         let occupied = entries_overhead + size;
         if occupied > archive_limit {
             continue;
@@ -534,14 +535,15 @@ fn pack_with_limit(
                 &transcript_path,
                 next_transcript_size,
                 |zip| write_transcript(zip, &transcript, &references),
-            )?;
+            ).map_err(Failure::storage)?;
             if occupied + compressed > archive_limit {
                 references.pop();
                 continue;
             }
         }
         if let Some((_, member)) = references.last() {
-            commit_member(&mut zip, member, prepared, |zip| copy_pack_data(&mut file, zip, payload))?;
+            commit_member(&mut zip, member, prepared, |zip| copy_pack_data(&mut file, zip, payload))
+                .map_err(Failure::storage)?;
         }
         transcript_size = next_transcript_size;
         attachments_size = occupied - transcript_overhead;
@@ -550,11 +552,12 @@ fn pack_with_limit(
         }
     }
     let write = |zip: &mut dyn Write| write_transcript(zip, &transcript, &references);
-    let (_, prepared) = prepare_member(&mut transcript_scratch, &transcript_path, transcript_size, write)?;
-    commit_member(&mut zip, &transcript_path, prepared, write)?;
-    let file = zip.finish().map_err(|_| PACK_ERROR)?;
-    if file.metadata().map_err(|_| PACK_ERROR)?.len() > archive_limit {
-        return Err(ARCHIVE_LIMIT_ERROR.to_string());
+    let (_, prepared) = prepare_member(&mut transcript_scratch, &transcript_path, transcript_size, write)
+        .map_err(Failure::storage)?;
+    commit_member(&mut zip, &transcript_path, prepared, write).map_err(Failure::storage)?;
+    let file = zip.finish().map_err(|_| Failure::storage(PACK_ERROR))?;
+    if file.metadata().map_err(|_| Failure::storage(PACK_ERROR))?.len() > archive_limit {
+        return Err(Cause::Oversize.failure(ARCHIVE_LIMIT_ERROR));
     }
     Ok(())
 }

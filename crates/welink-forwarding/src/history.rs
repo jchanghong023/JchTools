@@ -1,4 +1,4 @@
-use crate::Message;
+use crate::{Cause, Failure, Message};
 use std::{fmt::Write as _, path::PathBuf};
 
 const NO_GROUP: &str = "当前账号找不到 redomp 群聊记录，请检查 WeLink 登录账号";
@@ -19,7 +19,7 @@ pub(super) trait ReadRows {
 }
 
 impl History {
-    pub(super) fn open(key: &str) -> Result<Self, String> {
+    pub(super) fn open(key: &str) -> Result<Self, Failure> {
         native::open(key)
     }
 }
@@ -29,13 +29,13 @@ pub(super) fn client_pid() -> Result<Option<u32>, String> {
 }
 
 impl<D: ReadRows> History<D> {
-    pub(super) fn select(db: D, account: PathBuf) -> Result<Self, String> {
+    pub(super) fn select(db: D, account: PathBuf) -> Result<Self, Failure> {
         // SQLite 将裸列取自唯一的 max() 所在行；空名称不代表改名。
         let groups = db.rows::<3>(
             "select_group",
             "SELECT GROUPID,GROUPNAME,max(RECORD_ID) FROM RecordTab \
              WHERE GROUPNAME <> '' GROUP BY GROUPID ORDER BY max(RECORD_ID) DESC",
-        )?;
+        ).map_err(Failure::history)?;
         let [group, group_name, _] = groups
             .into_iter()
             .find(|[id, name, _]| {
@@ -43,7 +43,7 @@ impl<D: ReadRows> History<D> {
                     && id.bytes().all(|byte| byte.is_ascii_digit())
                     && is_forwarding_group_name(name)
             })
-            .ok_or(NO_GROUP)?;
+            .ok_or_else(|| Cause::GroupUnavailable.failure(NO_GROUP))?;
         Ok(Self {
             account,
             group,
@@ -81,24 +81,24 @@ impl<D: ReadRows> History<D> {
             .collect()
     }
 
-    pub(super) fn messages(&self, ids: &[u64]) -> Result<Vec<Message>, String> {
+    pub(super) fn messages(&self, ids: &[u64]) -> Result<Vec<Message>, Failure> {
         let [first, rest @ ..] = ids else {
-            return Err(INVALID_IDS.into());
+            return Err(Cause::Incomplete.failure(INVALID_IDS));
         };
         if ids.contains(&0) {
-            return Err(INVALID_IDS.into());
+            return Err(Cause::Incomplete.failure(INVALID_IDS));
         }
         let mut sql = format!(
             "SELECT RECORD_ID,UTCSTAMP,SHOWTEXT,CONTENT,FILELIST FROM RecordTab WHERE GROUPID='{}' AND RECORD_ID IN ({first}",
             self.group,
         );
         for id in rest {
-            write!(sql, ",{id}").map_err(|_| INVALID_IDS)?;
+            write!(sql, ",{id}").map_err(|_| Cause::Incomplete.failure(INVALID_IDS))?;
         }
         sql.push_str(") ORDER BY RECORD_ID");
-        let rows = self.db.rows::<5>("project_pending_records", &sql)?;
+        let rows = self.db.rows::<5>("project_pending_records", &sql).map_err(Failure::history)?;
         if rows.len() != ids.len() {
-            return Err("待发记录缺失，已保留待发编号".into());
+            return Err(Cause::Incomplete.failure("待发记录缺失，已保留待发编号"));
         }
         rows.into_iter()
             .map(|[id, time, mut text, content, files]| {
@@ -106,7 +106,7 @@ impl<D: ReadRows> History<D> {
                 let time = if time.is_empty() {
                     0
                 } else {
-                    time.parse().map_err(|_| QUERY_FAILED)?
+                    time.parse().map_err(|_| Failure::history(QUERY_FAILED))?
                 };
                 if text.is_empty() {
                     if let Some((_, cdata)) = content.split_once("<![CDATA[") {
@@ -116,7 +116,7 @@ impl<D: ReadRows> History<D> {
                     }
                 }
                 Ok(Message {
-                    id: record_id(&id)?,
+                    id: record_id(&id).map_err(Failure::history)?,
                     time,
                     text,
                     files,
@@ -155,8 +155,8 @@ mod native {
         }
     }
 
-    pub(super) fn open(_: &str) -> Result<History, String> {
-        Err(UNSUPPORTED.into())
+    pub(super) fn open(_: &str) -> Result<History, crate::Failure> {
+        Err(crate::Cause::Platform.failure(UNSUPPORTED))
     }
 
     pub(super) fn client_pid() -> Result<Option<u32>, String> {
@@ -166,7 +166,7 @@ mod native {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native {
-    use super::{History, ReadRows, QUERY_FAILED};
+    use super::{Cause, Failure, History, ReadRows, QUERY_FAILED};
     use jchtools_foundation::logging::elapsed_ms;
     use std::{
         ffi::{c_char, c_int, c_void, CStr, CString, OsString},
@@ -272,7 +272,7 @@ mod native {
         }
     }
 
-    pub(super) fn open(key: &str) -> Result<History, String> {
+    pub(super) fn open(key: &str) -> Result<History, Failure> {
         open_with(key, history_root, driver_path, Database::open)
     }
 
@@ -280,22 +280,23 @@ mod native {
         key: &str,
         history_root: impl FnOnce() -> Option<PathBuf>,
         driver_path: impl FnOnce() -> Option<PathBuf>,
-        connect: impl FnOnce(&Path, &Path, &str) -> Result<D, String>,
-    ) -> Result<History<D>, String> {
+        connect: impl FnOnce(&Path, &Path, &str) -> Result<D, Failure>,
+    ) -> Result<History<D>, Failure> {
         interaction("open_history", || {
             if key.trim().is_empty() {
-                return Err("未配置 WeLink DB Key，请前往设置".into());
+                return Err(Cause::Key.failure("未配置 WeLink DB Key，请前往设置"));
             }
-            let root = history_root().ok_or(NO_HISTORY)?;
+            let root = history_root().ok_or_else(|| Failure::history(NO_HISTORY))?;
             let files = child_files(&root, "history.db");
             let file = match files.as_slice() {
-                [] => return Err(NO_HISTORY.into()),
+                [] => return Err(Failure::history(NO_HISTORY)),
                 [(file, _)] => file,
-                _ => return Err(AMBIGUOUS_ACCOUNT.into()),
+                _ => return Err(Cause::MultipleAccounts.failure(AMBIGUOUS_ACCOUNT)),
             };
-            let account = file.parent().ok_or(NO_HISTORY)?.to_path_buf();
-            let dll =
-                driver_path().ok_or("未找到已安装的 WeLink 数据库组件，请检查 WeLink 安装")?;
+            let account = file.parent().ok_or_else(|| Failure::history(NO_HISTORY))?.to_path_buf();
+            let dll = driver_path().ok_or_else(|| {
+                Cause::ClientInstall.failure("未找到已安装的 WeLink 数据库组件，请检查 WeLink 安装")
+            })?;
             History::select(connect(file, &dll, key)?, account)
         })
     }
@@ -428,21 +429,22 @@ mod native {
     }
 
     impl Database {
-        pub(super) fn open(file: &Path, dll: &Path, key: &str) -> Result<Self, String> {
-            let file = CString::new(file.to_str().ok_or(NO_HISTORY)?).map_err(|_| NO_HISTORY)?;
+        pub(super) fn open(file: &Path, dll: &Path, key: &str) -> Result<Self, Failure> {
+            let file = CString::new(file.to_str().ok_or_else(|| Failure::history(NO_HISTORY))?)
+                .map_err(|_| Failure::history(NO_HISTORY))?;
             Self::open_path(&file, dll, key)
         }
 
-        fn open_path(file: &CStr, dll: &Path, key: &str) -> Result<Self, String> {
+        fn open_path(file: &CStr, dll: &Path, key: &str) -> Result<Self, Failure> {
             let dll: Vec<_> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
-            let key_len = c_int::try_from(key.len()).map_err(|_| "WeLink DB Key 长度无效")?;
+            let key_len = c_int::try_from(key.len()).map_err(|_| Cause::Key.failure("WeLink DB Key 长度无效"))?;
             // SAFETY: DLL 路径已验证；依赖只从 DLL 目录和 System32 加载。
             let search = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
             let lib = unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), search) };
             if lib.is_null() {
                 // SAFETY: 读取紧接失败的 Win32 调用的线程错误码。
                 native_failure("LoadLibraryExW", unsafe { GetLastError() });
-                return Err(SDK_FAILED.into());
+                return Err(Cause::ClientInstall.failure(SDK_FAILED));
             }
             let library = Library(lib);
             macro_rules! symbol {
@@ -452,7 +454,7 @@ mod native {
                     let Some(procedure) = procedure else {
                         // SAFETY: 读取紧接失败的 Win32 调用的线程错误码。
                         native_failure($name, unsafe { GetLastError() });
-                        return Err(SDK_FAILED.into());
+                        return Err(Cause::ClientInstall.failure(SDK_FAILED));
                     };
                     // SAFETY: 此导出对应指定的 SQLite C 函数签名；库在连接期间保持加载。
                     unsafe {
@@ -486,7 +488,7 @@ mod native {
                 exec,
             }: Sqlite,
             library: L,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, Failure> {
             let mut handle = null_mut();
             let flags = SQLITE_OPEN_READONLY;
             // SAFETY: 路径为 UTF-8 NUL 结尾；连接输出槽可写；只请求 SQLite 的只读访问。
@@ -499,20 +501,20 @@ mod native {
             });
             if code != 0 || db.is_none() {
                 native_failure("sqlite3_open_v2", code);
-                return Err("无法只读打开 WeLink 历史库，请检查客户端和目录权限".into());
+                return Err(Failure::history("无法只读打开 WeLink 历史库，请检查客户端和目录权限"));
             }
-            let db = db.ok_or("WeLink 数据库未返回可用的只读连接")?;
+            let db = db.ok_or_else(|| Failure::history("WeLink 数据库未返回可用的只读连接"))?;
             // SAFETY: key 的指针和长度只借给制造商 SDK；连接和借用在同步调用期间均有效。
             let code = unsafe { set_key(db.handle.as_ptr(), key.as_ptr().cast(), key_len) };
             if code != 0 {
                 native_failure("sqlite3_key", code);
-                return Err("无法应用 WeLink DB Key，请在设置中检查并重新保存密钥".into());
+                return Err(Cause::KeyRejected.failure("无法应用 WeLink DB Key，请在设置中检查并重新保存密钥"));
             }
             // SAFETY: 连接有效；超时使用 SQLite C ABI 规定的毫秒数。
             let code = unsafe { timeout(db.handle.as_ptr(), BUSY_TIMEOUT_MS) };
             if code != 0 {
                 native_failure("sqlite3_busy_timeout", code);
-                return Err(QUERY_FAILED.into());
+                return Err(Failure::history(QUERY_FAILED));
             }
             Ok(db)
         }
@@ -683,10 +685,10 @@ mod native {
         CLIENT_QUERY_FAILED.into()
     }
 
-    fn interaction<T>(
+    fn interaction<T, E: std::fmt::Display>(
         operation: &str,
-        call: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
+        call: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let request_id = HISTORY_REQUEST.fetch_add(1, Ordering::Relaxed);
         let span = tracing::info_span!("welink_history_call", request_id, operation);
         let _entered = span.enter();
@@ -706,7 +708,7 @@ mod native {
                 request_id,
                 operation,
                 elapsed_ms,
-                reason = error.as_str(),
+                reason = %error,
                 "welink_history_failed"
             ),
         }

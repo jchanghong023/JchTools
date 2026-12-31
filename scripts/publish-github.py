@@ -26,12 +26,12 @@ from scripts.release_local import (
 )
 from scripts.release_record import (
     COMMIT,
-    INSTALLER_PREFIX,
     RECORD_NAME,
     RELEASE_ID,
     REPOSITORY,
     ROOT,
     Journal,
+    fresh_windows_output,
     load_record,
     mapping,
     parse_json,
@@ -79,13 +79,19 @@ def parse_arguments() -> Arguments:
 def source_commit() -> str:
     def git(*args: str) -> str:
         return subprocess.check_output(
-            [executable("git"), *args], cwd=ROOT, env=child_environment(), encoding="utf-8", timeout=30,
+            [executable("git"), *args],
+            cwd=ROOT,
+            env=child_environment(),
+            encoding="utf-8",
+            timeout=30,
         ).strip()
 
     commit = git("rev-parse", "--verify", "HEAD^{commit}")
     require(COMMIT.fullmatch(commit), "无法核实本机源码提交。")
-    require(not git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"),
-            "GitHub 正式发布需要干净的工作区，请先处理本地改动。")
+    require(
+        not git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"),
+        "GitHub 正式发布需要干净的工作区，请先处理本地改动。",
+    )
     return commit
 
 
@@ -106,21 +112,26 @@ def check_pending(gh: GitHub, prior: dict[str, object] | None, version: str, sup
         message = f"GitHub 发布 {identity} 尚未完成，请用 {directory} 内的记录和原件显式续办。"
         raise RuntimeError(message)
     target = draft_identity(gh, supersede) if supersede.startswith("v") else supersede
-    require(target == identity and version_key(version) > version_key(text(prior.get("version"))),
-            "须精确指定未决发布且使用更高版本。")
+    require(
+        target == identity and version_key(version) > version_key(text(prior.get("version"))),
+        "须精确指定未决发布且使用更高版本。",
+    )
     # 不将访问被拒或读取错误视为原件丢失。
     try:
         files = [file.name for file in directory.iterdir()]
     except FileNotFoundError:
         files = []
-    require(RECORD_NAME.casefold() not in {name.casefold() for name in files}
-            or not any(name.lower().endswith(".exe") for name in files),
-            f"原件和记录仍在 {directory}，只能续办，不能替代。")
+    require(
+        RECORD_NAME.casefold() not in {name.casefold() for name in files}
+        or not any(name.lower().endswith(".exe") for name in files),
+        f"原件和记录仍在 {directory}，只能续办，不能替代。",
+    )
     gh.journal.event("GitHub 替代", "已明确指定无法恢复的前序", previous=prior, supersede=supersede)
 
 
-def build(gh: GitHub, work: Path, pending: Path, prior: dict[str, object] | None,
-          supersede: str | None) -> tuple[Record, Path]:
+def build(
+    gh: GitHub, work: Path, pending: Path, prior: dict[str, object] | None, supersede: str | None
+) -> tuple[Record, Path]:
     commit = source_commit()
     version = app_version()
     gh.check_repository(commit)
@@ -129,10 +140,25 @@ def build(gh: GitHub, work: Path, pending: Path, prior: dict[str, object] | None
     metadata = gh.dependency_metadata()
     identity = uuid.uuid4().hex
     original = work / "original"
-    entry: dict[str, object] = {"github_release_id": identity, "version": version, "original": str(original),
-                                "commit": commit, "github_previous": previous, "supersede": supersede or ""}
-    options = ["-GithubOfficial", "-GithubReleaseId", identity, "-GithubPrevious", previous,
-               "-ExpectedCommit", commit, "-ExpectedVersion", version]
+    entry: dict[str, object] = {
+        "github_release_id": identity,
+        "version": version,
+        "original": str(original),
+        "commit": commit,
+        "github_previous": previous,
+        "supersede": supersede or "",
+    }
+    options = [
+        "-GithubOfficial",
+        "-GithubReleaseId",
+        identity,
+        "-GithubPrevious",
+        previous,
+        "-ExpectedCommit",
+        commit,
+        "-ExpectedVersion",
+        version,
+    ]
     if supersede:
         options.extend(["-Supersede", supersede])
     gh.journal.event("GitHub 正式构建", "开始", **entry)
@@ -149,15 +175,15 @@ def build(gh: GitHub, work: Path, pending: Path, prior: dict[str, object] | None
                 save_pending(pending, prior)
         raise
     gh.journal.event("GitHub 正式构建", "打包结束", seconds=time.monotonic() - started)
-    path = original / RECORD_NAME
-    data = mapping(parse_json(path.read_text(encoding="utf-8-sig")))
-    suffix = text(data.get("suffix"))
-    require(suffix_version(suffix) == version, "产物与预检版本不一致。")
-    installer = original / f"{INSTALLER_PREFIX}{suffix}.exe"
-    require({p.name for p in original.iterdir()} == {RECORD_NAME, installer.name}, "正式输出必须是唯一安装包和记录。")
+    path, installer, _ = fresh_windows_output(original, version)
     record = load_record(path, installer)
-    require(record.github_release_id == identity and record.commit == commit and record.github_previous == previous
-            and record.supersede == (supersede or ""), "正式原件与预检身份不一致。")
+    require(
+        record.github_release_id == identity
+        and record.commit == commit
+        and record.github_previous == previous
+        and record.supersede == (supersede or ""),
+        "正式原件与预检身份不一致。",
+    )
     save_pending(pending, {**entry, "seal": record.seal})
     return record, installer
 
@@ -175,9 +201,12 @@ def run_release(args: Arguments, work: Path, journal: Journal) -> None:
         gh.check_repository("")
         if prior is not None:
             require(
-                prior.get("github_release_id") == record.github_release_id and prior.get("version") == record.version
-                and prior.get("commit") == record.commit and prior.get("github_previous") == record.github_previous
-                and prior.get("supersede") == record.supersede and prior.get("seal", record.seal) == record.seal,
+                prior.get("github_release_id") == record.github_release_id
+                and prior.get("version") == record.version
+                and prior.get("commit") == record.commit
+                and prior.get("github_previous") == record.github_previous
+                and prior.get("supersede") == record.supersede
+                and prior.get("seal", record.seal) == record.seal,
                 "本机未决身份或原件记录不符，停止续办。",
             )
     else:
@@ -185,8 +214,11 @@ def run_release(args: Arguments, work: Path, journal: Journal) -> None:
     journal.identify(record)
     record_path = (args.record or installer.with_name(RECORD_NAME)).resolve()
     journal.event("GitHub 原件", "已核对", installer=str(installer.resolve()), record=str(record_path))
-    print("若发布中断，续办命令：python scripts/publish-github.py --release --resume",
-          f'--record "{record_path}" --installer "{installer.resolve()}"', flush=True)
+    print(
+        "若发布中断，续办命令：python scripts/publish-github.py --release --resume",
+        f'--record "{record_path}" --installer "{installer.resolve()}"',
+        flush=True,
+    )
     try:
         publish(gh, record, installer, resume=args.resume, read_only=args.resume and prior is None)
     except SummaryError:

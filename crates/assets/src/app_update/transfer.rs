@@ -122,6 +122,7 @@ pub(super) fn check(
         dir,
         cancel,
         progress,
+        APP_VERSION,
         system_proxy::read,
         || std::env::var_os("JCHTOOLS_UPDATE_SOURCE"),
         &mut network::send_http,
@@ -132,6 +133,7 @@ fn check_repository(
     dir: &Path,
     cancel: &AtomicBool,
     progress: impl Fn(u64, u64),
+    installed: &str,
     mut proxy: impl FnMut() -> system_proxy::SystemProxy,
     source: impl Fn() -> Option<std::ffi::OsString>,
     send: &mut network::Sender<'_>,
@@ -151,7 +153,7 @@ fn check_repository(
             &cancellation,
             &ensure,
             send,
-            |body| read_index(body, APP_VERSION),
+            |body| read_index(body, installed),
         )?;
         use_index(dir, index, &ensure, |manifest, file| {
             let cnb = source().as_deref() == Some(std::ffi::OsStr::new("CNB"));
@@ -214,27 +216,6 @@ fn read_index(body: impl Read, installed: &str) -> Result<(Manifest, Vec<u8>, bo
     tracing::info!(event = "update_index_compared", installed, available = manifest.version.as_str(),
         newer, coordinate = manifest.artifact.as_str());
     Ok((manifest, bytes, newer))
-}
-
-
-#[cfg(test)]
-fn check_with<R: Read>(
-    dir: &Path,
-    cancel: &AtomicBool,
-    progress: impl Fn(u64, u64),
-    installed: &str,
-    mut fetch: impl FnMut(&str, Duration) -> Result<R, String>,
-) -> Result<Option<String>, String> {
-    let ensure = || ensure_checking(dir, cancel);
-    ensure()?;
-    let index = read_index(fetch(INDEX, Duration::from_secs(30))?, installed)?;
-    use_index(dir, index, &ensure, |manifest, file| {
-        let body = fetch(&manifest.artifact, body_budget(manifest.size))?;
-        copy_verified(body, file, manifest, |written| {
-            progress(written, manifest.size);
-            ensure()
-        })
-    })
 }
 
 fn use_index(

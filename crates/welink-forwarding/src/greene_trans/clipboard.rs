@@ -82,7 +82,7 @@ impl ClipboardTransfer {
         state_dir: &Path,
         lease_name: &str,
         generation: impl FnOnce() -> Option<u32>,
-        discover: impl FnOnce() -> Result<Transfer, String>,
+        discover: impl FnOnce() -> Result<Transfer, crate::Failure>,
     ) -> Result<Self, String> {
         let lease = Lease::named(lease_name)
             .map_err(|_| "无法确认红区粘贴板本机独占状态")?
@@ -95,7 +95,7 @@ impl ClipboardTransfer {
             return Err(PENDING_ERROR.into());
         }
         Ok(Self {
-            client: discover()?,
+            client: discover().map_err(|failure| failure.reason)?,
             pending_path,
             _lease: lease,
         })
@@ -170,7 +170,8 @@ impl ClipboardTransfer {
             .map_err(|_| Unconfirmed(STATE_ERROR.into()))?;
         let result = self
             .client
-            .invoke_attempt(path, UploadKind::Clipboard, timeouts, launch, operation_id);
+            .invoke_attempt(path, UploadKind::Clipboard, timeouts, launch, operation_id)
+            .map_err(|failure| failure.1);
         if !matches!(result, Err(Unconfirmed(_))) {
             file.set_len(0)
                 .and_then(|()| file.sync_all())

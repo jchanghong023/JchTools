@@ -526,7 +526,7 @@ fn forwarding_launches_from_an_unfinished_log_but_clipboard_still_checks_it() {
     write(&transfer.log, "STOR other.zip\r\n");
     assert!(matches!(
         transfer.invoke_with(&clipboard, UploadKind::Clipboard, timeouts, no_launch),
-        Err(ClipboardFailure::NotStarted(_))
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::NotStarted(_)))
     ));
 }
 
@@ -755,24 +755,25 @@ fn in_folders_resolves_the_managed_install_and_rejects_stale_profiles() {
     let stale = Transfer::in_folders(&programs, &appdata, Some(&root.join("OldProfile")));
     assert!(stale
         .err()
-        .is_some_and(|reason| reason.contains("与当前 Windows 用户不一致")));
+        .is_some_and(|error| error.cause == Cause::TransferProfile && error.reason.contains("与当前 Windows 用户不一致")));
     let missing_profile = Transfer::in_folders(&programs, &appdata, None);
     assert!(missing_profile
         .err()
-        .is_some_and(|reason| reason.contains("与当前 Windows 用户不一致")));
+        .is_some_and(|error| error.cause == Cause::TransferProfile && error.reason.contains("与当前 Windows 用户不一致")));
 
     fs::create_dir(&transfer.log).unwrap();
     let reason = Transfer::in_folders(&programs, &appdata, Some(&appdata))
         .err()
         .expect("日志目录不是可读日志");
-    assert!(reason.contains("无法读取 GreeneTrans 日志"), "{reason}");
+    assert!(reason.reason.contains("无法读取 GreeneTrans 日志"), "{reason}");
+    assert_eq!(reason.cause, Cause::TransferLog);
 
     fs::remove_file(install.join("GreeneTransClientTool.exe")).unwrap();
     let reason = Transfer::in_folders(&programs, &appdata, Some(&appdata))
         .err()
         .unwrap();
     assert!(
-        reason.contains("未找到本地安装的 GreeneTrans 客户端"),
+        reason.reason.contains("未找到本地安装的 GreeneTrans 客户端"),
         "{reason}"
     );
 }
@@ -801,25 +802,25 @@ fn invoke_preflight_failures_never_launch() {
     let missing = root.join("missing.zip");
     assert_eq!(
         transfer.upload(&missing, Command::spawn).unwrap_err(),
-        ClipboardFailure::NotStarted("GreeneTrans 待发包路径不可用".into())
+        UploadFailure(Cause::Storage, ClipboardFailure::NotStarted("GreeneTrans 待发包路径不可用".into()))
     );
 
     let wrong_name = root.join("other.zip");
     write(&wrong_name, b"bytes");
     assert_eq!(
         transfer.invoke_with(&wrong_name, UploadKind::Clipboard, timeouts, no_launch),
-        Err(ClipboardFailure::NotStarted(
+        Err(UploadFailure(Cause::Storage, ClipboardFailure::NotStarted(
             "红区粘贴板上传只允许使用预留的固定 ZIP 名称".into()
-        ))
+        )))
     );
 
     let directory_log = fake_transfer(&root.join("state"));
     fs::create_dir_all(&directory_log.log).unwrap();
     assert_eq!(
         directory_log.invoke_with(&batch, UploadKind::Forwarding, timeouts, no_launch),
-        Err(ClipboardFailure::NotStarted(
+        Err(UploadFailure(Cause::TransferLog, ClipboardFailure::NotStarted(
             "无法读取 GreeneTrans 日志，请检查当前用户的客户端配置".into()
-        ))
+        )))
     );
 
     let clipboard_zip = root.join(CLIPBOARD_ZIP);
@@ -838,7 +839,7 @@ fn invoke_preflight_failures_never_launch() {
     ] {
         assert_eq!(
             transfer.invoke_with(zip_path, kind, timeouts, interrupted_launch,),
-            Err(ClipboardFailure::NotStarted(expected.into()))
+            Err(UploadFailure(Cause::Other, ClipboardFailure::NotStarted(expected.into())))
         );
     }
     assert_eq!(
@@ -848,9 +849,9 @@ fn invoke_preflight_failures_never_launch() {
             timeouts,
             denied_launch,
         ),
-        Err(ClipboardFailure::NotStarted(
+        Err(UploadFailure(Cause::TransferInstall, ClipboardFailure::NotStarted(
             "无法启动 GreeneTrans，请检查受管理的客户端安装".into()
-        ))
+        )))
     );
 }
 
@@ -883,9 +884,9 @@ fn invoke_with_fake_child_confirms_and_classifies_forwarding_outcomes() {
     let (child, _stopped) = FakeChild::exiting(17);
     assert_eq!(
         transfer.invoke_with(&zip, UploadKind::Forwarding, timeouts, |_| Ok(child),),
-        Err(ClipboardFailure::Unconfirmed(
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(
             "GreeneTrans 上传工具失败，请检查客户端".into()
-        ))
+        )))
     );
 
     let (child, stopped) = FakeChild::scripted([], None);
@@ -897,18 +898,18 @@ fn invoke_with_fake_child_confirms_and_classifies_forwarding_outcomes() {
     );
     assert_eq!(
         outcome,
-        Err(ClipboardFailure::Unconfirmed(
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(
             "GreeneTrans 上传工具超时，待发包已保留".into()
-        ))
+        )))
     );
     assert!(stopped.load(Ordering::SeqCst));
 
     let (child, stopped) = FakeChild::scripted([FakeWait::WaitError], None);
     assert_eq!(
         transfer.invoke_with(&zip, UploadKind::Forwarding, timeouts, |_| Ok(child),),
-        Err(ClipboardFailure::Unconfirmed(
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(
             "无法确认 GreeneTrans 上传工具的退出结果".into()
-        ))
+        )))
     );
     assert!(stopped.load(Ordering::SeqCst));
 
@@ -922,9 +923,9 @@ fn invoke_with_fake_child_confirms_and_classifies_forwarding_outcomes() {
             (Duration::from_secs(1), Duration::from_millis(30)),
             |_| Ok(child),
         ),
-        Err(ClipboardFailure::Unconfirmed(
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(
             "GreeneTrans 上传确认超时，待发包已保留".into()
-        ))
+        )))
     );
 }
 
@@ -970,9 +971,9 @@ fn invoke_with_fake_child_classifies_strict_clipboard_receipts() {
     };
     assert_eq!(
         transfer.invoke_with(&zip, UploadKind::Clipboard, timeouts, rejected),
-        Err(ClipboardFailure::Rejected(
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Rejected(
             "GreeneTrans 服务端拒绝本次固定包名上传（FTP 550）".into()
-        ))
+        )))
     );
 
     let (child, _stopped) = FakeChild::exiting(0);
@@ -988,9 +989,9 @@ fn invoke_with_fake_child_classifies_strict_clipboard_receipts() {
     };
     assert_eq!(
         transfer.invoke_with(&zip, UploadKind::Clipboard, timeouts, rejected_after_exit),
-        Err(ClipboardFailure::Rejected(
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Rejected(
             "GreeneTrans 服务端拒绝本次固定包名上传（FTP 553）".into()
-        ))
+        )))
     );
 
     let (child, _stopped) = FakeChild::exiting(0);
@@ -1003,9 +1004,9 @@ fn invoke_with_fake_child_classifies_strict_clipboard_receipts() {
     };
     assert_eq!(
         transfer.invoke_with(&zip, UploadKind::Clipboard, timeouts, late),
-        Err(ClipboardFailure::Unconfirmed(
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(
             "无法将 GreeneTrans 新日志归属到本次上传".into()
-        ))
+        )))
     );
 
     let (child, stopped) = FakeChild::scripted([], Some(5));
@@ -1016,9 +1017,9 @@ fn invoke_with_fake_child_classifies_strict_clipboard_receipts() {
             (Duration::from_millis(60), Duration::from_millis(50)),
             |_| Ok(child),
         ),
-        Err(ClipboardFailure::Unconfirmed(
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(
             CHILD_CLEANUP_UNCONFIRMED.into()
-        ))
+        )))
     );
     assert!(stopped.load(Ordering::SeqCst));
 }
@@ -1256,8 +1257,8 @@ fn discovery_reports_the_missing_folder_and_preserves_managed_profile_rules() {
     let logs = crate::test_support::diagnostics(|| {
         let absent = Transfer::configured_with(|| Transfer::discover_in(|_| None, || None));
         assert_eq!(
-            absent.err().as_deref(),
-            Some("无法定位 Windows 的 GreeneTrans 安装目录")
+            absent.err(),
+            Some(Cause::TransferInstall.failure("无法定位 Windows 的 GreeneTrans 安装目录"))
         );
         let missing_profile = Transfer::configured_with(|| {
             Transfer::discover_in(
@@ -1266,8 +1267,8 @@ fn discovery_reports_the_missing_folder_and_preserves_managed_profile_rules() {
             )
         });
         assert_eq!(
-            missing_profile.err().as_deref(),
-            Some("当前用户的应用数据目录不可用，无法读取 GreeneTrans 日志")
+            missing_profile.err(),
+            Some(Cause::TransferLog.failure("当前用户的应用数据目录不可用，无法读取 GreeneTrans 日志"))
         );
         let transfer = Transfer::configured_with(|| {
             Transfer::discover_in(
@@ -1409,7 +1410,7 @@ fn strict_receipt_timeout_and_failed_cleanup_are_unconfirmed() {
         |_| Ok(child),
     );
     assert_eq!(
-        timeout.unwrap_err(),
+        timeout.unwrap_err().1,
         ClipboardFailure::Unconfirmed("GreeneTrans 上传工具超时，上传结果未知".into())
     );
     assert!(stopped.load(Ordering::SeqCst));
@@ -1421,7 +1422,7 @@ fn strict_receipt_timeout_and_failed_cleanup_are_unconfirmed() {
         |_| Ok(child),
     );
     assert_eq!(
-        cleanup.unwrap_err(),
+        cleanup.unwrap_err().1,
         ClipboardFailure::Unconfirmed(CHILD_CLEANUP_UNCONFIRMED.into())
     );
     assert!(stopped.load(Ordering::SeqCst));
@@ -1433,7 +1434,7 @@ fn strict_receipt_timeout_and_failed_cleanup_are_unconfirmed() {
         |_| Ok(child),
     );
     assert_eq!(
-        timeout.unwrap_err(),
+        timeout.unwrap_err().1,
         ClipboardFailure::Unconfirmed("GreeneTrans 上传确认超时，上传结果未知".into())
     );
 }

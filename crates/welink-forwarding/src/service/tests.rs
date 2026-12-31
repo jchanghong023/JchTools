@@ -58,7 +58,7 @@ fn advances_only_persisted_records_and_skips_the_offline_interval() {
     )
     .unwrap());
     let record = |ids: &[u64], path: &Path| {
-        fs::write(path, serde_json::to_vec(ids).unwrap()).map_err(|error| error.to_string())
+        fs::write(path, serde_json::to_vec(ids).unwrap()).map_err(|error| Failure::storage(error.to_string()))
     };
     let recovered = queue.pack(Duration::ZERO, record).unwrap().unwrap();
     assert_eq!(fs::read_to_string(&recovered).unwrap(), "[101,102]");
@@ -166,7 +166,7 @@ fn regression_quiet_starts_after_discovery_and_persistence() {
         }
     )
     .unwrap());
-    let pack = |_: &[u64], path: &Path| fs::write(path, b"zip").map_err(|error| error.to_string());
+    let pack = |_: &[u64], path: &Path| fs::write(path, b"zip").map_err(|error| Failure::storage(error.to_string()));
     assert!(queue.pack(Duration::from_secs(8), pack).unwrap().is_none());
     assert_eq!(saved.get(), 1);
     assert!(queue.pack(Duration::from_secs(9), pack).unwrap().is_some());
@@ -302,7 +302,7 @@ fn regression_start_timeout_reports_stopping_until_actual_worker_exit() {
     assert!(error.contains("启动超时"));
     assert!(run.stopping());
     assert!(Lease::occupied(&name).unwrap());
-    run.finish(Err("阻塞调用稍后失败".into()), Some(lease));
+    run.finish(Err(Cause::Other.failure("阻塞调用稍后失败")), Some(lease));
     assert!(!Lease::occupied(&name).unwrap());
     let status = run.snapshot();
     assert_eq!(status.phase, Phase::Stopped);
@@ -389,15 +389,11 @@ fn regression_summary_write_failure_does_not_undo_upload_confirmation() {
     queue.append(&[101], || Duration::ZERO).unwrap();
     let zip = queue
         .pack(Duration::from_secs(5), |_, path| {
-            fs::write(path, b"zip").map_err(|error| error.to_string())
+            fs::write(path, b"zip").map_err(|error| Failure::storage(error.to_string()))
         })
         .unwrap()
         .unwrap();
-    let mut flight = Some(Flight {
-        zip: zip.clone(),
-        worker: None,
-        result: Some(Ok(())),
-    });
+    let mut batch = BatchUpload::uploading(zip.clone(), |_| Ok(()));
     let run = Run::new(
         root.path().into(),
         Status {
@@ -407,9 +403,8 @@ fn regression_summary_write_failure_does_not_undo_upload_confirmation() {
         },
         None,
     );
-    assert!(finish_upload(&mut flight, &mut queue, &run, false)
-        .unwrap()
-        .is_none());
+    batch.settle(&mut queue, &run, true, Instant::now).unwrap();
+    assert!(batch.failure().is_none());
     assert_eq!(Queue::stored_count(root.path()).unwrap(), 0);
     assert!(!zip.exists());
     let status = run.snapshot();
@@ -485,6 +480,7 @@ fn summary_round_trips_and_survives_corrupt_files() {
         last_message: Some("2026-12-19 12:01:02".into()),
         last_upload: Some("2026-12-19 12:01:10 上传成功".into()),
         error: Some("synthetic error".into()),
+        cause: Some(Cause::Storage),
     };
     summary.save(root.path());
     let loaded = Summary::load(root.path());
@@ -497,6 +493,7 @@ fn summary_round_trips_and_survives_corrupt_files() {
         summary.last_upload.as_deref()
     );
     assert_eq!(loaded.error.as_deref(), summary.error.as_deref());
+    assert_eq!(loaded.cause, Some(Cause::Storage));
 
     fs::write(root.path().join("summary.json"), b"not json").unwrap();
     let loaded = Summary::load(root.path());
@@ -644,7 +641,7 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
             )
             .unwrap_err()
     };
-    let changed = "WeLink 账号或群已变更，等待原账号和群恢复";
+    let changed = Cause::AccountChanged.failure("WeLink 账号或群已变更，等待原账号和群恢复");
     assert_eq!(waiting_error(&mut source, 1), changed);
     // 客户端消失不应覆盖已知的具体错误。
     assert!(source
@@ -662,12 +659,12 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
         .current_at(
             first + CLIENT_POLL * 3,
             || Ok(Some(2)),
-            |_| Err("open failed".into()),
+            |_| Err(Failure::history("open failed")),
             binding
         )
         .is_err());
     assert!(source.history.is_none());
-    assert_eq!(waiting_error(&mut source, 3), "open failed");
+    assert_eq!(waiting_error(&mut source, 3), Failure::history("open failed"));
     assert_eq!(
         *source
             .current_at(
@@ -696,62 +693,16 @@ fn accepting_stop_after_upload_preflight_prevents_first_submission() {
 }
 
 #[test]
-fn flight_settle_joins_worker_results() {
-    let mut finished = Flight {
-        zip: PathBuf::from("batch.zip"),
-        worker: Some(thread::spawn(|| Err(ClipboardFailure::Unconfirmed("boom".into())))),
-        result: None,
-    };
-    finished.settle(true);
-    assert_eq!(finished.result, Some(Err(ClipboardFailure::Unconfirmed("boom".into()))));
-    assert!(finished.worker.is_none());
-
-    let mut pending = Flight {
-        zip: PathBuf::from("batch.zip"),
-        worker: Some(thread::spawn(|| {
-            thread::sleep(Duration::from_millis(50));
-            Ok(())
-        })),
-        result: None,
-    };
-    pending.settle(false);
-    if pending.result.is_none() {
-        pending.settle(true);
-    }
-    assert_eq!(pending.result, Some(Ok(())));
-}
-
-#[test]
-fn confirmed_upload_resets_the_next_batch_delay_and_recovery_clock() {
-    let now = Instant::now();
-    let mut retry = UploadRetry::default();
-    retry.settled(now, Some("上传未确认".into()));
-    retry.settled(now + Duration::from_secs(5), Some("通道占用".into()));
-    retry.settled(now + Duration::from_secs(15), None);
-    assert_eq!(retry.since, None);
-    assert_eq!(retry.next, None);
-    let later = now + Duration::from_secs(90);
-    retry.settled(later, Some("上传未确认".into()));
-    assert_eq!(retry.since, Some(later));
-    assert_eq!(retry.next, Some(later + Duration::from_secs(5)));
-}
-
-#[test]
 fn finish_upload_failure_preserves_the_queue_and_reports() {
     let root = tempfile::tempdir().unwrap();
     let mut queue = Queue::open(root.path(), Path::new("account"), "redomp").unwrap();
-    assert!(finish_upload(
-        &mut None,
-        &mut queue,
-        &Run::new(root.path().into(), Status::default(), None),
-        false
-    )
-    .unwrap()
-    .is_none());
+    let idle = Run::new(root.path().into(), Status::default(), None);
+    BatchUpload::default().settle(&mut queue, &idle, false, Instant::now).unwrap();
+    assert!(idle.snapshot().last_upload.is_none());
     queue.append(&[101], || Duration::ZERO).unwrap();
     let zip = queue
         .pack(Duration::from_secs(5), |_, path| {
-            fs::write(path, b"zip").map_err(|error| error.to_string())
+            fs::write(path, b"zip").map_err(|error| Failure::storage(error.to_string()))
         })
         .unwrap()
         .unwrap();
@@ -764,14 +715,12 @@ fn finish_upload_failure_preserves_the_queue_and_reports() {
         },
         None,
     );
-    let mut flight = Some(Flight {
-        zip: zip.clone(),
-        worker: None,
-        result: Some(Err(ClipboardFailure::Unconfirmed("synthetic upload failure".into()))),
+    let mut batch = BatchUpload::uploading(zip.clone(), |_| {
+        Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed("synthetic upload failure".into())))
     });
-    let error = finish_upload(&mut flight, &mut queue, &run, false).unwrap();
-    assert_eq!(error.as_deref(), Some("synthetic upload failure"));
-    assert!(flight.is_none());
+    batch.settle(&mut queue, &run, true, Instant::now).unwrap();
+    assert_eq!(batch.failure().unwrap().reason, "synthetic upload failure");
+    assert!(!batch.active());
     assert_eq!(Queue::stored_count(root.path()).unwrap(), 1);
     assert!(zip.exists());
     let status = run.snapshot();
@@ -780,8 +729,9 @@ fn finish_upload_failure_preserves_the_queue_and_reports() {
     assert_eq!(status.recovering_secs, Some(0));
     assert!(status.last_upload.unwrap().ends_with(" 上传未确认"));
 
-    let mut retry = Some(Flight { zip, worker: None, result: Some(Ok(())) });
-    assert!(finish_upload(&mut retry, &mut queue, &run, false).unwrap().is_none());
+    let mut retry = BatchUpload::uploading(zip, |_| Ok(()));
+    retry.settle(&mut queue, &run, true, Instant::now).unwrap();
+    assert!(retry.failure().is_none());
     run.finish(Ok(()), None);
     let status = Controller::stored_status(root.path()).unwrap();
     assert!(status.last_upload.unwrap().ends_with(" 上传成功"));
@@ -794,7 +744,7 @@ fn settling_an_upload_before_client_recheck_keeps_the_collection_problem() {
     let mut queue = Queue::open(root.path(), Path::new("account"), "redomp").unwrap();
     queue.append(&[101], || Duration::ZERO).unwrap();
     let zip = queue.pack(Duration::from_secs(5), |_, path| {
-        fs::write(path, b"zip").map_err(|error| error.to_string())
+        fs::write(path, b"zip").map_err(|error| Failure::storage(error.to_string()))
     }).unwrap().unwrap();
     let run = Run::new(root.path().into(), Status {
         phase: Phase::Uploading,
@@ -802,10 +752,10 @@ fn settling_an_upload_before_client_recheck_keeps_the_collection_problem() {
         error: Some("等待 WeLink 恢复".into()),
         recovering_secs: Some(64),
         ..Status::default()
-    }, Some("上次上传未确认".into()));
+    }, Some(Cause::Upload.failure("上次上传未确认")));
     run.lock().collection_fault = Some(CollectionFault::Client);
-    let mut flight = Some(Flight { zip, worker: None, result: Some(Ok(())) });
-    finish_upload(&mut flight, &mut queue, &run, false).unwrap();
+    let mut batch = BatchUpload::uploading(zip, |_| Ok(()));
+    batch.settle(&mut queue, &run, true, Instant::now).unwrap();
     let status = run.snapshot();
     assert_eq!(status.pending, 0);
     assert!(status.last_upload.unwrap().ends_with("上传成功"));
@@ -853,7 +803,7 @@ fn pending_receipt_is_kept_if_the_confirmation_cannot_be_persisted() {
     queue.append(&[101], || Duration::ZERO).unwrap();
     let zip = queue
         .pack(Duration::from_secs(5), |_, path| {
-            fs::write(path, b"batch").map_err(|error| error.to_string())
+            fs::write(path, b"batch").map_err(|error| Failure::storage(error.to_string()))
         })
         .unwrap()
         .unwrap();
@@ -871,14 +821,10 @@ fn pending_receipt_is_kept_if_the_confirmation_cannot_be_persisted() {
         },
         None,
     );
-    let mut flight = Some(Flight {
-        zip: zip.clone(),
-        worker: None,
-        result: Some(Ok(())),
-    });
+    let mut batch = BatchUpload::uploading(zip.clone(), |_| Ok(()));
     let logs = crate::test_support::diagnostics(|| {
-        let result = finish_upload(&mut flight, &mut queue, &run, false);
-        assert_eq!(result.unwrap_err(), "无法确认 WeLink 待发状态");
+        let result = batch.settle(&mut queue, &run, true, Instant::now);
+        assert_eq!(result.unwrap_err(), Failure::storage("无法确认 WeLink 待发状态"));
         assert_eq!(Queue::stored_count(root.path()).unwrap(), 1);
         assert_eq!(run.snapshot().last_upload, None);
         assert!(zip.is_file());
@@ -887,10 +833,10 @@ fn pending_receipt_is_kept_if_the_confirmation_cannot_be_persisted() {
     assert!(logs.contains("queue_confirmed=false"));
 
     drop(pending);
-    finish_upload(&mut flight, &mut queue, &run, false).unwrap();
+    batch.settle(&mut queue, &run, false, Instant::now).unwrap();
     assert_eq!(Queue::stored_count(root.path()).unwrap(), 0);
     assert!(!zip.exists());
-    assert!(flight.is_none());
+    assert!(!batch.active());
 }
 
 #[test]
@@ -945,18 +891,16 @@ fn polling_does_not_confirm_a_worker_that_is_still_waiting_for_a_receipt() {
     queue.append(&[101], || Duration::ZERO).unwrap();
     let zip = queue
         .pack(Duration::from_secs(5), |_, path| {
-            fs::write(path, b"batch").map_err(|error| error.to_string())
+            fs::write(path, b"batch").map_err(|error| Failure::storage(error.to_string()))
         })
         .unwrap()
         .unwrap();
     let (confirm, receipt) = std::sync::mpsc::channel();
-    let worker = Flight::start(zip.clone(), move |_| {
+    let mut batch = BatchUpload::uploading(zip.clone(), move |_| {
         receipt
             .recv_timeout(Duration::from_secs(1))
-            .map_err(|error| ClipboardFailure::Unconfirmed(error.to_string()))
-    })
-    .unwrap();
-    let mut flight = Some(worker);
+            .map_err(|error| UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(error.to_string())))
+    });
     let run = Run::new(
         root.path().into(),
         Status {
@@ -967,13 +911,13 @@ fn polling_does_not_confirm_a_worker_that_is_still_waiting_for_a_receipt() {
         None,
     );
 
-    let polled = finish_upload(&mut flight, &mut queue, &run, false);
+    batch.settle(&mut queue, &run, false, Instant::now).unwrap();
     let persisted_while_waiting = Queue::stored_count(root.path());
     confirm.send(()).unwrap();
-    assert!(polled.unwrap().is_none());
+    assert!(batch.active() && batch.failure().is_none());
     assert_eq!(persisted_while_waiting.unwrap(), 1);
     assert_eq!(run.snapshot().last_upload, None);
-    finish_upload(&mut flight, &mut queue, &run, true).unwrap();
+    batch.settle(&mut queue, &run, true, Instant::now).unwrap();
     assert_eq!(Queue::stored_count(root.path()).unwrap(), 0);
     assert!(!zip.exists());
 }

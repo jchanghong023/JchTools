@@ -12,7 +12,7 @@ mod response;
 #[cfg(test)]
 mod tests;
 
-pub(super) use response::{stream_chunk, Aggregator};
+pub(super) use response::{Aggregator, ClientResponse};
 
 const HOST: &str = "snapengine.cida.cce.prod-szv-y.dragon.tools.huawei.com";
 const PORT: u16 = 443;

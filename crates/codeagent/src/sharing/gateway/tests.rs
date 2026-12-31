@@ -247,14 +247,18 @@ fn fragmented_sse_preserves_tools_and_usage_independent_of_client_option() {
     let mut usage_reports = Vec::new();
     let mut visible = Vec::new();
     let mut hidden = Vec::new();
+    let with_usage = json!({"model":"flash","stream":true,"stream_options":{"include_usage":true}});
+    let without_usage = json!({"model":"flash","stream":true});
+    let include = ClientResponse::new(&with_usage);
+    let exclude = ClientResponse::new(&without_usage);
     for event in events {
         match event {
             Event::Usage(tokens) => usage_reports.push((tokens.input, tokens.output, tokens.total)),
             Event::Chunk(chunk) => {
                 assert_ne!(chunk["id"], "hidden");
                 aggregator.push(&chunk).unwrap();
-                visible.extend(stream_chunk(chunk.clone(), request, "flash", true));
-                hidden.extend(stream_chunk(chunk, request, "flash", false));
+                visible.extend(include.stream_chunk(chunk.clone(), Some(request)).unwrap());
+                hidden.extend(exclude.stream_chunk(chunk, Some(request)).unwrap());
             }
             _ => (),
         }

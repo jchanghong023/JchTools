@@ -226,16 +226,24 @@ struct SlowClient<'a> {
     sent: Vec<u8>,
     timeouts: std::cell::RefCell<Vec<Duration>>,
     timeout_at: Option<usize>,
+    fail_after_headers: bool,
 }
 
 impl<'a> SlowClient<'a> {
     fn new(now: &'a std::cell::Cell<Instant>) -> Self {
-        Self { now, sent: Vec::new(), timeouts: std::cell::RefCell::default(), timeout_at: None }
+        Self {
+            now, sent: Vec::new(), timeouts: std::cell::RefCell::default(),
+            timeout_at: None, fail_after_headers: false,
+        }
     }
 }
 
 impl Write for SlowClient<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.fail_after_headers && self.sent.ends_with(b"\r\n\r\n") {
+            self.fail_after_headers = false;
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         if self.timeout_at == Some(self.sent.len()) {
             // Winsock 超时时无法得知实际发送量；让后续任意一次重发都能被观察到。
             self.timeout_at = None;
@@ -275,7 +283,7 @@ impl ConnStream for SlowClient<'_> {
         Ok(())
     }
     fn clone_stream(&self) -> io::Result<Self> {
-        Err(io::ErrorKind::Unsupported.into())
+        Ok(Self::new(self.now))
     }
     fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
         Err(io::ErrorKind::WouldBlock.into())
@@ -621,6 +629,10 @@ impl Endpoint for Upstream {
 }
 
 fn register_upstream(rt: &Runtime) {
+    register_endpoint(rt, "192.0.2.3", Arc::new(Upstream));
+}
+
+fn register_endpoint(rt: &Runtime, ip: &str, endpoint: Arc<dyn Endpoint>) {
     let cfg = rt.catalog();
     rt.pool.set_catalog(&cfg);
     let id = Uuid::new_v4();
@@ -634,7 +646,7 @@ fn register_upstream(rt: &Runtime) {
         limited: false,
         refreshing: false,
     };
-    assert!(rt.pool.register(generation, advert.clone(), "192.0.2.3", "", Arc::new(Upstream)));
+    assert!(rt.pool.register(generation, advert.clone(), ip, "", endpoint));
     assert!(rt.pool.report(
         generation,
         Report {
@@ -644,6 +656,82 @@ fn register_upstream(rt: &Runtime) {
             revision: 1,
         }
     ));
+}
+
+#[test]
+fn failed_first_event_after_headers_never_replays_on_a_spare_node() {
+    let (rt, _root) = tests::runtime();
+    for ip in ["192.0.2.3", "192.0.2.4"] {
+        register_endpoint(&rt, ip, Arc::new(Upstream));
+    }
+    let body = json!({
+        "model":rt.catalog().model, "stream":true,
+        "messages":[{"role":"user","content":"normal"}]
+    });
+    let now = std::cell::Cell::new(Instant::now());
+    let mut client = SlowClient::new(&now);
+    client.fail_after_headers = true;
+    let error = chat(
+        &mut client, &rt, &AtomicBool::new(false), "allowed", &body,
+        Instant::now() + Duration::from_secs(30),
+    ).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    let raw = String::from_utf8(client.sent).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 OK"));
+    assert!(raw.contains("Content-Type: text/event-stream"));
+    assert_eq!(raw.matches("HTTP/1.1").count(), 1);
+    assert_eq!(raw.split_once("\r\n\r\n").unwrap().1, "");
+    assert!(!raw.contains("[DONE]"));
+    assert!(rt.pool.rows().0.ends_with("换机 0｜成功 0"));
+}
+
+#[derive(Default)]
+struct UsageFirst(AtomicBool);
+
+impl Endpoint for UsageFirst {
+    fn execute(&self, job: Job, emit: &mut dyn FnMut(Event) -> bool, cancel: &dyn Fn() -> bool) -> Result<(), Fault> {
+        if self.0.swap(true, Ordering::Relaxed) {
+            return Upstream.execute(job, emit, cancel);
+        }
+        assert!(emit(Event::Started));
+        assert!(emit(Event::Chunk(json!({"choices":[], "usage":null}))));
+        assert!(emit(Event::Chunk(json!({"choices":[], "usage":{"total_tokens":17}}))));
+        assert!(emit(Event::Finished(Sample::default(), Some(Fault::Broken))));
+        Ok(())
+    }
+}
+
+#[test]
+fn only_visible_usage_blocks_switch_before_the_first_text_event() {
+    for include in [false, true] {
+        let (rt, _root) = tests::runtime();
+        let endpoint = Arc::new(UsageFirst::default());
+        for ip in ["192.0.2.3", "192.0.2.4"] {
+            register_endpoint(&rt, ip, endpoint.clone());
+        }
+        let body = json!({
+            "model":rt.catalog().model, "stream":true, "stream_options":{"include_usage":include},
+            "messages":[{"role":"user","content":"normal"}]
+        }).to_string();
+        let request = format!("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer allowed\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let raw = exchange(&rt, &request, false, false);
+        assert!(raw.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(raw.matches("HTTP/1.1").count(), 1);
+        let events = raw.split_once("\r\n\r\n").unwrap().1;
+        if include {
+            let frame = events.strip_prefix("data: ").unwrap().strip_suffix("\n\n").unwrap();
+            let value: Value = serde_json::from_str(frame).unwrap();
+            assert_eq!(value["choices"], json!([]));
+            assert_eq!(value["usage"]["total_tokens"], 17);
+            assert!(!events.contains("[DONE]"));
+            assert!(rt.pool.rows().0.ends_with("换机 0｜成功 0"));
+        } else {
+            assert!(events.contains(r#""content":"hello""#));
+            assert!(!events.contains("\"usage\""));
+            assert!(events.ends_with("data: [DONE]\n\n"));
+            assert!(rt.pool.rows().0.ends_with("换机 1｜成功 1"));
+        }
+    }
 }
 
 #[test]

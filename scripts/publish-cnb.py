@@ -46,6 +46,7 @@ from scripts.release_record import (
     Digest,
     Journal,
     digest,
+    fresh_windows_output,
     load_record,
     mapping,
     object_map,
@@ -97,8 +98,11 @@ def assets_cached() -> bool:
         if not all((engine / name).is_file() for name in ("7z.exe", "7z.dll", source)):
             return False
         release = mapping(parse_json((cache / "locked-release.json").read_bytes()))
-        assets = {entry.get("name"): entry.get("digest") for item in sequence(release.get("assets"))
-                  if object_map(entry := item) and isinstance(entry.get("name"), str)}
+        assets = {
+            entry.get("name"): entry.get("digest")
+            for item in sequence(release.get("assets"))
+            if object_map(entry := item) and isinstance(entry.get("name"), str)
+        }
         required = (
             "xberg-components-x86_64-pc-windows-msvc.json",
             "xberg-document-x86_64-pc-windows-msvc.zip",
@@ -141,8 +145,10 @@ def reject_retained_original(deliveries: Path, version: str) -> None:
     # 仅拦截重编，不自动选择原件；可能上轮已构建成功但首次上传前中断。
     for path in deliveries.glob(f"cnb-delivery-*/original/{RECORD_NAME}"):
         data = mapping(parse_json(path.read_text(encoding="utf-8-sig")))
-        require(data.get("origin") != CNB_LOCAL_ORIGIN or data.get("version") != version,
-                f"该版本已保留正式原件，须显式续办，不重编：{path}。")
+        require(
+            data.get("origin") != CNB_LOCAL_ORIGIN or data.get("version") != version,
+            f"该版本已保留正式原件，须显式续办，不重编：{path}。",
+        )
 
 
 def sender_file(version: str) -> str:
@@ -150,16 +156,23 @@ def sender_file(version: str) -> str:
 
 
 def verify_sender_elf(elf: str) -> None:
-    require(re.search(r"^  Class:\s+ELF64$", elf, re.MULTILINE)
-            and re.search(r"^  Machine:\s+Advanced Micro Devices X86-64$", elf, re.MULTILINE),
-            "jchsend 不是 Linux x86_64 ELF。")
-    libraries = set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf))
+    require(
+        re.search(r"^  Class:\s+ELF64$", elf, re.MULTILINE)
+        and re.search(r"^  Machine:\s+Advanced Micro Devices X86-64$", elf, re.MULTILINE),
+        "jchsend 不是 Linux x86_64 ELF。",
+    )
+    libraries = {match[1] for match in re.finditer(r"\(NEEDED\).*?\[([^\]]+)\]", elf)}
     require(libraries == {"libc.so.6", "libX11.so.6"}, f"jchsend 存在未预期的直接依赖：{sorted(libraries)}。")
-    versions = set(re.findall(r"\bGLIBC_[\w.]+", elf))
-    require(versions and all(re.fullmatch(r"GLIBC_2\.[0-9]+(?:\.[0-9]+)?", tag)
-                             and tuple(map(int, tag[6:].split("."))) <= (2, 17, 0) for tag in versions)
-            and "(RELR)" not in elf,
-            f"jchsend 不兼容 CentOS 7 的 glibc 2.17：{sorted(versions)}。")
+    versions = {match[0] for match in re.finditer(r"\bGLIBC_[\w.]+", elf)}
+    require(
+        versions
+        and all(
+            re.fullmatch(r"GLIBC_2\.[0-9]+(?:\.[0-9]+)?", tag) and tuple(map(int, tag[6:].split("."))) <= (2, 17, 0)
+            for tag in versions
+        )
+        and "(RELR)" not in elf,
+        f"jchsend 不兼容 CentOS 7 的 glibc 2.17：{sorted(versions)}。",
+    )
 
 
 def build_sender(work: Path, commit: str, journal: Journal) -> Digest:
@@ -168,18 +181,32 @@ def build_sender(work: Path, commit: str, journal: Journal) -> Digest:
     journal.event("CentOS 7 构建", "开始", commit=commit, cwd=str(work), git=git, wsl=wsl)
     _ = subprocess.run(
         [git, "archive", "--format=tar", f"--output={work / 'jchsend-source.tar'}", commit, "tools/jchsend"],
-        cwd=ROOT, env=environment, check=True, timeout=30,
+        cwd=ROOT,
+        env=environment,
+        check=True,
+        timeout=30,
     )
+    prepare = "set -eu; export LC_ALL=C; unset CC; tar -xf jchsend-source.tar"
+    command = f"{prepare}; sh tools/jchsend/build.sh {SENDER_NAME}; readelf -W -h -d -V {SENDER_NAME}"
     result = subprocess.run(
-        [wsl, "--cd", str(work), "--exec", "sh", "-c",
-         'set -eu; export LC_ALL=C; unset CC; tar -xf jchsend-source.tar; '
-         'sh tools/jchsend/build.sh jchsend; readelf -W -h -d -V jchsend'],
-        env=environment, stdout=subprocess.PIPE, encoding="utf-8", errors="replace", check=True, timeout=120,
+        [wsl, "--cd", str(work), "--exec", "sh", "-c", command],
+        env=environment,
+        stdout=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        timeout=120,
     )
     verify_sender_elf(result.stdout)
     expected = digest(work / SENDER_NAME)
-    journal.event("CentOS 7 构建", "已核对 ELF 与 glibc", commit=commit, exit_code=result.returncode,
-                  size=expected.size, sha256=expected.sha256)
+    journal.event(
+        "CentOS 7 构建",
+        "已核对 ELF 与 glibc",
+        commit=commit,
+        exit_code=result.returncode,
+        size=expected.size,
+        sha256=expected.sha256,
+    )
     return expected
 
 
@@ -194,27 +221,35 @@ def retained_sender(record_path: Path) -> Digest | None:
 
 
 def build_official(
-    original: Path, version: str, before: str, journal: Journal, *, include_linux: bool,
+    original: Path,
+    version: str,
+    before: str,
+    journal: Journal,
+    *,
+    include_linux: bool,
 ) -> tuple[Record, Path, Digest | None]:
     work = original.parent / "scratch"
     staging = work / original.name
     commit = subprocess.check_output(
         [executable("git"), "rev-parse", "--verify", "HEAD^{commit}"],
-        cwd=ROOT, env=child_environment(), encoding="ascii", timeout=30,
+        cwd=ROOT,
+        env=child_environment(),
+        encoding="ascii",
+        timeout=30,
     ).strip()
     sender = build_sender(work, commit, journal) if include_linux else None
     if sender is None:
         journal.event("CentOS 7 构建", "NOT RUN", reason="未指定 --include-linux")
-    invoke_package(staging, ["-CnbOfficial", "-ExpectedVersion", version, "-CnbPreviousIndex", before],
-                   gh_metadata=dependency_metadata(journal))
-    path = staging / RECORD_NAME
-    data = mapping(parse_json(path.read_text(encoding="utf-8-sig")))
-    suffix = text(data.get("suffix"))
-    require(suffix_version(suffix) == version and data.get("commit") == commit
-            and data.get("cnb_previous_index") == before, "本轮正式记录与版本、源码提交或前序不一致。")
-    installer = staging / f"{INSTALLER_PREFIX}{suffix}.exe"
-    require({file.name for file in staging.iterdir()} == {RECORD_NAME, installer.name},
-            "本轮 Windows 输出不是唯一 EXE 和记录。")
+    invoke_package(
+        staging,
+        ["-CnbOfficial", "-ExpectedVersion", version, "-CnbPreviousIndex", before],
+        gh_metadata=dependency_metadata(journal),
+    )
+    path, installer, data = fresh_windows_output(staging, version)
+    require(
+        data.get("commit") == commit and data.get("cnb_previous_index") == before,
+        "本轮正式记录与源码提交或前序不一致。",
+    )
     if sender is not None:
         _ = (work / SENDER_NAME).rename(staging / SENDER_NAME)
         data["jchsend"] = {"size_bytes": sender.size, "sha256": sender.sha256}
@@ -232,8 +267,13 @@ def prepare_verification(group: str) -> None:
     actual = digest(installer)
     suffix = installer.stem.removeprefix(INSTALLER_PREFIX)
     record = {
-        "schema_version": 1, "verify_group": group, "version": suffix_version(suffix), "suffix": suffix,
-        "configuration": "Release", "perf_tracing": False, "target": TARGET,
+        "schema_version": 1,
+        "verify_group": group,
+        "version": suffix_version(suffix),
+        "suffix": suffix,
+        "configuration": "Release",
+        "perf_tracing": False,
+        "target": TARGET,
         "installer": {"name": installer.name, "size_bytes": actual.size, "sha256": actual.sha256},
     }
     path = work / RECORD_NAME
@@ -242,12 +282,20 @@ def prepare_verification(group: str) -> None:
 
 
 def write_pom(
-    work: Path, repo: Maven, artifact: str, version: str, *, extension: str = "exe", seal: str | None = None,
+    work: Path,
+    repo: Maven,
+    artifact: str,
+    *,
+    extension: str = "exe",
+    record: Record | None = None,
 ) -> Path:
     pom = work / f"{artifact}.pom"
-    properties = "" if seal is None else (
-        f"  <properties><jchtools.release.record-sha256>{seal}</jchtools.release.record-sha256></properties>\n"
-    )
+    version = SNAPSHOT
+    properties = ""
+    if record is not None:
+        version = record.version
+        tag = "jchtools.release.record-sha256"
+        properties = f"  <properties><{tag}>{record.seal}</{tag}></properties>\n"
     _ = pom.write_text(
         f"""<project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
@@ -292,7 +340,7 @@ def publish_debug(repo: Maven, work: Path, journal: Journal) -> None:
     dist.mkdir(parents=True, exist_ok=True)
     installer = installer.rename(dist / installer.name)
     metadata = snapshot_metadata(repo, work, "latest", "exe", datetime.now(UTC).strftime("%Y%m%d%H%M%S"))
-    repo.put(DEBUG_FILE.removesuffix(".exe") + ".pom", write_pom(work, repo, "latest", SNAPSHOT))
+    repo.put(DEBUG_FILE.removesuffix(".exe") + ".pom", write_pom(work, repo, "latest"))
     repo.put(DEBUG_FILE, installer)
     repo.put(f"latest/{SNAPSHOT}/maven-metadata.xml", metadata)
     print(f"CNB 调试快照已上传：{repo.base}/{DEBUG_FILE}，本地 {expected.size} B，SHA-256 {expected.sha256}")
@@ -318,6 +366,12 @@ class CnbRelease:
     repo: Maven
     work: Path
     journal: Journal
+    resume: bool
+    repair: bool
+
+    @property
+    def retry(self) -> bool:
+        return self.resume or self.repair
 
     def send(self, coordinate: str, source: Path, *, immutable: bool, etag: str | None = None) -> None:
         self.journal.event("CNB 上传", "写入前", coordinate=coordinate)
@@ -345,79 +399,111 @@ class CnbRelease:
         before = read_index(self.repo, self.work)
         require(before is None or key > version_key(before.version), "CNB 正式版本已登记或回退，取消构建。")
         artifacts = (release_file(version), sender_file(version)) if include_linux else (release_file(version),)
-        locations = tuple(path for coordinate in artifacts for path in (coordinate.rsplit(".", 1)[0] + ".pom", coordinate))
+        locations = tuple(
+            path for coordinate in artifacts for path in (coordinate.rsplit(".", 1)[0] + ".pom", coordinate)
+        )
         with ThreadPoolExecutor(max_workers=len(locations)) as pool:
             for location, present in zip(locations, pool.map(self.repo.exists, locations), strict=True):
                 require(not present, f"CNB 正式坐标已占用，取消构建：{location}。")
         identity = previous_identity(before)
-        self.journal.event("CNB 正式预检", "已核对", version=version, previous_index=identity,
-                           previous_version=before.version if before else None)
+        self.journal.event(
+            "CNB 正式预检",
+            "已核对",
+            version=version,
+            previous_index=identity,
+            previous_version=before.version if before else None,
+        )
         return identity
 
     def artifact(
-        self, record: Record, coordinate: str, source: Path, expected: Digest, *, retry: bool, allow_upload: bool,
+        self,
+        record: Record,
+        coordinate: str,
+        source: Path,
+        expected: Digest,
+        *,
+        allow_upload: bool,
     ) -> None:
         artifact = coordinate.split("/", 1)[0]
         stem, extension = coordinate.rsplit(".", 1)
         pom_coordinate = stem + ".pom"
-        pom = write_pom(self.work, self.repo, artifact, record.version, extension=extension, seal=record.seal)
+        pom = write_pom(self.work, self.repo, artifact, extension=extension, record=record)
         # 新正式发布已在持锁预检中确认坐标为空；不可覆盖上传防止其后被抢占。
-        inspect = retry or self.repo.verify_group is not None
+        inspect = self.retry or self.repo.verify_group is not None
         present = inspect and self.repo.exists(coordinate)
-        require(not present or retry, f"{coordinate} 已存在；使用同一记录与原件显式续办或修复。")
+        require(not present or self.retry, f"{coordinate} 已存在；使用同一记录与原件显式续办或修复。")
         require(present or allow_upload, f"找不到 {coordinate}，索引修复禁止重传。")
         pom_present = inspect and self.matches_metadata(pom_coordinate, pom)
         require(not present or pom_present, f"{coordinate} 缺少所属记录的 POM。")
-        require(not pom_present or retry, f"{pom_coordinate} 已存在；须显式续办同一原件。")
+        require(not pom_present or self.retry, f"{pom_coordinate} 已存在；须显式续办同一原件。")
         if not present:
             if not pom_present:
                 self.send(pom_coordinate, pom, immutable=True)
             self.send(coordinate, source, immutable=True)
         if artifact == SENDER_ARTIFACT:
             path = self.work / "sender-readback"
-            require(self.repo.get(coordinate, path, expected.size) and digest(path) == expected,
-                    f"{coordinate} 匿名回读的长度或 SHA-256 与本次原件不符。")
+            require(
+                self.repo.get(coordinate, path, expected.size) and digest(path) == expected,
+                f"{coordinate} 匿名回读的长度或 SHA-256 与本次原件不符。",
+            )
             state = "已匿名回读并核对"
         else:
             state = "已确认存在，记录匹配" if present else "上传成功"
-        self.journal.event("CNB 原件", state, coordinate=coordinate, local_size=expected.size,
-                           local_sha256=expected.sha256)
+        self.journal.event(
+            "CNB 原件", state, coordinate=coordinate, local_size=expected.size, local_sha256=expected.sha256
+        )
 
     def advance(self, before: Index | None, candidate: Index) -> None:
         if before is None:
             # 注册固定 Maven 快照，JSON 内容最后写；失败恢复不回写旧索引。
-            self.ensure_file(INDEX_FILE.removesuffix(".json") + ".pom",
-                             write_pom(self.work, self.repo, "stable-index", SNAPSHOT, extension="json"))
-            self.ensure_file(f"stable-index/{SNAPSHOT}/maven-metadata.xml",
-                             snapshot_metadata(self.repo, self.work, "stable-index", "json", STAMP.replace(".", "")))
+            self.ensure_file(
+                INDEX_FILE.removesuffix(".json") + ".pom",
+                write_pom(self.work, self.repo, "stable-index", extension="json"),
+            )
+            self.ensure_file(
+                f"stable-index/{SNAPSHOT}/maven-metadata.xml",
+                snapshot_metadata(self.repo, self.work, "stable-index", "json", STAMP.replace(".", "")),
+            )
         require(read_index(self.repo, self.work) == before, "CNB 前序索引在发布期间发生变化，已停止写入。")
         path = self.work / "stable-index.json"
         _ = path.write_bytes(candidate.raw)
         self.send(INDEX_FILE, path, immutable=before is None, etag=before.etag if before else None)
         current = read_index(self.repo, self.work)
         if current is None or not current.identifies(candidate):
-            self.journal.event("CNB 正式索引", "未确认；保留当前远端指向",
-                               observed_version=current.version if current else None)
+            self.journal.event(
+                "CNB 正式索引", "未确认；保留当前远端指向", observed_version=current.version if current else None
+            )
             message = "CNB 索引未指向本原件；用同一记录先回读再续办，绝不回滚远端。"
             raise RuntimeError(message)
         require(current.raw == candidate.raw, "CNB 索引回读字节与本次提交不同。")
 
-    def publish(
-        self, record: Record, installer: Path, record_path: Path, sender: Digest | None, *, retry: bool, repair: bool,
-    ) -> None:
+    def publish(self, record: Record, installer: Path, record_path: Path, sender: Digest | None) -> None:
         before = read_index(self.repo, self.work)
         candidate = Index.candidate(record.version, record.expected)
-        indexed = check_current(before, candidate, retry=retry)
+        indexed = check_current(before, candidate, retry=self.retry)
         if self.repo.verify_group is None and not indexed:
-            require(previous_identity(before) == record.cnb_previous_index,
-                    "CNB 前序索引与本轮原记录不同；停止发布，不覆盖当前指向。")
-        self.journal.event("CNB 前序索引", "已匿名核对", observed_version=before.version if before else None,
-                           candidate=record.version, repair=repair, resume=retry)
-        allow_upload = not (repair or indexed)
-        self.artifact(record, release_file(record.version), installer, record.expected, retry=retry, allow_upload=allow_upload)
+            require(
+                previous_identity(before) == record.cnb_previous_index,
+                "CNB 前序索引与本轮原记录不同；停止发布，不覆盖当前指向。",
+            )
+        self.journal.event(
+            "CNB 前序索引",
+            "已匿名核对",
+            observed_version=before.version if before else None,
+            candidate=record.version,
+            repair=self.repair,
+            resume=self.retry,
+        )
+        allow_upload = not (self.repair or indexed)
+        self.artifact(record, release_file(record.version), installer, record.expected, allow_upload=allow_upload)
         if sender is not None:
-            self.artifact(record, sender_file(record.version), record_path.with_name(SENDER_NAME), sender,
-                          retry=retry, allow_upload=allow_upload)
+            self.artifact(
+                record,
+                sender_file(record.version),
+                record_path.with_name(SENDER_NAME),
+                sender,
+                allow_upload=allow_upload,
+            )
         if not indexed:
             self.advance(before, candidate)
         index_url = f"{self.repo.base}/{INDEX_FILE}"
@@ -427,8 +513,15 @@ class CnbRelease:
             if sender is not None:
                 downloads["jchsend"] = f"{self.repo.base}/{sender_file(record.version)}"
             result = "上传及索引已确认，未回下载 EXE"
-            self.journal.event("CNB 正式发布", result, version=record.version, size=record.expected.size,
-                               sha256=record.expected.sha256, index=index_url, downloads=downloads)
+            self.journal.event(
+                "CNB 正式发布",
+                result,
+                version=record.version,
+                size=record.expected.size,
+                sha256=record.expected.sha256,
+                index=index_url,
+                downloads=downloads,
+            )
             confirm_delivery(self.journal, record, "cnb", result, index_url)
         else:
             self.journal.event("隔离联调", "CNB 上传与索引已确认；未操作正式指向", group=self.repo.verify_group)
@@ -446,11 +539,15 @@ class Arguments(argparse.Namespace):
 
 
 def parse_arguments() -> Arguments:
-    parser = argparse.ArgumentParser(description="发布 CNB Windows 安装包；默认不编译 Linux 发送端。", allow_abbrev=False)
+    parser = argparse.ArgumentParser(
+        description="发布 CNB Windows 安装包；默认不编译 Linux 发送端。", allow_abbrev=False
+    )
     mode = parser.add_mutually_exclusive_group()
     _ = mode.add_argument("--release", action="store_true", help="本机正式构建并发布；原件参数用于续办或仅修复索引")
     _ = mode.add_argument("--prepare-verification", action="store_true", help="仅生成隔离组使用的原件和记录")
-    _ = parser.add_argument("--include-linux", action="store_true", help="仅用于新正式发布，同时编译并发布 CentOS 7 发送端")
+    _ = parser.add_argument(
+        "--include-linux", action="store_true", help="仅用于新正式发布，同时编译并发布 CentOS 7 发送端"
+    )
     _ = parser.add_argument("--verify-group", help="隔离验证组 verify<8 到 32 位小写十六进制>；不写生产组")
     installer = parser.add_mutually_exclusive_group()
     _ = installer.add_argument("--installer", type=Path, help="指定续办或隔离联调的原安装包")
@@ -491,22 +588,27 @@ def run_release(args: Arguments, work: Path, journal: Journal) -> None:
             record_path = work / "original" / RECORD_NAME
             sender = None
         repo = Maven(args.verify_group, credentials(), journal)
-        release = CnbRelease(repo, work / "scratch", journal)
+        release = CnbRelease(repo, work / "scratch", journal, resume=args.resume, repair=args.repair_index is not None)
         if record is None:
             version = app_version()
             before = release.preflight(version, include_linux=args.include_linux)
             reject_retained_original(work.parent, version)
-            journal.event("正式构建", "开始", version=version, record=str(record_path), include_linux=args.include_linux)
+            journal.event(
+                "正式构建", "开始", version=version, record=str(record_path), include_linux=args.include_linux
+            )
             record, installer, sender = build_official(
-                record_path.parent, version, before, journal, include_linux=args.include_linux,
+                record_path.parent,
+                version,
+                before,
+                journal,
+                include_linux=args.include_linux,
             )
         if installer is None:
             message = "没有提供原安装包。"
             raise RuntimeError(message)
         journal.identify(record)
         journal.event("原件留存", "已核对", installer=str(installer.resolve()), record=str(record_path.resolve()))
-        repair = args.repair_index is not None
-        release.publish(record, installer, record_path, sender, retry=args.resume or repair, repair=repair)
+        release.publish(record, installer, record_path, sender)
 
 
 def main() -> None:

@@ -400,9 +400,7 @@ var Protocol, ProtocolTarget, IconTarget: String;
 begin
   InspectActivation(ProtocolTarget, IconTarget);
   Protocol := '{#UpdateProtocolKey}\shell\open\command';
-  if (ProtocolTarget <> '') and (SameText(ProtocolTarget, ActivationCommand(ActiveDir)) or
-    ((EntryDir <> '') and (SameText(ProtocolTarget, ActivationCommand(EntryDir)) or
-    SameText(ProtocolTarget, ActivationCommand(EntryRoot))))) then
+  if OwnsActivation(ProtocolTarget, ActivationProtocol, ActivationUninstall) then
   begin
     RemoveOwnedValue('{#UpdateProtocolKey}', '', 'URL:秒启工具箱更新');
     RemoveOwnedValue('{#UpdateProtocolKey}', 'URL Protocol', '');
@@ -412,9 +410,7 @@ begin
     RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}\shell');
     RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}');
   end;
-  if (IconTarget <> '') and (SameText(IconTarget, ActiveDir + '\' + DesktopExe) or
-    ((EntryDir <> '') and (SameText(IconTarget, EntryDir + '\' + DesktopExe) or
-    SameText(IconTarget, EntryRoot + '\' + DesktopExe)))) then
+  if OwnsActivation(IconTarget, ActivationIcon, ActivationUninstall) then
   begin
     RemoveOwnedValue('{#UpdateAppIdKey}', 'DisplayName', '秒启工具箱');
     RemoveOwnedValue('{#UpdateAppIdKey}', 'IconUri', IconTarget);

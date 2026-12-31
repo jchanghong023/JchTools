@@ -11,14 +11,16 @@ use super::{
     Sample,
 };
 
+mod output;
 mod recovery;
+
+use super::gateway::ClientResponse;
+use output::Output;
 
 const ROUTING_WINDOW: Duration = Duration::from_secs(60);
 const RENT: Duration = Duration::from_secs(30);
 const ACCOUNTING_BACKOFF: Duration = Duration::from_secs(5);
 const PHASE: Duration = Duration::from_secs(60);
-const BUFFER_BYTES: usize = 32 * 1024 * 1024;
-const BUFFER_CHUNKS: usize = 32 * 1024;
 
 pub(super) struct Pool {
     ledger: Arc<Ledger>,
@@ -941,11 +943,12 @@ impl Pool {
         &self,
         employee: &str,
         request: Uuid,
-        body: &Value,
+        response: ClientResponse<'_>,
         deadline: Instant,
         emit: &mut dyn FnMut(Value) -> bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Fault> {
+        let body = response.body();
         let input = Input {
             employee,
             request,
@@ -972,6 +975,7 @@ impl Pool {
             (version, candidates)
         };
         let mut last_failure = None;
+        let mut output = Output::new(response, Some(request), emit);
         loop {
             input.check(self.clock.now())?;
             let slot = self
@@ -1002,7 +1006,6 @@ impl Pool {
                     fault
                 })?;
             candidates.remove(&slot.id);
-            let mut output = Output::new(body, emit);
             let result = match self.attempt_with_refresh(&slot, &input, &mut output) {
                 Ok(()) => Ok(()),
                 Err(AttemptFault::Node(fault)) => Err(fault),
@@ -1016,7 +1019,7 @@ impl Pool {
                     self.lock().stats.success += 1;
                     return Ok(());
                 }
-                Err(fault) if output.committed || !can_switch(fault) => return Err(fault),
+                Err(fault) if !can_switch(fault) || !output.prepare_replay() => return Err(fault),
                 Err(Fault::Busy) if last_failure.is_some() => (),
                 Err(fault) => last_failure = Some(fault),
             }
@@ -1030,8 +1033,7 @@ impl Pool {
         output: &mut Output<'_>,
     ) -> Result<(), AttemptFault> {
         let result = self.attempt(slot, input, false, output);
-        if result == Err(AttemptFault::Node(Fault::Auth)) && !output.committed {
-            output.reset();
+        if result == Err(AttemptFault::Node(Fault::Auth)) && output.prepare_replay() {
             self.attempt(slot, input, true, output)
         } else {
             result
@@ -1157,7 +1159,7 @@ impl Pool {
                     }
                     Event::Refreshing if started && !refreshing && finished.is_none() => {
                         if let Ok(now) = active() {
-                            if retry || output.committed {
+                            if retry || output.handed_off() {
                                 rejected.set(Some(Fault::Auth));
                             } else {
                                 refreshing = true;
@@ -1211,7 +1213,7 @@ impl Pool {
         let result = fault.map_or_else(
             || match (finished, transport) {
                 (Some((_, Some(Fault::Auth))), _) if !retry && !refreshing => {
-                    Err(if output.committed {
+                    Err(if output.handed_off() {
                         Fault::Auth
                     } else {
                         Fault::RefreshFailed
@@ -1249,7 +1251,7 @@ impl Pool {
                 node = %slot.id,
                 retry,
                 started,
-                committed = output.committed,
+                committed = output.handed_off(),
                 elapsed_ms = %self.clock.now().saturating_duration_since(now).as_millis(),
                 ?fault,
                 "共享尝试失败"
@@ -1288,90 +1290,6 @@ impl Input<'_> {
         } else {
             Ok(())
         }
-    }
-}
-
-struct Output<'a> {
-    stream: bool,
-    include_usage: bool,
-    committed: bool,
-    chunks: Vec<Value>,
-    bytes: usize,
-    emit: &'a mut dyn FnMut(Value) -> bool,
-}
-
-impl<'a> Output<'a> {
-    fn new(body: &Value, emit: &'a mut dyn FnMut(Value) -> bool) -> Self {
-        Self {
-            stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
-            include_usage: body
-                .pointer("/stream_options/include_usage")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            committed: false,
-            chunks: Vec::new(),
-            bytes: 0,
-            emit,
-        }
-    }
-
-    fn push(&mut self, chunk: Value) -> Result<(), Fault> {
-        if self.stream {
-            let choices = chunk
-                .get("choices")
-                .and_then(Value::as_array)
-                .ok_or(Fault::Broken)?;
-            if choices.is_empty()
-                && (!self.include_usage || chunk.get("usage").is_none_or(Value::is_null))
-            {
-                return Ok(());
-            }
-            // 回调可能已写入响应头，即使随后发送正文失败也不可换机。
-            self.committed = true;
-            return if (self.emit)(chunk) {
-                Ok(())
-            } else {
-                Err(Fault::Cancelled)
-            };
-        }
-        if self.chunks.len() >= BUFFER_CHUNKS {
-            return Err(Fault::Broken);
-        }
-        let mut budget = Budget(BUFFER_BYTES - self.bytes);
-        serde_json::to_writer(&mut budget, &chunk).map_err(|_| Fault::Broken)?;
-        self.bytes = BUFFER_BYTES - budget.0;
-        self.chunks.push(chunk);
-        Ok(())
-    }
-
-    fn reset(&mut self) {
-        self.chunks.clear();
-        self.bytes = 0;
-    }
-
-    fn flush(&mut self, input: &Input<'_>, clock: &dyn Clock) -> Result<(), Fault> {
-        for chunk in self.chunks.drain(..) {
-            input.check(clock.now())?;
-            if !(self.emit)(chunk) {
-                return Err(Fault::Cancelled);
-            }
-        }
-        input.check(clock.now())
-    }
-}
-
-struct Budget(usize);
-impl std::io::Write for Budget {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(data.len())
-            .ok_or(std::io::ErrorKind::OutOfMemory)?;
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

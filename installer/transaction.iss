@@ -4,6 +4,8 @@ const
   InstallMarker = 2;
   StampKey = '"build_stamp_utc"';
 type
+  TActivationKind = (ActivationProtocol, ActivationIcon);
+  TActivationScope = (ActivationUpgrade, ActivationUninstall);
   TTrackedFile = record
     Path, Digest: String;
     Kind: Integer;
@@ -371,29 +373,42 @@ begin
   Result := '"' + Dir + '\' + DesktopExe + '" --update-activation "%1"';
 end;
 
-procedure GuardActivationIdentity(Protocol: Boolean);
+function ActivationMatches(const Target, Dir: String; Kind: TActivationKind): Boolean;
+begin
+  if Kind = ActivationProtocol then Result := SameText(Target, ActivationCommand(Dir))
+  else Result := SameText(Target, Dir + '\' + DesktopExe);
+end;
+
+function OwnsActivation(const Target: String; Kind: TActivationKind; Scope: TActivationScope): Boolean;
+begin
+  Result := False;
+  if Target = '' then Exit;
+  Result := ActivationMatches(Target, ActiveDir, Kind);
+  // 卸载只认活动目录和已核实的原入口记录，不采信升级时探测的旧位置。
+  if not Result and (Scope = ActivationUpgrade) and (PreviousDir <> '') then
+    Result := ActivationMatches(Target, PreviousDir, Kind) or ActivationMatches(Target, PreviousRoot, Kind);
+  if not Result and (EntryDir <> '') then
+    Result := ActivationMatches(Target, EntryDir, Kind) or ActivationMatches(Target, EntryRoot, Kind);
+end;
+
+procedure GuardActivationIdentity(Kind: TActivationKind);
 var
   Target: String;
 begin
-  if Protocol then
+  if Kind = ActivationProtocol then
   begin
     if RegistryKeyMissing('{#UpdateProtocolKey}') then Exit;
     Target := ExistingValue('{#UpdateProtocolKey}\shell\open\command', '');
-    if SameText(Target, ActivationCommand(ActiveDir)) then Exit;
-    if (PreviousDir <> '') and (SameText(Target, ActivationCommand(PreviousDir)) or
-      SameText(Target, ActivationCommand(PreviousRoot))) then Exit;
-    if (EntryDir <> '') and (SameText(Target, ActivationCommand(EntryDir)) or
-      SameText(Target, ActivationCommand(EntryRoot))) then Exit;
-    RaiseException('更新通知协议已有其他归属，未接管现有入口。');
+  end
+  else
+  begin
+    if RegistryKeyMissing('{#UpdateAppIdKey}') then Exit;
+    Target := ExistingValue('{#UpdateAppIdKey}', 'IconUri');
   end;
-  if RegistryKeyMissing('{#UpdateAppIdKey}') then Exit;
-  Target := ExistingValue('{#UpdateAppIdKey}', 'IconUri');
-  if SameText(Target, ActiveDir + '\' + DesktopExe) then Exit;
-  if (PreviousDir <> '') and (SameText(Target, PreviousDir + '\' + DesktopExe) or
-    SameText(Target, PreviousRoot + '\' + DesktopExe)) then Exit;
-  if (EntryDir <> '') and (SameText(Target, EntryDir + '\' + DesktopExe) or
-    SameText(Target, EntryRoot + '\' + DesktopExe)) then Exit;
-  RaiseException('更新通知标识已有其他归属，未接管现有入口。');
+  if OwnsActivation(Target, Kind, ActivationUpgrade) then Exit;
+  if Kind = ActivationProtocol then
+    RaiseException('更新通知协议已有其他归属，未接管现有入口。')
+  else RaiseException('更新通知标识已有其他归属，未接管现有入口。');
 end;
 
 function LegacyCliOwnership: Boolean;
@@ -679,14 +694,14 @@ begin
   UpdateShortcuts;
   RegisterValue('{#UninstallKey}', 'DisplayIcon', Target);
   try
-    GuardActivationIdentity(False);
+    GuardActivationIdentity(ActivationIcon);
     RegisterValue('{#UpdateAppIdKey}', 'DisplayName', '秒启工具箱');
     RegisterValue('{#UpdateAppIdKey}', 'IconUri', Target);
   except
     Log('通知标识保持不变：' + GetExceptionMessage);
   end;
   try
-    GuardActivationIdentity(True);
+    GuardActivationIdentity(ActivationProtocol);
     RegisterValue('{#UpdateProtocolKey}', '', 'URL:秒启工具箱更新');
     RegisterValue('{#UpdateProtocolKey}', 'URL Protocol', '');
     RegisterValue('{#UpdateProtocolKey}\shell\open\command', '', ActivationCommand(ActiveDir));

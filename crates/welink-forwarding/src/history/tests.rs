@@ -69,8 +69,8 @@ fn does_not_fall_back_to_another_group() {
     )
     .unwrap();
     assert_eq!(
-        History::select(db, PathBuf::new()).err().as_deref(),
-        Some(NO_GROUP)
+        History::select(db, PathBuf::new()).err(),
+        Some(Cause::GroupUnavailable.failure(NO_GROUP))
     );
 }
 
@@ -147,15 +147,12 @@ fn empty_history_and_invalid_message_requests_do_not_advance() {
     let history = history(fixture());
     assert_eq!(history.tail().unwrap(), 0);
     assert!(history.after(0).unwrap().is_empty());
-    assert_eq!(history.messages(&[]).err().as_deref(), Some(INVALID_IDS));
-    assert_eq!(history.messages(&[0]).err().as_deref(), Some(INVALID_IDS));
+    for ids in [&[][..], &[0], &[3, 0]] {
+        assert_eq!(history.messages(ids).err(), Some(Cause::Incomplete.failure(INVALID_IDS)));
+    }
     assert_eq!(
-        history.messages(&[3, 0]).err().as_deref(),
-        Some(INVALID_IDS)
-    );
-    assert_eq!(
-        history.messages(&[9]).err().as_deref(),
-        Some("待发记录缺失，已保留待发编号")
+        history.messages(&[9]).err(),
+        Some(Cause::Incomplete.failure("待发记录缺失，已保留待发编号"))
     );
 }
 
@@ -174,7 +171,7 @@ fn message_projection_handles_empty_time_unclosed_cdata_and_bad_time() {
     assert_eq!(messages[0].time, 0);
     assert_eq!(messages[0].text, "");
     assert_eq!(messages[1].time, 1000);
-    assert_eq!(history.messages(&[2]).err().as_deref(), Some(QUERY_FAILED));
+    assert_eq!(history.messages(&[2]).err(), Some(Failure::history(QUERY_FAILED)));
     // Repeating an id cannot be satisfied by a single stored row.
     assert!(history.messages(&[3, 3]).is_err());
 }
@@ -183,8 +180,8 @@ fn message_projection_handles_empty_time_unclosed_cdata_and_bad_time() {
 #[test]
 fn native_open_rejects_an_empty_key_before_touching_the_client() {
     assert_eq!(
-        History::open(" \t ").err().as_deref(),
-        Some("未配置 WeLink DB Key，请前往设置")
+        History::open(" \t ").err(),
+        Some(Cause::Key.failure("未配置 WeLink DB Key，请前往设置"))
     );
 }
 
@@ -197,17 +194,13 @@ fn native_database_open_reports_missing_component_and_bad_path() {
     let database = root.path().join("history.db");
     let missing_dll = root.path().join("missing-component.dll");
     assert_eq!(
-        native::Database::open(&database, &missing_dll, "synthetic")
-            .err()
-            .as_deref(),
-        Some(native::SDK_FAILED)
+        native::Database::open(&database, &missing_dll, "synthetic").err(),
+        Some(Cause::ClientInstall.failure(native::SDK_FAILED))
     );
     let invalid_utf8 = PathBuf::from(std::ffi::OsString::from_wide(&[0xD800]));
     assert_eq!(
-        native::Database::open(&invalid_utf8, &missing_dll, "synthetic")
-            .err()
-            .as_deref(),
-        Some(native::NO_HISTORY)
+        native::Database::open(&invalid_utf8, &missing_dll, "synthetic").err(),
+        Some(Failure::history(native::NO_HISTORY))
     );
 }
 

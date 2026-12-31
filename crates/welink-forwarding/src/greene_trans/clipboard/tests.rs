@@ -79,7 +79,7 @@ fn configure_reports_busy_lease_discover_failure_and_bad_state() {
         &state,
         &fixture_lease(root),
         || None,
-        || Err("synthetic discover failure".into()),
+        || Err(crate::Cause::TransferInstall.failure("synthetic discover failure")),
     );
     assert_eq!(
         undiscovered.err().as_deref(),

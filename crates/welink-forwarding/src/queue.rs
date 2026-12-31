@@ -1,5 +1,6 @@
 //! 单写者待发状态：先记录采集，再确认上传；失败不改变游标或在途批次身份。
 
+use crate::{Cause, Failure};
 use chrono::Local;
 use jchtools_foundation::logging;
 use serde::{Deserialize, Serialize};
@@ -53,12 +54,12 @@ fn storage<T>(path: &Path, verb: &str, action: impl FnOnce() -> io::Result<T>) -
     result
 }
 
-fn load(path: &Path) -> Result<Option<Pending>, String> {
+fn load(path: &Path) -> Result<Option<Pending>, Failure> {
     match storage(path, "read", || fs::read(path)) {
         Ok(bytes) => {
             let value: Pending = serde_json::from_slice(&bytes).map_err(|error| {
                 tracing::warn!(event = "welink_queue_invalid", path = %path.display(), kind = ?error.classify(), line = error.line(), "无法解析 WeLink 待发状态");
-                "待发状态无效，未修改原文件".to_string()
+                Cause::Incomplete.failure("待发状态无效，未修改原文件")
             })?;
             if !ordered(&value.next)
                 || value.current.as_ref().is_some_and(|batch| !batch.valid())
@@ -69,12 +70,12 @@ fn load(path: &Path) -> Result<Option<Pending>, String> {
                     .zip(value.next.first())
                     .is_some_and(|(last, first)| last >= first)
             {
-                return Err("待发记录顺序或文件名无效，未修改原文件".into());
+                return Err(Cause::Incomplete.failure("待发记录顺序或文件名无效，未修改原文件"));
             }
             Ok(Some(value))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err("无法读取 WeLink 待发状态，请检查状态目录权限".into()),
+        Err(_) => Err(Failure::storage("无法读取 WeLink 待发状态，请检查状态目录权限")),
     }
 }
 
@@ -107,7 +108,7 @@ impl Batch {
 }
 
 impl Queue {
-    pub(super) fn open(root: &Path, account: &Path, group: &str) -> Result<Self, String> {
+    pub(super) fn open(root: &Path, account: &Path, group: &str) -> Result<Self, Failure> {
         let state = root.join("pending.json");
         let pending = load(&state)?.unwrap_or_else(|| Pending {
             account: account.to_owned(),
@@ -121,7 +122,7 @@ impl Queue {
             .eq_ignore_ascii_case(account.as_os_str())
             || pending.group != group
         {
-            return Err("待发消息属于其他账号或群，请恢复原账号和群".into());
+            return Err(Cause::AccountChanged.failure("待发消息属于其他账号或群，请恢复原账号和群"));
         }
         Ok(Self {
             state,
@@ -132,7 +133,7 @@ impl Queue {
     }
 
     pub(super) fn stored_count(root: &Path) -> Result<usize, String> {
-        Ok(load(&root.join("pending.json"))?
+        Ok(load(&root.join("pending.json")).map_err(|error| error.reason)?
             .as_ref()
             .map_or(0, Pending::count))
     }
@@ -179,8 +180,8 @@ impl Queue {
     pub(super) fn pack(
         &mut self,
         now: Duration,
-        make_zip: impl FnOnce(&[u64], &Path) -> Result<(), String>,
-    ) -> Result<Option<PathBuf>, String> {
+        make_zip: impl FnOnce(&[u64], &Path) -> Result<(), Failure>,
+    ) -> Result<Option<PathBuf>, Failure> {
         self.pack_at(now, Local::now().timestamp_millis(), make_zip)
     }
 
@@ -188,14 +189,14 @@ impl Queue {
         &mut self,
         now: Duration,
         timestamp: i64,
-        make_zip: impl FnOnce(&[u64], &Path) -> Result<(), String>,
-    ) -> Result<Option<PathBuf>, String> {
+        make_zip: impl FnOnce(&[u64], &Path) -> Result<(), Failure>,
+    ) -> Result<Option<PathBuf>, Failure> {
         if self.pending.current.is_none()
             && !self.pending.next.is_empty()
             && (self.recovered != 0 || now >= self.quiet_until)
         {
             if !(1_000_000_000_000..=9_999_999_999_999).contains(&timestamp) {
-                return Err("系统时间无法生成有效的 WeLink 批次名".into());
+                return Err(Cause::Other.failure("系统时间无法生成有效的 WeLink 批次名"));
             }
             let mut ids = std::mem::take(&mut self.pending.next);
             if self.recovered != 0 && self.recovered < ids.len() {
@@ -211,33 +212,33 @@ impl Queue {
                     batch.ids.append(&mut self.pending.next);
                     self.pending.next = batch.ids;
                 }
-                return Err(error);
+                return Err(Failure::storage(error));
             }
             self.recovered = 0;
         }
         let Some(batch) = self.pending.current.as_ref() else {
             return Ok(None);
         };
-        let root = self.state.parent().ok_or("WeLink 待发目录不存在")?;
+        let root = self.state.parent().ok_or_else(|| Failure::storage("WeLink 待发目录不存在"))?;
         let zip = root.join(&batch.file);
         let exists =
-            storage(&zip, "stat", || zip.try_exists()).map_err(|_| "无法检查 WeLink 待发 ZIP")?;
+            storage(&zip, "stat", || zip.try_exists()).map_err(|_| Failure::storage("无法检查 WeLink 待发 ZIP"))?;
         if batch.ready && !exists {
             tracing::error!(event = "welink_batch_unavailable", batch = %batch.file, stage = "locate_zip", decision = "preserve_queue", upload_started = false, "已备妥的待发包丢失，不能安全重试");
-            return Err("待发 ZIP 已丢失，无法安全重试；已保留待发状态".into());
+            return Err(Cause::Incomplete.failure("待发 ZIP 已丢失，无法安全重试；已保留待发状态"));
         }
         if !exists {
             let tmp = storage(root, "create_zip_temp", || {
                 tempfile::NamedTempFile::new_in(root)
             })
-            .map_err(|_| "无法创建 WeLink 临时包")?;
+            .map_err(|_| Failure::storage("无法创建 WeLink 临时包"))?;
             let tmp = tmp.into_temp_path();
             make_zip(&batch.ids, tmp.as_ref())?;
             storage(&zip, "publish_zip", || {
                 fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
                 tmp.persist_noclobber(&zip).map_err(|error| error.error)
             })
-            .map_err(|_| "无法保存 WeLink 待发 ZIP")?;
+            .map_err(|_| Failure::storage("无法保存 WeLink 待发 ZIP"))?;
         }
         if !batch.ready {
             tracing::info!(
@@ -255,7 +256,7 @@ impl Queue {
                 if let Some(batch) = self.pending.current.as_mut() {
                     batch.ready = false;
                 }
-                return Err(error);
+                return Err(Failure::storage(error));
             }
         }
         Ok(Some(zip))

@@ -2,7 +2,7 @@
 
 use super::*;
 use rusqlite::Connection;
-use std::{cell::Cell, io::Read, rc::Rc};
+use std::{cell::{Cell, RefCell}, io::Read, rc::Rc};
 
 struct HistoryFixture<'a> {
     db: Rc<Connection>,
@@ -61,6 +61,7 @@ struct Fixture<'a> {
     paused: Cell<bool>,
     waits: Cell<usize>,
     disconnected: Cell<bool>,
+    held_queue: RefCell<Option<fs::File>>,
     recover: bool,
     on_wait: Option<fn(&Fixture<'_>, &Status)>,
 }
@@ -86,6 +87,7 @@ impl<'a> Fixture<'a> {
             paused: Cell::new(false),
             waits: Cell::new(0),
             disconnected: Cell::new(false),
+            held_queue: RefCell::new(None),
             recover: true,
             on_wait: None,
         }
@@ -107,7 +109,7 @@ impl<'a> Forwarding for Fixture<'a> {
         credentials::secret_from_plain(b" synthetic key ".to_vec())
     }
 
-    fn transmitter(&self) -> Result<Self::Transmitter, String> {
+    fn transmitter(&self) -> Result<Self::Transmitter, Failure> {
         self.stop_at("transmitter");
         Ok(self.receipt.clone())
     }
@@ -117,7 +119,7 @@ impl<'a> Forwarding for Fixture<'a> {
         Ok((!self.disconnected.get()).then_some(71))
     }
 
-    fn open_history(&self, key: &str) -> Result<history::History<Self::Db>, String> {
+    fn open_history(&self, key: &str) -> Result<history::History<Self::Db>, Failure> {
         assert_eq!(key, "synthetic key");
         self.stop_at("open");
         history::History::select(
@@ -134,15 +136,18 @@ impl<'a> Forwarding for Fixture<'a> {
         transmitter: Self::Transmitter,
         path: &Path,
         _state: &Mutex<RunState>,
-    ) -> Result<(), ClipboardFailure> {
+    ) -> Result<(), UploadFailure> {
         let attempt = UploadAttempt {
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             bytes: fs::read(path).unwrap(),
         };
         let mut attempts = transmitter.attempts.lock().unwrap();
+        let fail = attempts.iter().filter(|prior| prior.name == attempt.name).count() < transmitter.failures;
         attempts.push(attempt);
-        if attempts.len() <= transmitter.failures {
-            Err(ClipboardFailure::Unconfirmed("fixture did not confirm the batch".into()))
+        if fail {
+            Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(
+                "fixture did not confirm the batch".into(),
+            )))
         } else {
             Ok(())
         }
@@ -407,7 +412,7 @@ fn offline_client_and_mismatched_queue_owner_cannot_start_collecting() {
     fixture.disconnected.set(true);
     assert_eq!(
         forward(&run, &fixture).unwrap_err(),
-        "请先启动并登录 WeLink"
+        Cause::Login.failure("请先启动并登录 WeLink")
     );
 
     fixture.disconnected.set(false);
@@ -415,7 +420,7 @@ fn offline_client_and_mismatched_queue_owner_cannot_start_collecting() {
     queue.append(&[3], || Duration::ZERO).unwrap();
     assert_eq!(
         forward(&run, &fixture).unwrap_err(),
-        "待发消息属于其他账号或群，请恢复原账号和群"
+        Cause::AccountChanged.failure("待发消息属于其他账号或群，请恢复原账号和群")
     );
     assert_eq!(Queue::stored_count(&run.root).unwrap(), 1);
     assert!(fixture.receipt.attempts.lock().unwrap().is_empty());
@@ -435,7 +440,7 @@ fn startup_releases_lease_and_keeps_current_failure_without_replaying_it_on_rest
             || Ok(true),
             || Lease::named(&name),
             || Ok(root.to_owned()),
-            |_| Err("fixture failure during initialization".into()),
+            |_| Err(Cause::Other.failure("fixture failure during initialization")),
         )
         .unwrap();
     assert_eq!(started.phase, Phase::Starting);
@@ -479,12 +484,17 @@ fn changed_group_requires_immediate_attention_and_clears_without_an_upload() {
             assert_eq!(status.phase, Phase::Retrying);
             assert!(status.error.as_deref().unwrap().contains("账号或群已变更"));
             assert_eq!(status.recovering_secs, None);
+            let reply = serde_json::to_string(status).unwrap();
+            let received = crate::request_with(crate::Action::Status, |_| Ok(reply)).unwrap();
+            assert!(received.reminder().unwrap().contains("原账号"));
+            assert_eq!(received.label(), "需要处理");
             fixture.db.execute_batch("UPDATE RecordTab SET GROUPID='7'").unwrap();
             fixture.elapsed.set(CLIENT_POLL * 2);
         }
         _ => {
             assert_eq!(status.phase, Phase::Running);
             assert_eq!(status.error, None);
+            assert_eq!(status.reminder(), None);
             fixture.run.request_stop();
         }
     });
@@ -515,6 +525,7 @@ fn stopping_before_a_failed_append_recovers_warns_about_unsaved_messages() {
                     assert_eq!(status.phase, Phase::Retrying);
                     assert_eq!(status.pending, 0);
                     assert!(status.error.as_deref().unwrap().contains("保存"));
+                    assert!(status.reminder().unwrap().contains("磁盘空间"));
                     fs::remove_dir(pending).unwrap();
                     if !fixture.recover {
                         fixture.run.request_stop();
@@ -537,6 +548,7 @@ fn stopping_before_a_failed_append_recovers_warns_about_unsaved_messages() {
         if recover {
             assert!(stopped.error.is_none());
         } else {
+            assert!(stopped.reminder().unwrap().contains("不会自动补发"));
             assert!(stopped.error.unwrap().contains("新消息未保存"));
         }
         assert!(Controller::stored_status(temp.path()).unwrap().error.is_none());
@@ -570,6 +582,15 @@ fn retry_wait_collects_each_second_and_stops_before_next_submission() {
             Phase::Retrying => {
                 let elapsed = seconds - 5;
                 assert_eq!(status.recovering_secs, Some(elapsed));
+                if elapsed == 59 || elapsed == 60 {
+                    let reply = serde_json::to_string(status).unwrap();
+                    let received = crate::request_with(crate::Action::Status, |_| Ok(reply)).unwrap();
+                    if elapsed == 59 {
+                        assert!(received.reminder().is_none());
+                    } else {
+                        assert!(received.reminder().unwrap().contains("GreeneTrans"));
+                    }
+                }
                 assert_eq!(Queue::stored_count(&fixture.run.root).unwrap() as u64, elapsed + 1);
                 let expected = [0, 5, 15, 35, 65, 95].partition_point(|&t| t <= elapsed);
                 assert_eq!(fixture.receipt.attempts.lock().unwrap().len(), expected);
@@ -592,4 +613,104 @@ fn retry_wait_collects_each_second_and_stops_before_next_submission() {
     assert_eq!(stopped.pending, 125);
     assert_eq!(stopped.recovering_secs, None);
     assert_eq!(stopped.error.as_deref(), Some("fixture did not confirm the batch"));
+    assert!(stopped.reminder().unwrap().contains("GreeneTrans"));
+}
+
+#[test]
+fn confirmed_upload_resets_the_next_batch_delay_and_recovery_clock() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = starting(temp.path().into());
+    let mut fixture = Fixture::new(&run);
+    fixture.receipt.failures = 2;
+    fixture.on_wait = Some(|fixture, status| {
+        let count = fixture.receipt.attempts.lock().unwrap().len();
+        let seconds = fixture.elapsed.get().as_secs();
+        match (status.phase, count) {
+            (Phase::Uploading, _) => thread::yield_now(),
+            (Phase::Running, 0 | 3) => {
+                assert_eq!(status.pending, 0);
+                assert_eq!(status.recovering_secs, None);
+                assert_eq!(status.reminder(), None);
+                fixture.db.execute(
+                    "INSERT INTO RecordTab VALUES(?1, 1740000001000, 'message', '', '', '7', 'redomp')",
+                    [if count == 0 { 42 } else { 43 }],
+                ).unwrap();
+            }
+            (Phase::Batching, _) => fixture.elapsed.set(fixture.elapsed.get() + Duration::from_secs(5)),
+            (Phase::Retrying, 1 | 2 | 4) => {
+                let (expected, recovery, delay) = match count {
+                    1 => (5, 0, 5),
+                    2 => (10, 5, 10),
+                    _ => (25, 0, 5),
+                };
+                assert_eq!(seconds, expected);
+                assert_eq!(status.recovering_secs, Some(recovery));
+                fixture.elapsed.set(Duration::from_secs(seconds + delay));
+            }
+            (Phase::Retrying, 5) => {
+                assert_eq!(seconds, 30);
+                assert_eq!(status.recovering_secs, Some(5));
+                fixture.run.request_stop();
+            }
+            other => panic!("意外的批次状态：{other:?}"),
+        }
+    });
+    forward(&run, &fixture).unwrap();
+    let attempts = fixture.receipt.attempts.lock().unwrap();
+    assert!(attempts[0].name.ends_with("_42_42.zip"));
+    assert!(attempts[3].name.ends_with("_43_43.zip"));
+    assert_eq!(attempts[3], attempts[4]);
+}
+
+#[test]
+fn confirmed_batch_retries_only_local_save_and_keeps_the_next_messages() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let temp = tempfile::tempdir().unwrap();
+    let run = starting(temp.path().into());
+    let mut fixture = Fixture::new(&run);
+    fixture.receipt.failures = 0;
+    let mut queue = Queue::open(&run.root, &run.root.join("fixture-account"), "7").unwrap();
+    queue.append(&[38], || Duration::ZERO).unwrap();
+    let zip = queue.pack(Duration::from_secs(5), |_, path| {
+        fs::write(path, b"original").map_err(|error| Failure::storage(error.to_string()))
+    }).unwrap().unwrap();
+    queue.append(&[39, 40], || Duration::ZERO).unwrap();
+    drop(queue);
+    *fixture.held_queue.borrow_mut() = Some(fs::OpenOptions::new().read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(run.root.join("pending.json")).unwrap());
+    fixture.on_wait = Some(|fixture, status| {
+        let root = &fixture.run.root;
+        if status.last_upload.is_some() {
+            assert!(fixture.paused.get());
+            assert!(status.last_upload.as_deref().unwrap().ends_with("上传成功"));
+            assert_eq!(status.pending, 2);
+            assert!(status.error.is_none());
+            fixture.run.request_stop();
+        } else if status.error.is_some() {
+            assert!(status.reminder().unwrap().contains("磁盘空间"));
+            assert_eq!(Queue::stored_count(root).unwrap(), 3);
+            assert_eq!(fixture.receipt.attempts.lock().unwrap().len(), 1);
+            // 保持锁再轮询一次；松锁后暂停采集和新提交，但允许在途确认落盘。
+            if fixture.waits.replace(1) != 0 {
+                fixture.paused.set(true);
+                drop(fixture.held_queue.take());
+            }
+        } else {
+            thread::yield_now();
+        }
+    });
+    forward(&run, &fixture).unwrap();
+    let attempts = fixture.receipt.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].bytes, b"original");
+    assert!(!zip.exists());
+    assert_eq!(Queue::stored_count(&run.root).unwrap(), 2);
+    let mut recovered = Queue::open(&run.root, &run.root.join("fixture-account"), "7").unwrap();
+    recovered.pack(Duration::ZERO, |ids, path| {
+        assert_eq!(ids, [39, 40]);
+        fs::write(path, b"next").map_err(|error| Failure::storage(error.to_string()))
+    }).unwrap().unwrap();
 }

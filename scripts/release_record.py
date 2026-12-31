@@ -141,12 +141,33 @@ class Record:
 
     def identity(self) -> dict[str, object]:
         source = {"release_id": self.release_id} if self.release_id else {"github_release_id": self.github_release_id}
-        return {"version": self.version, "commit": self.commit, "installer": self.installer,
-                "record_sha256": self.seal, "size": self.expected.size, "sha256": self.expected.sha256, **source}
+        return {
+            "version": self.version,
+            "commit": self.commit,
+            "installer": self.installer,
+            "record_sha256": self.seal,
+            "size": self.expected.size,
+            "sha256": self.expected.sha256,
+            **source,
+        }
 
     def verify_installer(self, installer: Path) -> None:
         require(installer.name == self.installer, f"原件文件名不符，预期 {self.installer}。")
         require(digest(installer) == self.expected, "原安装包的长度或 SHA-256 与发布记录不符。")
+
+
+def fresh_windows_output(directory: Path, version: str) -> tuple[Path, Path, dict[str, object]]:
+    """核对本轮 Windows 输出；渠道补齐记录后仍须用 load_record 核验原件并封存摘要."""
+    path = directory / RECORD_NAME
+    data = mapping(parse_json(path.read_text(encoding="utf-8-sig")))
+    suffix = text(data.get("suffix"))
+    require(suffix_version(suffix) == version, "产物与预检版本不一致。")
+    installer = directory / f"{INSTALLER_PREFIX}{suffix}.exe"
+    require(
+        {file.name for file in directory.iterdir()} == {RECORD_NAME, installer.name},
+        "本轮 Windows 输出不是唯一 EXE 和记录。",
+    )
+    return path, installer, data
 
 
 def load_record(path: Path, installer: Path, group: str | None = None, *, local_cnb: bool = False) -> Record:
@@ -169,21 +190,36 @@ def load_record(path: Path, installer: Path, group: str | None = None, *, local_
     elif group is None:
         commit, github_id, previous, supersede = validate_official(data, version)
     else:
-        require(data.get("verify_group") == group
-                and not any(key in data for key in ("origin", *CNB_IDENTITY_FIELDS, *GITHUB_IDENTITY_FIELDS)),
-                "隔离组不符；禁止混用正式和隔离记录。")
-    record = Record(hashlib.sha256(raw).hexdigest(), version, suffix, name,
-                    Digest.parse(package.get("size_bytes"), package.get("sha256")), commit,
-                    github_release_id=github_id, github_previous=previous, supersede=supersede,
-                    release_id=release_id, cnb_previous_index=previous_index)
+        require(
+            data.get("verify_group") == group
+            and not any(key in data for key in ("origin", *CNB_IDENTITY_FIELDS, *GITHUB_IDENTITY_FIELDS)),
+            "隔离组不符；禁止混用正式和隔离记录。",
+        )
+    record = Record(
+        hashlib.sha256(raw).hexdigest(),
+        version,
+        suffix,
+        name,
+        Digest.parse(package.get("size_bytes"), package.get("sha256")),
+        commit,
+        github_release_id=github_id,
+        github_previous=previous,
+        supersede=supersede,
+        release_id=release_id,
+        cnb_previous_index=previous_index,
+    )
     record.verify_installer(installer)
     return record
 
 
 def validate_official(data: dict[str, object], version: str) -> tuple[str, str, str, str]:
-    require(data.get("origin") == GITHUB_LOCAL_ORIGIN and data.get("repository") == REPOSITORY
-            and "verify_group" not in data and not any(key in data for key in CNB_IDENTITY_FIELDS),
-            "不是本仓 GitHub 本机正式发布记录。")
+    require(
+        data.get("origin") == GITHUB_LOCAL_ORIGIN
+        and data.get("repository") == REPOSITORY
+        and "verify_group" not in data
+        and not any(key in data for key in CNB_IDENTITY_FIELDS),
+        "不是本仓 GitHub 本机正式发布记录。",
+    )
     github_id = text(data.get("github_release_id"))
     require(RELEASE_ID.fullmatch(github_id), "GitHub 本机发布身份无效。")
     previous = text(data.get("github_previous"))
@@ -197,8 +233,12 @@ def validate_official(data: dict[str, object], version: str) -> tuple[str, str, 
 
 
 def validate_cnb_official(data: dict[str, object]) -> tuple[str, str, str]:
-    require(data.get("origin") == CNB_LOCAL_ORIGIN and "verify_group" not in data
-            and not any(key in data for key in GITHUB_IDENTITY_FIELDS), "不是 CNB 本机正式发布记录。")
+    require(
+        data.get("origin") == CNB_LOCAL_ORIGIN
+        and "verify_group" not in data
+        and not any(key in data for key in GITHUB_IDENTITY_FIELDS),
+        "不是 CNB 本机正式发布记录。",
+    )
     release_id = text(data.get("release_id"))
     require(RELEASE_ID.fullmatch(release_id), "CNB 本机发布身份无效。")
     previous_index = text(data.get("cnb_previous_index"))

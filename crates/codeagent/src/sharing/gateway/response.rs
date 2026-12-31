@@ -172,24 +172,54 @@ fn response_fields(fields: &mut Map<String, Value>, request: Uuid, model: &str, 
         .or_insert_with(|| json!(chrono::Utc::now().timestamp()));
 }
 
-pub(in crate::sharing) fn stream_chunk(
-    mut chunk: Value,
-    request: Uuid,
-    model: &str,
-    include_usage: bool,
-) -> Option<Value> {
-    let fields = chunk.as_object_mut()?;
-    if fields.get("choices")?.as_array()?.is_empty() {
-        if !include_usage || fields.get("usage")?.is_null() {
-            return None;
+#[derive(Clone, Copy)]
+pub(in crate::sharing) struct ClientResponse<'a> {
+    body: &'a Value,
+    // None 表示聚合；流式请求单独决定是否展示用量，不影响节点上报。
+    stream_usage: Option<bool>,
+}
+
+impl<'a> ClientResponse<'a> {
+    pub(in crate::sharing) fn new(body: &'a Value) -> Self {
+        Self {
+            body,
+            stream_usage: (body["stream"] == true)
+                .then(|| body["stream_options"]["include_usage"] == true),
         }
-    } else if include_usage {
-        fields.insert("usage".into(), Value::Null);
-    } else {
-        fields.remove("usage");
     }
-    response_fields(fields, request, model, "chat.completion.chunk");
-    Some(chunk)
+
+    pub(in crate::sharing) fn body(self) -> &'a Value {
+        self.body
+    }
+
+    pub(in crate::sharing) fn streaming(self) -> bool {
+        self.stream_usage.is_some()
+    }
+
+    pub(in crate::sharing) fn stream_chunk(
+        self,
+        mut chunk: Value,
+        request: Option<Uuid>,
+    ) -> Result<Option<Value>, Fault> {
+        let include_usage = self.stream_usage == Some(true);
+        let fields = chunk.as_object_mut().ok_or(Fault::Broken)?;
+        let choices = fields.get("choices").and_then(Value::as_array).ok_or(Fault::Broken)?;
+        if choices.is_empty() {
+            if !include_usage || fields.get("usage").is_none_or(Value::is_null) {
+                return Ok(None);
+            }
+        } else if include_usage {
+            fields.insert("usage".into(), Value::Null);
+        } else {
+            fields.remove("usage");
+        }
+        // 内部恢复试探只消费正文，不生成客户端响应字段。
+        if let Some(request) = request {
+            let model = self.body["model"].as_str().unwrap_or_default();
+            response_fields(fields, request, model, "chat.completion.chunk");
+        }
+        Ok(Some(chunk))
+    }
 }
 
 #[derive(Default)]

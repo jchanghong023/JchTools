@@ -100,7 +100,7 @@ fn request_model(
     pool.dispatch(
         EMPLOYEE,
         Uuid::new_v4(),
-        &json!({"model":model,"stream":stream}),
+        ClientResponse::new(&json!({"model":model,"stream":stream})),
         pool.clock.now() + Duration::from_secs(seconds),
         emit,
         &|| false,
@@ -1670,7 +1670,7 @@ fn missing_finish_distinguishes_node_failure_or_timeout_from_client_cancel() {
         let result = f.pool.dispatch(
             EMPLOYEE,
             Uuid::new_v4(),
-            &json!({"model":MODEL,"stream":true}),
+            ClientResponse::new(&json!({"model":MODEL,"stream":true})),
             f.clock.now() + Duration::from_secs(300),
             &mut |_| {
                 if fault == Fault::Cancelled {
@@ -1984,7 +1984,7 @@ fn streaming_usage_is_forwarded_only_when_requested_and_present() {
             f.pool.dispatch(
                 EMPLOYEE,
                 Uuid::new_v4(),
-                &json!({"model": MODEL, "stream": true, "stream_options": {"include_usage": include_usage}}),
+                ClientResponse::new(&json!({"model": MODEL, "stream": true, "stream_options": {"include_usage": include_usage}})),
                 f.clock.now() + Duration::from_secs(1),
                 &mut |value| {
                     results.push(value);

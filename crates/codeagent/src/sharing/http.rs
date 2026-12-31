@@ -552,8 +552,8 @@ fn chat<S: ConnStream>(
 ) -> io::Result<()> {
     let request = Uuid::new_v4();
     let model = body["model"].as_str().unwrap_or_default();
-    let streaming = body["stream"] == true;
-    let include = body["stream_options"]["include_usage"] == true;
+    let response = gateway::ClientResponse::new(body);
+    let streaming = response.streaming();
     let mut aggregate = gateway::Aggregator::default();
     let mut invalid = false;
     let mut peer = stream.clone_stream()?;
@@ -575,17 +575,14 @@ fn chat<S: ConnStream>(
     let result = rt.pool.dispatch(
         employee,
         request,
-        body,
+        response,
         deadline,
         &mut |chunk| {
             if !streaming {
                 invalid = aggregate.push(&chunk).is_err();
                 return !invalid;
             }
-            let Some(value) = gateway::stream_chunk(chunk, request, model, include) else {
-                return true;
-            };
-            write_error = output.event(&value).err();
+            write_error = output.event(&chunk).err();
             write_error.is_none()
         },
         &cancelled,

@@ -70,6 +70,11 @@ impl LaunchedChild for Child {
 }
 
 pub use clipboard::{ClipboardFailure, ClipboardTransfer, CLIPBOARD_ZIP};
+use crate::{Cause, Failure};
+
+/// 保留通道实际结果；只有黄区转发使用故障原因选择提醒和恢复时机。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UploadFailure(pub(super) Cause, pub(super) ClipboardFailure);
 pub const CLIPBOARD_UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
 use local_path::{final_path, is_reparse, resolve_local_path, same_path, verified_local_file};
 
@@ -131,11 +136,11 @@ pub(super) struct Transfer {
 }
 
 impl Transfer {
-    pub(super) fn configured() -> Result<Self, String> {
+    pub(super) fn configured() -> Result<Self, Failure> {
         Self::configured_with(Self::discover)
     }
 
-    fn configured_with(discover: impl FnOnce() -> Result<Self, String>) -> Result<Self, String> {
+    fn configured_with(discover: impl FnOnce() -> Result<Self, Failure>) -> Result<Self, Failure> {
         let operation_id = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
         tracing::info!(
             operation_id,
@@ -157,7 +162,7 @@ impl Transfer {
                     peer = "GreeneTrans",
                     stage = "configure",
                     outcome = "rejected",
-                    reason = reason.as_str(),
+                    reason = %reason,
                     "welink_transfer_result"
                 );
                 Err(reason)
@@ -165,20 +170,20 @@ impl Transfer {
         }
     }
 
-    fn discover() -> Result<Self, String> {
+    fn discover() -> Result<Self, Failure> {
         Self::discover_in(known_folder, || env::var_os("APPDATA").map(PathBuf::from))
     }
 
     fn discover_in(
         mut folder: impl FnMut(&windows_sys::core::GUID) -> Option<PathBuf>,
         inherited_appdata: impl FnOnce() -> Option<PathBuf>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Failure> {
         use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData};
 
-        let installed =
-            folder(&FOLDERID_ProgramFilesX86).ok_or("无法定位 Windows 的 GreeneTrans 安装目录")?;
+        let installed = folder(&FOLDERID_ProgramFilesX86)
+            .ok_or_else(|| Cause::TransferInstall.failure("无法定位 Windows 的 GreeneTrans 安装目录"))?;
         let appdata = folder(&FOLDERID_RoamingAppData)
-            .ok_or("当前用户的应用数据目录不可用，无法读取 GreeneTrans 日志")?;
+            .ok_or_else(|| Cause::TransferLog.failure("当前用户的应用数据目录不可用，无法读取 GreeneTrans 日志"))?;
         let inherited = inherited_appdata();
         Self::in_folders(&installed, &appdata, inherited.as_deref())
     }
@@ -187,25 +192,25 @@ impl Transfer {
         installed: &Path,
         appdata: &Path,
         inherited_appdata: Option<&Path>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Failure> {
         const INSTALL_ERROR: &str = "未找到本地安装的 GreeneTrans 客户端，请检查受管理安装";
         const PROFILE_ERROR: &str =
             "托盘后台的应用数据目录与当前 Windows 用户不一致，请退出整个工具箱后重新打开";
         let tool = installed
             .join("GreeneTransClient")
             .join("GreeneTransClientTool.exe");
-        let tool = verified_local_file(&tool).map_err(|_| INSTALL_ERROR)?;
+        let tool = verified_local_file(&tool).map_err(|_| Cause::TransferInstall.failure(INSTALL_ERROR))?;
         let log_path =
             |root: &Path| resolve_local_path(&root.join("GreeneTrans").join("log.txt"), true);
-        let log = log_path(appdata).map_err(|_| LOG_ERROR)?;
+        let log = log_path(appdata).map_err(|_| Cause::TransferLog.failure(LOG_ERROR))?;
         let inherited = inherited_appdata
-            .ok_or(PROFILE_ERROR)
-            .and_then(|folder| log_path(folder).map_err(|_| PROFILE_ERROR))?;
+            .and_then(|folder| log_path(folder).ok())
+            .ok_or_else(|| Cause::TransferProfile.failure(PROFILE_ERROR))?;
         if !same_path(&log, &inherited) {
-            return Err(PROFILE_ERROR.into());
+            return Err(Cause::TransferProfile.failure(PROFILE_ERROR));
         }
         // 允许首次使用时还没有日志；目录、不可读文件等不可用状态在采集前拒绝。
-        open_log(&log, false).map_err(|_| LOG_ERROR)?;
+        open_log(&log, false).map_err(|_| Cause::TransferLog.failure(LOG_ERROR))?;
         Ok(Self { tool, log })
     }
 
@@ -213,7 +218,7 @@ impl Transfer {
         &self,
         zip: &Path,
         launch: impl FnOnce(&mut Command) -> io::Result<Child>,
-    ) -> Result<(), ClipboardFailure> {
+    ) -> Result<(), UploadFailure> {
         self.invoke_with(zip, UploadKind::Forwarding, (PROCESS_TIMEOUT, CONFIRM_TIMEOUT), launch)
     }
 
@@ -225,7 +230,7 @@ impl Transfer {
         launch: impl FnOnce(&mut Command) -> io::Result<C>,
     ) -> Result<(), String> {
         self.invoke_with(zip, UploadKind::Forwarding, timeouts, launch)
-            .map_err(ClipboardFailure::into_reason)
+            .map_err(|failure| failure.1.into_reason())
     }
 
     fn invoke_with<C: LaunchedChild>(
@@ -234,7 +239,7 @@ impl Transfer {
         kind: UploadKind,
         timeouts: (Duration, Duration),
         launch: impl FnOnce(&mut Command) -> io::Result<C>,
-    ) -> Result<(), ClipboardFailure> {
+    ) -> Result<(), UploadFailure> {
         self.invoke_attempt(zip, kind, timeouts, launch, NEXT_OPERATION.fetch_add(1, Ordering::Relaxed))
     }
 
@@ -260,7 +265,7 @@ impl Transfer {
         (process_timeout, confirm_timeout): (Duration, Duration),
         launch: impl FnOnce(&mut Command) -> io::Result<C>,
         operation_id: u64,
-    ) -> Result<(), ClipboardFailure> {
+    ) -> Result<(), UploadFailure> {
         let forwarding_mode = matches!(kind, UploadKind::Forwarding);
         let component = if forwarding_mode { "welink_forwarding" } else { "red_zone_clipboard" };
         let started = Instant::now();
@@ -277,15 +282,15 @@ impl Transfer {
             "greene_trans_upload_request"
         );
         macro_rules! failed {
-            ($class:ident, $stage:literal, $kind:literal, $error:expr, $ ($fields:tt)*) => {{
+            ($class:ident, $cause:ident, $stage:literal, $kind:literal, $error:expr, $ ($fields:tt)*) => {{
                 tracing::warn!(operation_id, attempt = 1, component, peer = "GreeneTrans", stage = $stage, outcome = $kind, elapsed_ms = logging::elapsed_ms(started), $ ($fields)* "greene_trans_upload_result");
-                return Err(ClipboardFailure::$class($error.to_string()));
+                return Err(UploadFailure(Cause::$cause, ClipboardFailure::$class($error.to_string())));
             }};
         }
         let zip = match verified_local_file(zip) {
             Ok(path) => path,
             Err(error) => failed!(
-                NotStarted,
+                NotStarted, Storage,
                 "prepare",
                 "path_error",
                 "GreeneTrans 待发包路径不可用",
@@ -294,30 +299,30 @@ impl Transfer {
         };
         let Some(filename) = zip.file_name().and_then(OsStr::to_str) else {
             failed!(
-                NotStarted,
+                NotStarted, Storage,
                 "prepare",
                 "filename_error",
                 "GreeneTrans 待发包名称不可用",
             );
         };
         if matches!(kind, UploadKind::Clipboard) && filename != CLIPBOARD_ZIP {
-            failed!(NotStarted, "prepare", "unexpected_name", clipboard::NAME_ERROR,);
+            failed!(NotStarted, Storage, "prepare", "unexpected_name", clipboard::NAME_ERROR,);
         }
         // 两项功能的日志快照、实际提交、回执核实使用同一个整机独占。
         let _lease = match Self::invocation_lease(&self.log) {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 tracing::info!(operation_id, component, peer = "GreeneTrans", stage = "reserve", outcome = "busy", "greene_trans_upload_result");
-                return Err(ClipboardFailure::Deferred("GreeneTrans 正在处理其他上传，等待后重试"));
+                return Err(UploadFailure(Cause::Upload, ClipboardFailure::Deferred("GreeneTrans 正在处理其他上传，等待后重试")));
             }
-            Err(error) => failed!(NotStarted, "reserve", "lease_error", error,),
+            Err(error) => failed!(NotStarted, Upload, "reserve", "lease_error", error,),
         };
         // 黄区只记录新增日志起点，红区仍要求旧事务已结束。
         let mut receipt = match UploadConfirmation::at_boundary(&self.log, filename, !forwarding_mode) {
             Ok(receipt) => receipt,
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 failed!(
-                    NotStarted,
+                    NotStarted, Upload,
                     "snapshot_log",
                     "boundary_unverified",
                     if forwarding_mode {
@@ -328,7 +333,7 @@ impl Transfer {
                 );
             }
             Err(error) => failed!(
-                NotStarted,
+                NotStarted, TransferLog,
                 "snapshot_log",
                 "log_error",
                 LOG_ERROR,
@@ -337,7 +342,7 @@ impl Transfer {
         };
         let Some(batch_directory) = zip.parent() else {
             failed!(
-                NotStarted,
+                NotStarted, Storage,
                 "prepare",
                 "cwd_error",
                 "GreeneTrans 待发包目录不可用",
@@ -370,16 +375,16 @@ impl Transfer {
             Ok(child) => child,
             Err(error) if !forwarding_mode && error.kind() == io::ErrorKind::WouldBlock => {
                 tracing::warn!(operation_id, component, peer = "GreeneTrans", stage = "spawn", outcome = "clipboard_busy", "greene_trans_upload_result");
-                return Err(ClipboardFailure::ClipboardBusy);
+                return Err(UploadFailure(Cause::Upload, ClipboardFailure::ClipboardBusy));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => failed!(
-                NotStarted,
+                NotStarted, Other,
                 "spawn",
                 "cancelled",
                 "上传在启动前已停止",
             ),
             Err(error) => failed!(
-                NotStarted,
+                NotStarted, TransferInstall,
                 "spawn",
                 "spawn_error",
                 "无法启动 GreeneTrans，请检查受管理的客户端安装",
@@ -402,7 +407,7 @@ impl Transfer {
             match child.wait_step(remaining.min(CONFIRM_POLL)) {
                 Ok(ChildWait::Exited(Ok(status))) => break status,
                 Ok(ChildWait::Exited(Err(error))) => failed!(
-                    Unconfirmed,
+                    Unconfirmed, Upload,
                     "exit",
                     "wait_error",
                     "无法确认 GreeneTrans 上传工具的退出结果",
@@ -412,7 +417,7 @@ impl Transfer {
                 Ok(ChildWait::Running) if remaining.is_zero() => {
                     let cleanup_os_code = child.stop();
                     failed!(
-                        Unconfirmed,
+                        Unconfirmed, Upload,
                         "exit",
                         "process_timeout",
                         if !forwarding_mode && cleanup_os_code.is_some() {
@@ -435,7 +440,7 @@ impl Transfer {
                 Err(error) => {
                     let cleanup_os_code = child.stop();
                     failed!(
-                        Unconfirmed,
+                        Unconfirmed, Upload,
                         "exit",
                         "wait_error",
                         if !forwarding_mode && cleanup_os_code.is_some() {
@@ -480,7 +485,7 @@ impl Transfer {
                 }
                 Ok(Some(Receipt::Confirmed)) => break,
                 Ok(Some(Receipt::Rejected(code))) => failed!(
-                    Rejected,
+                    Rejected, Upload,
                     "confirmation",
                     "rejected",
                     if forwarding_mode {
@@ -502,7 +507,7 @@ impl Transfer {
                     );
                 }
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => failed!(
-                    Unconfirmed,
+                    Unconfirmed, Upload,
                     "confirmation",
                     "log_generation_unverified",
                     if !forwarding_mode {
@@ -513,7 +518,7 @@ impl Transfer {
                     pid,
                 ),
                 Err(error) => failed!(
-                    Unconfirmed,
+                    Unconfirmed, TransferLog,
                     "confirmation",
                     "log_error",
                     LOG_ERROR,
@@ -524,7 +529,7 @@ impl Transfer {
         }
         if !status.success() {
             failed!(
-                Unconfirmed,
+                Unconfirmed, Upload,
                 "confirmation",
                 "nonzero_exit_without_rejection",
                 "GreeneTrans 上传工具失败，请检查客户端",
@@ -533,7 +538,7 @@ impl Transfer {
             );
         }
         failed!(
-            Unconfirmed,
+            Unconfirmed, Upload,
             "confirmation",
             "confirmation_timeout",
             if !forwarding_mode {

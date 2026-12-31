@@ -140,7 +140,7 @@ impl Pool {
             text |= crate::sharing::gateway::probe_text(&chunk);
             true
         };
-        let mut output = Output::new(&body, &mut collect);
+        let mut output = Output::new(ClientResponse::new(&body), None, &mut collect);
         let attempt = self.attempt_with_refresh(&slot, &input, &mut output);
         let end = self.clock.now();
         let mut state = self.lock();

@@ -5,8 +5,8 @@ use tempfile::tempdir;
 
 const STAMP: i64 = 1_797_327_076_176;
 
-fn record(ids: &[u64], path: &Path) -> Result<(), String> {
-    fs::write(path, serde_json::to_vec(ids).unwrap()).map_err(|error| error.to_string())
+fn record(ids: &[u64], path: &Path) -> Result<(), Failure> {
+    fs::write(path, serde_json::to_vec(ids).unwrap()).map_err(|error| Failure::storage(error.to_string()))
 }
 
 // WF-03 / WF-04：第 0、3、6 秒发现的记录，最早第 11 秒成为同一包。
@@ -61,7 +61,7 @@ fn restart_keeps_original_archive_then_sends_later_records() {
     let mut resumed = Queue::open(root, account, "redomp").unwrap();
     let retry = resumed
         .pack_at(Duration::ZERO, STAMP + 1, |_, _| {
-            Err("不得重建已封包的内容".into())
+            panic!("不得重建已封包的内容")
         })
         .unwrap()
         .unwrap();
@@ -102,7 +102,7 @@ fn missing_published_archive_keeps_pending_state() {
     assert!(queue
         .pack_at(QUIET, STAMP + 1, record)
         .unwrap_err()
-        .contains("待发 ZIP 已丢失"));
+        .reason.contains("待发 ZIP 已丢失"));
     assert_eq!(Queue::stored_count(tmp.path()).unwrap(), 1);
     assert!(!original.exists());
 }
@@ -158,8 +158,8 @@ fn failed_zip_creation_keeps_the_same_batch_identity_for_retry() {
     let tmp = tempdir().unwrap();
     let mut queue = Queue::open(tmp.path(), Path::new("account"), "redomp").unwrap();
     queue.append(&[101, 102], || Duration::ZERO).unwrap();
-    let error = queue.pack_at(QUIET, STAMP, |_, _| Err("disk synthetic failure".into()));
-    assert_eq!(error.err().as_deref(), Some("disk synthetic failure"));
+    let error = queue.pack_at(QUIET, STAMP, |_, _| Err(Failure::storage("disk synthetic failure")));
+    assert_eq!(error.err(), Some(Failure::storage("disk synthetic failure")));
     assert_eq!(Queue::stored_count(tmp.path()).unwrap(), 2);
     let retried = queue
         .pack_at(QUIET, STAMP + 60_000, record)

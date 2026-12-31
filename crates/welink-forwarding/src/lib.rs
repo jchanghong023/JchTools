@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+mod recovery;
+pub use recovery::{control_advice, Cause, REMIND_AFTER};
+#[cfg(windows)]
+use recovery::Failure;
+
 #[cfg(windows)]
 mod credentials;
 #[cfg(windows)]
@@ -68,6 +73,9 @@ pub struct Status {
     pub last_message: Option<String>,
     pub last_upload: Option<String>,
     pub error: Option<String>,
+    /// 与旧版后台交换状态时仍可读取原有诊断字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
     /// 仅自动恢复中的故障计时；需要用户处理的问题不延迟提示。
     #[serde(default)]
     pub recovering_secs: Option<u64>,

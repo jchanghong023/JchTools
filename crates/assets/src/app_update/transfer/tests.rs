@@ -1,13 +1,47 @@
 #![allow(clippy::unwrap_used)]
 
 use std::cell::Cell;
-use std::io::Cursor;
 
 use super::*;
 use serde_json::{json, Value};
+use ureq::{http::Response, Body};
 
 const PAYLOAD: &[u8] = b"synthetic installer";
 const NEXT: &str = "200.0.0";
+
+fn offline_cnb(
+    dir: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(u64, u64),
+    installed: &str,
+    mut response: impl FnMut(&str) -> Result<Body, String>,
+) -> Result<Option<String>, String> {
+    check_repository(
+        dir,
+        cancel,
+        progress,
+        installed,
+        system_proxy::SystemProxy::default,
+        || Some("CNB".into()),
+        &mut |download, _, _, ensure| {
+            ensure()?;
+            let coordinate = download
+                .url()
+                .strip_prefix(REPOSITORY)
+                .unwrap()
+                .strip_prefix('/')
+                .unwrap();
+            response(coordinate).map(Response::new)
+        },
+    )
+}
+
+struct Broken;
+impl Read for Broken {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
+}
 
 fn index(version: &str, payload: &[u8]) -> Value {
     json!({
@@ -31,21 +65,21 @@ fn release_selection_compares_all_numeric_segments_and_rejects_other_channels() 
         ("1.9.9", "1.10.0", None),
         ("1.10.1", "1.10.0", Some("1.10.1")),
     ] {
-        let selected = check_with(
+        let selected = offline_cnb(
             dir.path(),
             &cancel,
             |_, _| {},
             installed,
-            |coordinate, _| {
+            |coordinate| {
                 if coordinate == INDEX {
-                    return Ok(Cursor::new(index(remote, PAYLOAD).to_string().into_bytes()));
+                    return Ok(Body::builder().data(index(remote, PAYLOAD).to_string()));
                 }
                 assert_eq!(Some(remote), update, "同版或旧版不得请求安装包");
                 assert_eq!(
                     coordinate,
                     format!("installer/{remote}/installer-{remote}.exe")
                 );
-                Ok(Cursor::new(PAYLOAD.to_vec()))
+                Ok(Body::builder().data(PAYLOAD))
             },
         )
         .unwrap();
@@ -94,14 +128,14 @@ fn release_selection_compares_all_numeric_segments_and_rejects_other_channels() 
             index("1.10.0", PAYLOAD)
         };
         candidate[field] = invalid;
-        let result = check_with(
+        let result = offline_cnb(
             dir.path(),
             &cancel,
             |_, _| {},
             "1.9.0",
-            |coordinate, _| {
+            |coordinate| {
                 assert_eq!(coordinate, INDEX, "无效清单不得请求安装包：{candidate}");
-                Ok(Cursor::new(candidate.to_string().into_bytes()))
+                Ok(Body::builder().data(candidate.to_string()))
             },
         );
         let error = result.expect_err("无效清单必须拒绝，而不是判定已是最新版");
@@ -116,16 +150,16 @@ fn only_a_valid_release_rollback_revokes_the_cached_installation() {
         let dir = temp.path();
         cache_fixture(dir, NEXT, PAYLOAD);
         let check = |body: Result<String, String>| {
-            check_with(
+            offline_cnb(
                 dir,
                 &AtomicBool::new(false),
                 |_, _| {},
                 APP_VERSION,
-                |coordinate, _| {
+                |coordinate| {
                     if coordinate != INDEX {
                         return Err("回退版本尚未同步".into());
                     }
-                    body.clone().map(Cursor::new)
+                    body.clone().map(|data| Body::builder().data(data))
                 },
             )
         };
@@ -135,7 +169,7 @@ fn only_a_valid_release_rollback_revokes_the_cached_installation() {
         }
         let result = check(Ok(index(release, PAYLOAD).to_string()));
         if release == "199.0.0" {
-            assert_eq!(result.unwrap_err(), "回退版本尚未同步");
+            assert_eq!(result.unwrap_err(), "CNB 更新请求未完成：回退版本尚未同步");
         } else {
             assert_eq!(result.unwrap(), None);
         }
@@ -160,18 +194,18 @@ fn failed_ready_index_publish_keeps_previous_update_and_retry_reuses_verified_do
     let new_index = index(RELEASE, new_payload).to_string();
     let downloaded = Cell::new(false);
     let check = || {
-        check_with(
+        offline_cnb(
             dir,
             &AtomicBool::new(false),
             |_, _| {},
             APP_VERSION,
-            |coordinate, _| {
+            |coordinate| {
                 if coordinate == INDEX {
-                    return Ok(Cursor::new(new_index.as_bytes()));
+                    return Ok(Body::builder().data(new_index.clone()));
                 }
                 assert_eq!(coordinate, "installer/201.0.0/installer-201.0.0.exe");
                 assert!(!downloaded.replace(true), "重试应复用已通过验证的安装包");
-                Ok(Cursor::new(new_payload.as_slice()))
+                Ok(Body::builder().data(new_payload.as_slice()))
             },
         )
     };
@@ -207,14 +241,14 @@ fn oversize_index_and_initial_cancellation_are_rejected_without_fetching_package
     let dir = tempfile::tempdir().unwrap();
     let cancel = AtomicBool::new(true);
     let fetches = Cell::new(0);
-    let error = check_with(
+    let error = offline_cnb(
         dir.path(),
         &cancel,
         |_, _| {},
         APP_VERSION,
-        |_, _| {
+        |_| {
             fetches.set(fetches.get() + 1);
-            Ok(Cursor::new(Vec::new()))
+            Err("不应发起请求".into())
         },
     )
     .expect_err("预置取消必须停止");
@@ -227,15 +261,15 @@ fn valid_package_is_recovered_and_reused_but_equal_length_tampering_is_rejected(
     let dir = tempfile::tempdir().unwrap();
     let cancel = AtomicBool::new(false);
     let package_requests = Cell::new(0);
-    let fetch = |coordinate: &str, _| {
+    let fetch = |coordinate: &str| {
         if coordinate == INDEX {
-            Ok(Cursor::new(index(NEXT, PAYLOAD).to_string().into_bytes()))
+            Ok(Body::builder().data(index(NEXT, PAYLOAD).to_string()))
         } else {
             package_requests.set(package_requests.get() + 1);
-            Ok(Cursor::new(PAYLOAD.to_vec()))
+            Ok(Body::builder().data(PAYLOAD))
         }
     };
-    let check = || check_with(dir.path(), &cancel, |_, _| {}, APP_VERSION, fetch);
+    let check = || offline_cnb(dir.path(), &cancel, |_, _| {}, APP_VERSION, fetch);
     assert_eq!(check().unwrap().as_deref(), Some(NEXT));
     assert_eq!(ready(dir.path()).unwrap().as_deref(), Some(NEXT));
     assert_eq!(check().unwrap().as_deref(), Some(NEXT));
@@ -264,7 +298,7 @@ fn invalid_or_cancelled_download_leaves_previous_update_ready_and_no_partial() {
         (&expected[..], "停止", true),
     ] {
         cancel.store(false, Ordering::Relaxed);
-        let result = check_with(
+        let result = offline_cnb(
             dir.path(),
             &cancel,
             |written, _| {
@@ -273,12 +307,12 @@ fn invalid_or_cancelled_download_leaves_previous_update_ready_and_no_partial() {
                 }
             },
             APP_VERSION,
-            |coordinate, _| {
-                Ok(Cursor::new(if coordinate == INDEX {
-                    index("201.0.0", expected).to_string().into_bytes()
+            |coordinate| {
+                Ok(if coordinate == INDEX {
+                    Body::builder().data(index("201.0.0", expected).to_string())
                 } else {
-                    body.to_vec()
-                }))
+                    Body::builder().data(body)
+                })
             },
         );
         assert!(result.unwrap_err().contains(reason));
@@ -366,29 +400,21 @@ fn reclaim_removes_stale_index_without_removing_unknown_directory() {
 
 #[test]
 fn broken_installer_stream_does_not_replace_previous_ready_package() {
-    struct Interrupted;
-    impl Read for Interrupted {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::ConnectionReset.into())
-        }
-    }
-
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     cache_fixture(dir, NEXT, PAYLOAD);
     fs::write(dir.join("installer.part"), b"stale").unwrap();
     let body = index("201.0.0", b"package").to_string();
-    let result = check_with(
+    let result = offline_cnb(
         dir,
         &AtomicBool::new(false),
         |_, _| {},
         APP_VERSION,
-        |coordinate, _| -> Result<Box<dyn Read + '_>, String> {
-
+        |coordinate| {
             if coordinate == INDEX {
-                Ok(Box::new(body.as_bytes()))
+                Ok(Body::builder().data(body.clone()))
             } else {
-                Ok(Box::new(Interrupted))
+                Ok(Body::builder().reader(Broken))
             }
         },
     );
@@ -399,7 +425,6 @@ fn broken_installer_stream_does_not_replace_previous_ready_package() {
 
 #[test]
 fn repository_redirect_never_replaces_verified_installer() {
-    use ureq::{http::Response, Body};
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let old = cache_fixture(dir, NEXT, PAYLOAD);
@@ -409,6 +434,7 @@ fn repository_redirect_never_replaces_verified_installer() {
         dir,
         &AtomicBool::new(false),
         |_, _| panic!("重定向正文不能作为安装包消费"),
+        APP_VERSION,
         || system_proxy::SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), None),
         || None,
         &mut |download, settings, _, ensure_running| {
@@ -451,6 +477,7 @@ fn cnb_override_downloads_verified_package_only_on_cache_miss() {
             dir.path(),
             &AtomicBool::new(false),
             |_, _| {},
+            APP_VERSION,
             || system_proxy::SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), None),
             || {
                 reads.set(reads.get() + 1);
@@ -499,14 +526,14 @@ fn install_wait_marker_yields_and_body_budget_scales_with_size() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(super::super::INSTALL_WAIT), b"").unwrap();
     let fetches = Cell::new(0);
-    let error = check_with(
+    let error = offline_cnb(
         dir.path(),
         &AtomicBool::new(false),
         |_, _| {},
         APP_VERSION,
-        |_, _| {
+        |_| {
             fetches.set(fetches.get() + 1);
-            Ok(Cursor::new(Vec::new()))
+            Err("不应发起请求".into())
         },
     )
     .expect_err("安装请求应让更新检查退出");
@@ -537,21 +564,27 @@ fn installer_wait_interrupts_an_in_flight_check_before_releasing_update_lock() {
 
 #[test]
 fn package_retry_reuses_index_coordinate_and_request_id_without_second_direct_attempt() {
-    use ureq::{http::Response, Body};
-    struct Broken;
-    impl Read for Broken {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::ConnectionReset.into())
-        }
-    }
-
-    for already_direct in [false, true] {
+    const PARTIAL: &[u8] = b"stale";
+    for (already_direct, cancel_retry) in [(false, false), (true, false), (false, true)] {
         let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let old = cache_fixture(dir, "199.0.0", b"previous");
+        let old_index = fs::read(dir.join(READY_INDEX)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let partial_written = Cell::new(0);
+        let retrying = Cell::new(false);
         let mut requests = Vec::new();
         let result = check_repository(
-            temp.path(),
-            &AtomicBool::new(false),
-            |_, _| {},
+            dir,
+            &cancel,
+            |written, _| {
+                if !retrying.get() {
+                    partial_written.set(written);
+                } else if cancel_retry && written > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            APP_VERSION,
             || system_proxy::SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), None),
             || Some("CNB".into()),
             &mut |download, _, id, _| {
@@ -564,12 +597,21 @@ fn package_retry_reuses_index_coordinate_and_request_id_without_second_direct_at
                 Ok(Response::new(if is_index {
                     Body::builder().data(index(NEXT, PAYLOAD).to_string())
                 } else if already_direct || download.endpoint().is_some() {
-                    Body::builder().reader(Broken)
+                    Body::builder().reader(PARTIAL.chain(Broken))
                 } else {
-                    Body::builder().data(PAYLOAD.to_vec())
+                    retrying.set(true);
+                    Body::builder().data(PAYLOAD)
                 }))
             },
         );
+        assert_eq!(partial_written.get(), PARTIAL.len() as u64, "中断前应已写入部分安装包");
+        assert!(!dir.join("installer.part").exists());
+        assert_eq!(fs::read(old).unwrap(), b"previous");
+        if already_direct || cancel_retry {
+            assert_eq!(fs::read(dir.join(READY_INDEX)).unwrap(), old_index);
+            assert_eq!(ready(dir).unwrap().as_deref(), Some("199.0.0"));
+            assert!(verified(dir, "199.0.0").is_ok());
+        }
         assert_eq!(requests[0].2, "proxy");
         assert!(requests[0].0.ends_with(".json"));
         assert!(requests[1].0.ends_with(".exe"));
@@ -577,7 +619,14 @@ fn package_retry_reuses_index_coordinate_and_request_id_without_second_direct_at
             assert!(result.unwrap_err().contains("读取安装包失败"));
             assert_eq!(requests.len(), 2, "已经回退后的流中断不得产生第三个请求");
         } else {
-            assert_eq!(result.unwrap().as_deref(), Some(NEXT));
+            if cancel_retry {
+                assert!(result.unwrap_err().contains("已停止"));
+            } else {
+                assert_eq!(result.unwrap().as_deref(), Some(NEXT));
+                assert_eq!(ready(dir).unwrap().as_deref(), Some(NEXT));
+                let (package, _) = verified(dir, NEXT).unwrap();
+                assert_eq!(fs::read(package).unwrap(), PAYLOAD);
+            }
             assert_eq!(requests.len(), 3);
             assert_eq!(requests[1].2, "proxy");
             assert_eq!(requests[2].2, "direct_fallback");
@@ -589,7 +638,6 @@ fn package_retry_reuses_index_coordinate_and_request_id_without_second_direct_at
 
 #[test]
 fn wrong_center_content_length_is_rejected_before_body_is_read() {
-    use ureq::{http::Response, Body};
     struct MustNotRead;
     impl Read for MustNotRead {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -601,6 +649,7 @@ fn wrong_center_content_length_is_rejected_before_body_is_read() {
         temp.path(),
         &AtomicBool::new(false),
         |_, _| panic!("不能开始写入不匹配的安装包"),
+        APP_VERSION,
         system_proxy::SystemProxy::default,
         || None,
         &mut |download, _, _, _| {
@@ -620,13 +669,6 @@ fn wrong_center_content_length_is_rejected_before_body_is_read() {
 #[cfg(windows)]
 #[test]
 fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
-    use ureq::Body;
-    struct Broken;
-    impl Read for Broken {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::ConnectionReset.into())
-        }
-    }
     type ProxyFn = dyn FnMut() -> system_proxy::SystemProxy;
     type Download<'a> = jchtools_foundation::download_http::Download<'a>;
     type Settings = jchtools_foundation::download_http::Settings;
@@ -669,6 +711,7 @@ fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
             dir,
             &AtomicBool::new(false),
             |_, _| {},
+            APP_VERSION,
             proxy,
             || Some("unknown".into()),
             &mut send,

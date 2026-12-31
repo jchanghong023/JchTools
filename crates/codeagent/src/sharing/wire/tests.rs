@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use super::super::gateway::ClientResponse;
 use super::super::test_stream::MemStream;
 use super::super::{day, ledger::Ledger, node::Node, scheduler::Pool, Config, Sample};
 use super::*;
@@ -213,7 +214,7 @@ fn a_quota_rejection_puts_the_node_in_cooldown_over_the_same_connection() {
             center.pool.dispatch(
                 "alice",
                 Uuid::new_v4(),
-                &json!({"model":MODEL}),
+                ClientResponse::new(&json!({"model":MODEL})),
                 Instant::now() + LIMIT,
                 &mut |_| panic!("rejected task emitted data"),
                 &|| false,
@@ -1207,7 +1208,7 @@ fn occupied_ip_preserves_stream_and_allows_handover() {
         .dispatch(
             "111111",
             Uuid::new_v4(),
-            &json!({"model":MODEL,"stream":true,"mode":"slow"}),
+            ClientResponse::new(&json!({"model":MODEL,"stream":true,"mode":"slow"})),
             Instant::now() + LIMIT,
             &mut |chunk| {
                 if count == 0 {
@@ -1327,7 +1328,7 @@ fn ws_backpressure_cancel_and_rejoin() {
         slow_rt.pool.dispatch(
             "111111",
             Uuid::new_v4(),
-            &body,
+            ClientResponse::new(&body),
             Instant::now() + LIMIT,
             &mut |chunk| {
                 assert_eq!(chunk["choices"][0]["delta"]["content"], "0");
@@ -1349,7 +1350,7 @@ fn ws_backpressure_cancel_and_rejoin() {
         rt.pool.dispatch(
             "222222",
             Uuid::new_v4(),
-            &body,
+            ClientResponse::new(&body),
             Instant::now() + LIMIT,
             &mut |chunk| {
                 reply = chunk;

@@ -11,7 +11,7 @@ use zip::{CompressionMethod, ZipArchive};
 
 use super::{
     attachment, copy_pack_data, decode_md5, local_time, pack_with_limit, safe_name,
-    zip_entry_overhead, Message,
+    zip_entry_overhead, Cause, Message,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -155,7 +155,7 @@ fn pack_rejects_empty_batches_and_invalid_message_times() -> TestResult {
     let temp = tempdir()?;
     let output = temp.path().join("batch.zip");
     assert_eq!(
-        pack_with_limit(temp.path(), &[], &output, 1024).unwrap_err(),
+        pack_with_limit(temp.path(), &[], &output, 1024).unwrap_err().reason,
         "没有可打包的 WeLink 消息"
     );
     let invalid = message(i64::MAX as u64, "text".into(), String::new());
@@ -164,7 +164,7 @@ fn pack_rejects_empty_batches_and_invalid_message_times() -> TestResult {
         ..invalid
     };
     assert_eq!(
-        pack_with_limit(temp.path(), &[invalid], &output, 1024).unwrap_err(),
+        pack_with_limit(temp.path(), &[invalid], &output, 1024).unwrap_err().reason,
         "WeLink 消息时间无效，无法创建待发包"
     );
     Ok(())
@@ -279,7 +279,7 @@ fn transcript_that_exceeds_budget_is_rejected_before_replacing_output() -> TestR
     let batch = [message(101, "转发正文".repeat(100), String::new())];
     assert_eq!(
         pack_with_limit(temp.path(), &batch, &output, 125).unwrap_err(),
-        "WeLink 消息包超出内网收件大小限制，未发送"
+        Cause::Oversize.failure("WeLink 消息包超出内网收件大小限制，未发送")
     );
     assert_eq!(fs::read(output)?, b"previous payload");
     Ok(())

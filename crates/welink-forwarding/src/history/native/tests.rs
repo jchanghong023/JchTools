@@ -74,7 +74,7 @@ unsafe extern "C" fn exec_fixture(
     unsafe { callback(context, 2, columns.as_mut_ptr(), null_mut()) }
 }
 
-fn connect(path: &CStr) -> Result<Database<()>, String> {
+fn connect(path: &CStr) -> Result<Database<()>, Failure> {
     Database::connect(
         path,
         "synthetic",
@@ -124,7 +124,7 @@ fn failed_open_key_and_timeout_close_partially_initialized_connections() {
         ),
         (c"busy-error", QUERY_FAILED),
     ] {
-        assert_eq!(connect(path).err().as_deref(), Some(expected));
+        assert_eq!(connect(path).err().unwrap().reason, expected);
     }
     assert_eq!(CLOSED.with(Cell::get), 3);
 }
@@ -150,9 +150,8 @@ fn account_directory_does_not_guess_between_existing_accounts() {
             || panic!("ambiguous account must be rejected before loading the driver"),
             |_, _, _| panic!("must not open either account"),
         )
-        .err()
-        .as_deref(),
-        Some(AMBIGUOUS_ACCOUNT)
+        .err(),
+        Some(Cause::MultipleAccounts.failure(AMBIGUOUS_ACCOUNT))
     );
     fs::remove_file(newer.join("history.db")).unwrap();
     let result = open_with(
@@ -181,9 +180,8 @@ fn account_directory_does_not_guess_between_existing_accounts() {
             || None,
             |_, _, _| panic!("missing driver must stop before opening"),
         )
-        .err()
-        .as_deref(),
-        Some("未找到已安装的 WeLink 数据库组件，请检查 WeLink 安装")
+        .err(),
+        Some(Cause::ClientInstall.failure("未找到已安装的 WeLink 数据库组件，请检查 WeLink 安装"))
     );
 }
 
@@ -292,7 +290,7 @@ fn refuses_a_local_dll_that_does_not_offer_the_database_interface() {
         &system.join("kernel32.dll"),
         "synthetic",
     );
-    assert_eq!(result.err().as_deref(), Some(SDK_FAILED));
+    assert_eq!(result.err(), Some(Cause::ClientInstall.failure(SDK_FAILED)));
 }
 
 #[test]
@@ -304,5 +302,5 @@ fn missing_history_does_not_probe_or_load_the_driver() {
         || panic!("no reason to load a driver without a history database"),
         |_, _, _| panic!("no usable database"),
     );
-    assert_eq!(absence.err().as_deref(), Some(NO_HISTORY));
+    assert_eq!(absence.err(), Some(Failure::history(NO_HISTORY)));
 }
