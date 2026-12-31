@@ -198,7 +198,7 @@ impl Runtime for SlintRuntime {
         System
     }
     fn exit_paused(&self) -> bool {
-        super::super::exit_paused()
+        super::super::exit_paused() || super::super::exit_stopping()
     }
     #[cfg(windows)]
     fn hide(&self, ui: &AppWindow) -> bool {

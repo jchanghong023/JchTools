@@ -25,7 +25,7 @@ pub(crate) use download::download_github_release_asset;
 pub use install::initialize;
 pub use readiness::{
     asset_root, pipe_name, readiness, readiness_at, worker_install_path, xberg_inference_ready,
-    xberg_inference_root,
+    xberg_inference_root, RecorderProperties,
 };
 
 #[cfg(test)]

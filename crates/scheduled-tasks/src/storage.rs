@@ -299,9 +299,14 @@ pub(crate) fn save_edit(task: &Task, update_enabled: bool) -> Result<i64> {
 fn stored_task(db: &Connection, id: i64) -> Result<(Task, Option<i64>)> {
     let (task, next) = db
         .query_row(
-            "SELECT config,enabled,next_run FROM tasks WHERE id=?1",
+            "SELECT config,enabled,next_run,valid_schedule FROM checked_tasks WHERE id=?1",
             [id],
-            |row| Ok((decode(row, 0, id, row.get(1)?), row.get(2)?)),
+            |row| {
+                if !row.get::<_, bool>(3)? {
+                    return Ok((Err("定时任务执行计划损坏".into()), None));
+                }
+                Ok((decode(row, 0, id, row.get(1)?), row.get(2)?))
+            },
         )
         .optional()
         .map_err(|_| "无法读取定时任务")?
@@ -337,7 +342,7 @@ pub(crate) fn delete(id: i64) -> Result<()> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| "无法删除定时任务")?;
     let running: Option<Option<i64>> = tx
-        .query_row("SELECT running_run FROM tasks WHERE id=?1", [id], |r| {
+        .query_row("SELECT active_run FROM checked_tasks WHERE id=?1", [id], |r| {
             r.get(0)
         })
         .optional()
@@ -399,7 +404,7 @@ pub(crate) fn request_stop(id: i64, run_id: i64) -> Result<()> {
     let db = open()?;
     let changed = db
         .execute(
-            "UPDATE tasks SET stop=1 WHERE id=?1 AND running_run=?2",
+            "UPDATE tasks SET stop=1 WHERE id=?1 AND (SELECT active_run FROM checked_tasks WHERE id=?1)=?2",
             params![id, run_id],
         )
         .map_err(|_| "无法请求停止任务")?;
@@ -433,14 +438,26 @@ impl Observer {
 fn list(db: &Connection) -> Result<Snapshot> {
     let (active, pid) = crate::service::status()?;
     let running = active && pid.is_some();
-    let mut statement = db.prepare_cached("SELECT t.id,t.config,t.enabled,t.next_run,t.running_run,(SELECT status FROM runs r WHERE r.task_id=t.id AND r.status<>'运行中' ORDER BY r.id DESC LIMIT 1) FROM tasks t ORDER BY t.id").map_err(|_| "无法读取任务列表")?;
+    let mut statement = db.prepare_cached(
+        "SELECT t.id,t.config,t.enabled IS NOT 0,t.next_run,t.active_run,
+                (SELECT status FROM runs r WHERE r.task_id=t.id AND r.status<>'运行中'
+                 ORDER BY r.id DESC LIMIT 1),t.valid_schedule
+         FROM checked_tasks t ORDER BY t.id",
+    ).map_err(|_| "无法读取任务列表")?;
     let rows = statement
         .query_map([], |r| {
+            let id = r.get::<_, i64>(0)?;
+            let enabled = r.get::<_, bool>(2)?;
+            let (config, next) = if r.get::<_, bool>(6)? {
+                (decode(r, 1, id, enabled), r.get::<_, Option<i64>>(3)?)
+            } else {
+                (Err("定时任务执行计划损坏".into()), None)
+            };
             Ok((
-                r.get::<_, i64>(0)?,
-                decode(r, 1, r.get(0)?, r.get(2)?),
-                r.get::<_, bool>(2)?,
-                r.get::<_, Option<i64>>(3)?,
+                id,
+                config,
+                enabled,
+                next,
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, Option<String>>(5)?,
             ))
@@ -687,8 +704,54 @@ fn read_log_with(
     })
 }
 
+pub(crate) fn save_pending_results(results: &[crate::runner::Completion]) -> Result<()> {
+    let path = data_dir()?.join("scheduled-tasks-results.json");
+    let pending = path.with_extension("pending");
+    remove_pending(&pending);
+    LogWriter { path, pending }.replace(|file| {
+        serde_json::to_writer(&mut *file, results)?;
+        file.sync_all()
+    }).map_err(|_| "无法暂存待补执行结果".to_string())?;
+    tracing::warn!(
+        event = "scheduled_results_staged", count = results.len(),
+        "退出时数据库不可写，已暂存执行结果，下次启动补写"
+    );
+    Ok(())
+}
+
+fn restore_pending_results(db: &mut Connection) -> Result<()> {
+    let path = data_dir()?.join("scheduled-tasks-results.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("无法读取待补执行结果".into()),
+    };
+    let results: Vec<crate::runner::Completion> =
+        serde_json::from_slice(&bytes).map_err(|_| "待补执行结果损坏")?;
+    for result in &results {
+        result.restore(db)?;
+    }
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                event = "scheduled_results_cleanup_failed", count = results.len(),
+                error_code = ?error.raw_os_error(), category = ?error.kind(),
+                "执行结果已补写，暂存文件清理失败，下次启动再清理"
+            );
+        }
+    }
+    tracing::info!(
+        event = "scheduled_results_restored", count = results.len(),
+        "退出前暂存的执行结果已补写"
+    );
+    Ok(())
+}
+
 pub(crate) fn recover() -> Result<()> {
     let mut db = open()?;
+    restore_pending_results(&mut db).inspect_err(|reason| {
+        tracing::error!(event = "scheduled_results_restore_failed", %reason, "未能恢复暂存结果，停止启动调度");
+    })?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| "无法恢复定时任务")?;
@@ -730,7 +793,7 @@ pub(crate) fn recover() -> Result<()> {
     tx.execute("UPDATE tasks SET running_run=NULL,stop=0,manual=0", [])
         .map_err(|_| "无法恢复任务状态")?;
     {
-        let mut stmt = tx.prepare("SELECT id,config,next_run FROM tasks WHERE enabled=1 AND next_run IS NOT NULL AND next_run<=?1").map_err(|_| "无法恢复执行计划")?;
+        let mut stmt = tx.prepare("SELECT id,config,next_run FROM checked_tasks WHERE valid_schedule AND enabled=1 AND next_run<=?1").map_err(|_| "无法恢复执行计划")?;
         let rows = stmt
             .query_map([now()], |r| {
                 Ok((
@@ -846,7 +909,10 @@ fn poll_in(
     let mut starts = Vec::new();
     let mut expired = false;
     {
-        let mut stmt = tx.prepare_cached("SELECT id,config,enabled,next_run,running_run,manual FROM tasks WHERE manual=1 OR (enabled=1 AND next_run<=?1)").map_err(|_| "无法读取执行计划")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT id,config,enabled,next_run,running_run,manual FROM checked_tasks
+             WHERE (manual=1 OR (enabled=1 AND next_run<=?1)) AND valid_schedule",
+        ).map_err(|_| "无法读取执行计划")?;
         let rows = stmt
             .query_map([current], |r| {
                 Ok((
@@ -959,7 +1025,7 @@ fn stop_requested(task_id: i64, run_id: i64) -> Result<bool> {
 }
 
 fn read_stop(db: &Connection, task_id: i64, run_id: i64) -> Result<bool> {
-    db.prepare_cached("SELECT stop FROM tasks WHERE id=?1 AND running_run=?2")
+    db.prepare_cached("SELECT stop FROM checked_tasks WHERE id=?1 AND active_run=?2")
         .map_err(|_| "无法读取停止请求")?
         .query_row(params![task_id, run_id], |r| r.get(0))
         .optional()
@@ -1059,7 +1125,7 @@ pub(crate) fn finish_with(
     }
     // A trigger crossed while busy must be skipped even if dispatch could not poll then.
     let due: Option<(Result<Task>, i64)> = tx.query_row(
-        "SELECT config,next_run FROM tasks WHERE id=?1 AND running_run=?2 AND enabled=1 AND next_run<=?3",
+        "SELECT config,next_run FROM checked_tasks WHERE id=?1 AND valid_schedule AND running_run=?2 AND enabled=1 AND next_run<=?3",
         params![task_id, run_id, ended],
         |row| Ok((decode(row, 0, task_id, true), row.get(1)?)),
     ).optional().map_err(|_| "无法读取到期执行计划")?;

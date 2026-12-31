@@ -641,6 +641,10 @@ fn hidden_entries_parse_and_compare_hashes() {
     .is_err());
 }
 
+#[cfg(windows)]
+#[path = "../../../../../build_support/junction_tests.rs"]
+mod junction_tests;
+
 #[test]
 fn hidden_symlink_target_compared_when_link_creatable() {
     let dir = tempfile::tempdir().unwrap();
@@ -650,10 +654,23 @@ fn hidden_symlink_target_compared_when_link_creatable() {
     let created = std::os::windows::fs::symlink_file("target.txt", root.join("link.txt"));
     #[cfg(not(windows))]
     let created = std::os::unix::fs::symlink("target.txt", root.join("link.txt"));
-    if created.is_err() {
-        return; // 无符号链接权限的环境跳过该形态（其余分支已覆盖）。
-    }
-    let git = FakeGit::new(vec![any_ok("target.txt")]);
+    // 普通 Windows 账号不一定能创建文件符号链接。此时使用同样由 read_link 读取的
+    // 真实目录链接，仍经工作树元数据、Git 索引类型和目标原文三重核对。
+    let target = match created {
+        Ok(()) => std::path::PathBuf::from("target.txt"),
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            let destination = root.join("target");
+            std::fs::create_dir(&destination).unwrap();
+            let link = root.join("link.txt");
+            junction_tests::make_dir_link(&link, &destination).unwrap();
+            let value = std::fs::read_link(link).unwrap();
+            assert_eq!(value.canonicalize().unwrap(), destination.canonicalize().unwrap());
+            value
+        }
+        Err(error) => panic!("无法创建文件符号链接夹具：{error}"),
+    };
+    let git = FakeGit::new(vec![ok(&["cat-file", "blob", "abc"], target.to_str().unwrap())]);
     assert!(!hidden_index_entries_have_dirty_content(
         &git,
         root,
@@ -661,7 +678,7 @@ fn hidden_symlink_target_compared_when_link_creatable() {
         &control
     )
     .unwrap());
-    let git = FakeGit::new(vec![any_ok("other.txt")]);
+    let git = FakeGit::new(vec![ok(&["cat-file", "blob", "abc"], "other.txt")]);
     assert!(hidden_index_entries_have_dirty_content(
         &git,
         root,

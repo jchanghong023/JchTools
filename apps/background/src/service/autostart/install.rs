@@ -77,8 +77,8 @@ pub(super) fn run(
             return 2;
         }
     };
-    // 旧根由安装器在 Inno 改写卸载登记前核实并传入；不能拿新部署根推断旧启动项归属。
-    let previous_root = if matches!(mode, Mode::Upgrade) {
+    // 升级及卸载均使用切换前核实的旧根，不能拿新部署根推断旧启动项归属。
+    let previous_root = if !matches!(mode, Mode::Fresh) {
         let Some(path) = args.next() else {
             log_invalid_request();
             return 2;

@@ -58,6 +58,7 @@ export component SnapPage inherits ScrollView {
     in property <string> snap-task;
     in-out property <bool> snap-detail-open;
     in-out property <bool> snap-recording;
+    in property <string> snap-record-error;
     callback open-settings();
     callback snap-record-key(string, bool, bool, bool, bool);
     callback snap-save-settings();
@@ -116,6 +117,9 @@ export component SnapPage inherits ScrollView {
                             enabled: root.confirm-kind == 0 && root.can-save && root.snap-hotkey-draft != root.snap-hotkey;
                             clicked => { root.snap-save-settings(); }
                         }
+                    }
+                    if root.snap-record-error != "": Label {
+                        text: root.snap-record-error; tone: Tone.error; wrap: char-wrap;
                     }
                 }
 

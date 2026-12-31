@@ -464,12 +464,11 @@ fn unbounded_deadline_keeps_normal_commit() {
 
 // ── S4-03：扫描期单文件失败不得中止整批（T-24）──
 
-/// 在 link 处创建目录链接：Windows 用 junction（mklink /J，无需管理员），
-/// 其他平台用符号链接；`fsutil::is_link` 两者都识别。
 #[cfg(windows)]
-fn make_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
+#[path = "../../../../build_support/junction_tests.rs"]
+mod junction_tests;
+#[cfg(windows)]
+use junction_tests::make_dir_link;
 
 #[cfg(not(windows))]
 fn make_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
@@ -490,9 +489,7 @@ fn output_parent_link_fails_file_before_existing_result_check() {
     fs::write(input.join("chapter/a.pdf"), b"input").unwrap();
     fs::write(input.join("b.pdf"), b"other input").unwrap();
     fs::write(outside.join("a_pdf.md"), b"old result").unwrap();
-    if make_dir_link(&output.join("chapter"), &outside).is_err() {
-        return;
-    }
+    make_dir_link(&output.join("chapter"), &outside).unwrap();
 
     let plan = scan(&options(input, output, false), &supported()).unwrap();
     assert_eq!(plan.items.len(), 1);
@@ -516,9 +513,7 @@ fn media_dir_reservation_failure_fails_file_not_batch() {
     fs::create_dir_all(&output).unwrap();
     fs::write(input.join("a.docx"), b"one").unwrap();
     fs::write(input.join("b.docx"), b"two").unwrap();
-    if make_dir_link(&output.join("b_docx_media"), temp.path()).is_err() {
-        return;
-    }
+    make_dir_link(&output.join("b_docx_media"), temp.path()).unwrap();
 
     let plan = scan(&options(input, output, false), &supported()).unwrap();
     assert_eq!(
@@ -976,9 +971,7 @@ fn scan_input_symlink_component_rejected() {
     let real = temp.path().join("real");
     fs::create_dir_all(real.join("input")).unwrap();
     let link = temp.path().join("linkroot");
-    if make_dir_link(&link, &real).is_err() {
-        return;
-    }
+    make_dir_link(&link, &real).unwrap();
     let error = scan(
         &options(link.join("input"), temp.path().join("out"), false),
         &supported(),

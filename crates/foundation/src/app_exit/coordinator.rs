@@ -11,7 +11,8 @@ use std::os::windows::{
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::Ordering, mpsc, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -391,6 +392,13 @@ struct LocalPreparation {
 
 static LOCAL_TRANSACTION: Mutex<()> = Mutex::new(());
 
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// 仅本宿主不可撤销的收尾阶段；预检暂停新任务时，已受理任务仍可使用共享服务。
+pub fn stopping() -> bool {
+    STOPPING.load(Ordering::Acquire)
+}
+
 static RETRY_GUARD: Mutex<Option<ExitGuard>> = Mutex::new(None);
 
 struct ExitAttempt {
@@ -431,11 +439,15 @@ impl LocalPreparation {
         let modules = MODULES.lock().map_err(|_| "后台退出登记异常")?;
         Ok(Self {
             modules: modules.clone(),
-            restore: !PAUSED.swap(true, Ordering::AcqRel),
+            restore: !PAUSED.begin(super::wall_time_ms()),
             _exclusive: exclusive,
         })
     }
 
+    fn commit(&mut self) {
+        self.restore = false;
+        STOPPING.store(true, Ordering::Release);
+    }
     fn phase(&self, phase: Phase) -> Result<Vec<String>, String> {
         self.collect(|module| module.phase(phase))
     }
@@ -469,7 +481,8 @@ impl Drop for LocalPreparation {
     fn drop(&mut self) {
         if self.restore {
             let _ = self.phase(Phase::Cancel);
-            PAUSED.store(false, Ordering::Release);
+            // 其他进程应答和本地模块撤销期间仍禁止调度，以实际解除暂停为准。
+            PAUSED.cancel(super::wall_time_ms());
         }
     }
 }
@@ -494,7 +507,7 @@ fn settle_idle_modules_with(
     snapshot()?;
     // Stop the verified idle engine first. A rejected engine request must not stop modules.
     engine()?;
-    modules.restore = false;
+    modules.commit();
     let result = modules.phase(Phase::Stop).and_then(|_| wait_modules(clock, &modules));
     if let Err(reason) = result {
         *RETRY_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
@@ -717,7 +730,7 @@ fn coordinate_with(
         ));
     }
     waiting();
-    modules.restore = false;
+    modules.commit();
     attempt.committed = true;
     drain_committed(system, &modules, &mut peers, progress)?;
     tracing::info!("窗口和独立后台已结束");

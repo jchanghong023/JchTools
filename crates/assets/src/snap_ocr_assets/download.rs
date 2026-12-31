@@ -1,12 +1,13 @@
 use crate::asset_util::{ensure_not_cancelled, verify_file_with_cancel, AssetDownloader};
 use jchtools_foundation::{
-    download_http::{self, Download},
+    download_http::{self, Download, DownloadCancellation},
     logging::safe_endpoint,
 };
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use ureq::{http::Response, typestate::WithoutBody, Body, RequestBuilder};
 
@@ -80,29 +81,48 @@ pub(crate) fn download_github_release_asset(
     cancel: &Arc<AtomicBool>,
     progress: &mut dyn FnMut(String),
 ) -> Result<(), String> {
-    download_asset_scoped(
-        url,
-        destination,
-        expected_size,
-        expected_sha256,
-        cancel,
-        progress,
-        jchtools_foundation::system_proxy::read,
-        &mut send_http,
-        RequestPolicy::github_release(Some(Arc::clone(cancel))),
+    let cancellation = DownloadCancellation::from_flag(Arc::clone(cancel));
+    with_audio_interrupt(cancel, || cancellation.cancel(), || {
+        download_asset_scoped(
+            url,
+            destination,
+            expected_size,
+            expected_sha256,
+            cancel,
+            progress,
+            jchtools_foundation::system_proxy::read,
+            &mut send_http,
+            RequestPolicy::github_release(Some(&cancellation)),
+        )
+    })
+}
+
+pub(super) fn with_audio_interrupt(
+    cancel: &AtomicBool,
+    interrupt: impl FnOnce() + Send,
+    run: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    crate::asset_util::with_interrupt(
+        "jchtools-audio-interrupt",
+        || cancel.load(Ordering::Acquire),
+        || {
+            tracing::info!(event = "audio_download_interrupted", "取消音频资产在途请求");
+            interrupt();
+        },
+        run,
     )
 }
 
 #[derive(Default)]
-pub(super) struct RequestPolicy {
+pub(super) struct RequestPolicy<'a> {
     pinned_github_release: bool,
-    fallback_used: bool,
-    cancel: Option<Arc<AtomicBool>>,
+    fallback_origins: Vec<url::Origin>,
+    cancellation: Option<&'a DownloadCancellation>,
 }
 
-impl RequestPolicy {
-    pub(super) fn github_release(cancel: Option<Arc<AtomicBool>>) -> Self {
-        Self { pinned_github_release: true, cancel, fallback_used: false }
+impl<'a> RequestPolicy<'a> {
+    pub(super) fn github_release(cancellation: Option<&'a DownloadCancellation>) -> Self {
+        Self { pinned_github_release: true, cancellation, ..Self::default() }
     }
 
     fn allows_redirect(&self, original: &str, target: &url::Url) -> bool {
@@ -113,18 +133,29 @@ impl RequestPolicy {
                 && target.path().starts_with("/github-production-release-asset/"))
     }
 
-    fn fallback_once(&mut self, request: &mut Download<'_>) -> bool {
-        if self.fallback_used || !request.fallback_once() {
+    fn fallback_once(&mut self, request: &mut Download<'_>, cancel: &AtomicBool) -> bool {
+        if request.endpoint().is_none() || cancel.load(Ordering::Acquire) {
             return false;
         }
-        self.fallback_used = true;
+        // 同一来源即使更换签名参数、循环跳转或重新校验，也不再追加回退。
+        let Ok(target) = url::Url::parse(request.url()) else {
+            return false;
+        };
+        let origin = target.origin();
+        if self.fallback_origins.contains(&origin) || !request.fallback_once() {
+            return false;
+        }
+        self.fallback_origins.push(origin);
         true
     }
 
-    fn new_request<'a>(&self, url: &'a str, proxy: &SystemProxy) -> Download<'a> {
+    fn new_request<'u>(&self, url: &'u str, proxy: &SystemProxy) -> Download<'u>
+    where
+        'a: 'u,
+    {
         let request = Download::new(url, proxy);
-        if let Some(cancel) = &self.cancel {
-            request.with_cancel_flag(Arc::clone(cancel))
+        if let Some(cancellation) = self.cancellation {
+            request.with_cancellation(cancellation)
         } else {
             request
         }
@@ -141,7 +172,7 @@ pub(super) fn download_asset_scoped(
     progress: &mut dyn FnMut(String),
     read_proxy: impl Fn() -> SystemProxy,
     send: &mut RequestSender<'_>,
-    mut policy: RequestPolicy,
+    mut policy: RequestPolicy<'_>,
 ) -> Result<(), String> {
     let span = jchtools_foundation::logging::operation_span("snap_ocr_assets", "download_asset");
     let _entered = span.enter();
@@ -162,7 +193,7 @@ pub(super) fn download_asset_scoped(
         cleanup_download_partial(&partial, "prepare_partial");
         stage = "download_verify_install";
         let mut fetch = |partial: &Path, progress: &mut dyn FnMut(String)| {
-            // 按实际目标重新匹配例外，直连回退额度贯穿本次操作。
+            // 按实际目标重新匹配例外，各来源的直连回退额度贯穿本次操作。
             let proxy = read_proxy();
             download_attempt_scoped(
                 url,
@@ -387,8 +418,7 @@ pub(super) fn announce_tls(progress: &mut dyn FnMut(String)) {
 /// 为兼顾两个原有目标——「慢速但持续的大包（约 291MB 推理组件包）不被
 /// 提前中断」与「停滞连接最终报错进入既有重试/直连回退」——按清单大小
 /// 线性放大预算：60 秒起步、每 MiB 追加 2 秒（约 512 KiB/s 的地板平均
-/// 速率）。代价是停滞连接的最长检出时间从 60 秒变为剩余预算；用户取消
-/// 仍在每次成功读取之间生效（C-3 弱网重试与取消优先级不变）。
+/// 速率）。用户取消音频下载时主动关闭在途连接，不必等完剩余预算。
 pub(super) fn download_body_budget(expected_size: u64) -> Duration {
     const MEBIBYTE: u64 = 1024 * 1024;
     let mebibytes = expected_size / MEBIBYTE;
@@ -409,7 +439,7 @@ pub(super) fn is_read_timeout(error: &std::io::Error) -> bool {
     })
 }
 
-/// 单次下载尝试：逐跳重新选择系统代理；整项操作只允许一次代理失败后回退。
+/// 单次下载尝试：逐跳重新选择系统代理；整项操作每个来源只允许一次代理失败后回退。
 /// 重定向上限与既有 ureq 2.12.1 `.redirects(3)` 口径一致（最多跟随两跳）；
 /// ureq 3 侧以 `max_redirects(0)` 关闭自动跟随，由本函数逐跳手工处理。
 #[allow(clippy::too_many_arguments)]
@@ -421,7 +451,7 @@ pub(super) fn download_attempt_scoped(
     progress: &mut dyn FnMut(String),
     proxy: &SystemProxy,
     send: &mut RequestSender<'_>,
-    policy: &mut RequestPolicy,
+    policy: &mut RequestPolicy<'_>,
 ) -> Result<(), (String, Retry)> {
     let mut current_url = url.to_string();
     let mut redirects_followed = 0_u32;
@@ -455,7 +485,7 @@ pub(super) fn download_attempt_scoped(
         }
         let response = match download_request(&request, recv_body, &request_id, send) {
             Ok(response) => response,
-            Err((proxy_message, Retry::Direct)) if policy.fallback_once(&mut request) => {
+            Err((proxy_message, Retry::Direct)) if policy.fallback_once(&mut request, cancel) => {
                 tracing::warn!(
                     event = "asset_direct_fallback_retrying",
                     stage = "request",
@@ -534,7 +564,7 @@ pub(super) fn download_attempt_scoped(
                 }
                 return Ok(());
             }
-            Err((proxy_message, true)) if policy.fallback_once(&mut request) => {
+            Err((proxy_message, true)) if policy.fallback_once(&mut request, cancel) => {
                 tracing::warn!(
                     event = "asset_direct_fallback_retrying",
                     stage = "body_read",
@@ -737,7 +767,10 @@ pub(super) fn download_response_body(
             .read(&mut buffer)
             .map_err(|error| {
                 tracing::warn!(event = "asset_body_failed", stage = "body_read", error_kind = ?error.kind(), error_code = error.raw_os_error(), timed_out = is_read_timeout(&error), bytes = current, elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "读取下载数据失败");
-                (format!("读取下载数据失败：{error}"), true)
+                (
+                    format!("读取下载数据失败：{}", download_http::body_failure_reason(&error)),
+                    download_http::body_transport_failed(&error),
+                )
             })?;
         if read == 0 {
             break;

@@ -41,6 +41,8 @@ fn simultaneous_first_access_commits_wal_history_and_its_numbered_log_once() {
     fs::write(root.join("scheduled-tasks-logs/31.log"), b"\x08\0\0\0\0\0\0\0originallog").unwrap();
     fs::write(root.join("scheduled-tasks-logs/32.log"), b"\x04\0\0\0\0\0\0\0userfailed").unwrap();
     fs::write(root.join("scheduled-tasks-logs/mine.txt"), b"outside group").unwrap();
+    let results = r#"[{"task_id":10,"run_id":32,"started":2000,"ended":2500,"outcome":"失败","code":1,"launch_failure":null}]"#;
+    fs::write(root.join("scheduled-tasks-results.json"), results).unwrap();
     let gate = Arc::new(Barrier::new(2));
     let pair = thread::scope(|scope| {
         let workers = [(), ()].map(|()| {
@@ -75,6 +77,11 @@ fn simultaneous_first_access_commits_wal_history_and_its_numbered_log_once() {
     assert_eq!(fs::read(target.join("scheduled-tasks-logs/32.log")).unwrap(), b"\x04\0\0\0\0\0\0\0userfailed");
     assert!(!target.join("scheduled-tasks-logs/mine.txt").exists());
     assert!(root.join("scheduled-tasks-logs/mine.txt").is_file());
+    let pending = target.join("scheduled-tasks-results.json");
+    assert_eq!(fs::read_to_string(&pending).unwrap(), results);
+    fs::remove_file(&pending).unwrap();
+    assert_eq!(group_dir(root, Group::ScheduledTasks).unwrap(), *target);
+    assert!(!pending.exists(), "已补写清理的旧结果不能再次迁入");
     old.execute("UPDATE runs SET command='obsolete' WHERE id=31", []).unwrap();
     assert_eq!(
         value(&group_dir(root, Group::ScheduledTasks).unwrap(), "scheduled-tasks.sqlite3",
@@ -170,6 +177,27 @@ fn empty_uncommitted_destination_is_discarded_and_migrated_again() {
         .unwrap_err()
         .contains("目标数据存在但未确认迁移提交"));
     assert_eq!(fs::read(unknown.join("cross-clipboard.json")).unwrap(), b"unknown");
+}
+
+#[test]
+fn sharing_retry_data_follows_the_usage_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let local = "sharing-local-retry.json";
+    let pending = "sharing-pending.sqlite3";
+    let charge = br#"{"00000000-0000-0000-0000-000000000001":{"day":20261231,"total":7}}"#;
+    fs::write(root.join(local), charge).unwrap();
+    let _usage = sqlite(root, "sharing-usage.sqlite3", "CREATE TABLE metadata(since TEXT)");
+    let receipts = sqlite(root, pending, include_str!("../../../../codeagent/src/sharing/ledger/pending.sql"));
+    receipts.execute("INSERT INTO pending VALUES(1, ?1, ?2, 3, 4, 7)", [&[1_u8; 16][..], &[2_u8; 16][..]]).unwrap();
+    let selected = group_dir(root, Group::CodeAgentSharing).unwrap();
+    assert_ne!(selected, root);
+    assert_eq!(fs::read(selected.join(local)).unwrap(), charge);
+    assert_eq!(
+        value(&selected, pending, "SELECT hex(attempt) FROM pending WHERE remote=1 AND total=7"),
+        "01".repeat(16)
+    );
+    assert_eq!(fs::read(root.join(local)).unwrap(), charge);
 }
 
 #[test]

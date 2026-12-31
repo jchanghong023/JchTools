@@ -135,12 +135,31 @@ fn classify_runtime_error(message: String) -> ClientError {
 
 type RequestTransport = fn(&Path, Value, Duration, &AtomicBool) -> Result<Value, String>;
 
+/// 在决定本次请求的共享目录前完成耗时的图像编码。
+pub(crate) struct SnapshotImage(String);
+
+impl SnapshotImage {
+    pub(crate) fn encode(png: &[u8]) -> Self {
+        jchtools_foundation::perf_span!("screenshot_ocr_request_encode");
+        Self(base64::engine::general_purpose::STANDARD.encode(png))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode(self) -> Result<Vec<u8>, base64::DecodeError> {
+        base64::engine::general_purpose::STANDARD.decode(self.0)
+    }
+}
+
 pub(crate) struct SharedXbergClient<S = RequestTransport> {
     root: PathBuf,
     send: S,
 }
 
 impl SharedXbergClient {
+    pub(crate) fn directory(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn connect(root: &Path) -> Self {
         Self::with_transport(root, crate::xberg_runtime::request)
     }
@@ -237,16 +256,11 @@ impl<S: FnMut(&Path, Value, Duration, &AtomicBool) -> Result<Value, String>> Sha
     }
     pub(crate) fn recognize(
         &mut self,
-        png: &[u8],
+        image: SnapshotImage,
         cancel: &AtomicBool,
     ) -> Result<Option<String>, ClientError> {
-        let payload = {
-            jchtools_foundation::perf_span!("screenshot_ocr_request_encode");
-            let mut payload = json!({});
-            payload["image_base64"] =
-                Value::String(base64::engine::general_purpose::STANDARD.encode(png));
-            payload
-        };
+        let mut payload = json!({});
+        payload["image_base64"] = Value::String(image.0);
         let response = self.request("ocr_snapshot", payload, cancel)?;
         parse_recognize_response(&response)
     }
@@ -331,7 +345,7 @@ mod tests {
     use super::{
         classify_backend_response, classify_runtime_error, parse_recognize_response,
         parse_snapshot_state, AtomicBool, ClientError, Duration, Ordering, Path, SharedXbergClient,
-        SnapshotState,
+        SnapshotImage, SnapshotState,
     };
     use super::test_events::capture;
     use serde_json::{json, Value};
@@ -354,7 +368,7 @@ mod tests {
                 |_: &Path, _: Value, _: Duration, _: &AtomicBool| {
                     wire.take().ok_or_else(|| "请求不得重复提交".to_owned())
                 });
-            let (result, events) = capture(|| client.recognize(b"private-ocr-text", &AtomicBool::new(false)));
+            let (result, events) = capture(|| client.recognize(SnapshotImage::encode(b"private-ocr-text"), &AtomicBool::new(false)));
             let event = events.iter().find(|record| record.field("event") == Some(observed))
                 .expect("诊断必须区分请求终态");
             assert_eq!(event.level(), severity);
@@ -390,7 +404,7 @@ mod tests {
                 assert!(payload["diagnostic_id"].as_str().is_some_and(|id| !id.is_empty()));
                 Ok(json!({"ok": true, "text": "  第一行\n第二行\n"}))
             });
-        let text = client.recognize(&[0x89, b'P', b'N', b'G', 0, 0xff], &AtomicBool::new(false));
+        let text = client.recognize(SnapshotImage::encode(&[0x89, b'P', b'N', b'G', 0, 0xff]), &AtomicBool::new(false));
         assert_eq!(text.ok(), Some(Some("  第一行\n第二行\n".to_owned())));
     }
 
@@ -410,7 +424,7 @@ mod tests {
                     cancel.store(true, Ordering::Release);
                     result.take().unwrap_or_else(|| Err("请求不得重复提交".to_owned()))
                 });
-            let error = client.recognize(b"png", &cancel)
+            let error = client.recognize(SnapshotImage::encode(b"png"), &cancel)
                 .expect_err("不应显示已取消的文字或将失败伪装为成功");
             assert_eq!(error.diagnostic_kind(), expected);
         }

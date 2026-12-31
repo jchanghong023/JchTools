@@ -1039,6 +1039,44 @@ mod tests {
     }
 
     #[test]
+    fn relocated_uninstall_checks_and_removes_only_the_registered_login_targets() {
+        let registry = MemoryRegistry::default();
+        let current = r"D:\Fallback\JchTools-update-456\JchTools.Background.exe";
+        let old = r"C:\Program Files\秒启\JchTools-update-123";
+        let run = |mode: &str| {
+            install::run(
+                [mode, r"D:\Fallback", old, "uninstall-456", INSTALL]
+                    .into_iter()
+                    .map(str::to_owned),
+                &registry,
+                || Ok(current.into()),
+            )
+        };
+        for (target, owned) in [
+            (current, true),
+            (r"C:\Program Files\秒启\JchTools-update-123\JchTools.Background.exe", true),
+            (LEGACY_BACKGROUND, true),
+            (r"C:\Program Files\秒启\JchTools-update-124\JchTools.Background.exe", false),
+            (r"D:\Fallback\snap-ocr-worker.exe", false),
+        ] {
+            let command = login_command(Path::new(target));
+            registry.run_command(&command);
+            registry.approve(7);
+            let original = registry.values.borrow().clone();
+            let expected = if owned { 0 } else { 3 };
+            assert_eq!(run("check-uninstall"), expected);
+            assert_eq!(*registry.values.borrow(), original);
+            assert_eq!(run("uninstall"), expected);
+            if owned {
+                assert_eq!(read_autostart_value(&registry, RUN_KEY), Ok(StoredAutostartValue::Absent));
+                assert_eq!(registry.values.borrow()[APPROVAL_KEY], None);
+            } else {
+                assert_eq!(*registry.values.borrow(), original);
+            }
+        }
+    }
+
+    #[test]
     fn relocating_an_install_preserves_the_windows_veto_and_other_copies() {
         let registry = MemoryRegistry::default();
         let old_dir = r"C:\Program Files\秒启\秒启工具箱-update-123";

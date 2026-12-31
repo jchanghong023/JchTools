@@ -1,7 +1,7 @@
 // 目录整理页（C 分区）：目录分析、规则与执行计划。
 import { Design } from "../theme.slint";
 import { PlanRow, RuleRow } from "../model.slint";
-import { Divider, Tone, PanelStyle, Panel, TextRole, Label, Muted, Surface, CardContent, Pill, RuleBar, Tab, AppButton, Check, HintTip, LogCard, RuleRowItem, DirectoryPicker, FileTaskBar } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, TextRole, Label, Muted, Surface, CardContent, Pill, RuleBar, Tab, AppButton, Check, HintTip, LogCard, RuleRowItem, DirectoryPicker, FileTaskBar, WarningIcon } from "../widgets.slint";
 import { ListView, TextEdit } from "std-widgets.slint";
 
 component PlanDetailLine inherits Muted {
@@ -23,6 +23,7 @@ export component OrganizerPage inherits VerticalLayout {
     private property <bool> rules-invalid: root.status.starts-with("规则需修正");
     in property <bool> busy;
     in property <bool> organizer-running;
+    in property <bool> permanent-delete;
     in property <int> confirm-kind;
     in property <bool> has-task;
     in property <string> metrics;
@@ -92,16 +93,34 @@ export component OrganizerPage inherits VerticalLayout {
         enabled: root.confirm-kind == 0 && !root.busy;
         selected(index) => { root.select-section(index); }
         toggled => { root.toggle-advanced(!root.show-advanced); }
+        if root.section == 0 || root.section == 2: HorizontalLayout {
+            horizontal-stretch: 0; alignment: end;
+            spacing: Design.space-xs; padding-right: Design.space-sm; cross-axis-alignment: center;
+            if root.section == 2: Muted {
+                text: "整理成功后始终清理空目录";
+                wrap: no-wrap;
+            }
+            if root.permanent-delete: WarningIcon { }
+            Label {
+                text: root.permanent-delete ? "全局删除方式：永久删除"
+                    : root.section == 0 ? "全局保留：去重不删除副本" : "全局删除方式：保留文件";
+                emphasized: true;
+                tone: root.permanent-delete ? Tone.warning : Tone.normal;
+            }
+        }
     }
-    if root.panel == 0 && root.rules.length == 0: Surface {
+    if root.panel == 0 && root.section == 1: Surface {
         vertical-stretch: 0;
         CardContent {
             padding-top: Design.space-sm;
             padding-bottom: Design.space-sm;
             spacing: Design.space-xs;
-            Label { text: root.show-advanced ? "当前分区没有可配置的规则" : "基础规则已固定"; emphasized: true; }
-            if !root.show-advanced: Muted {
-                text: "Git 项目整体归类，跳过「解压失败」目录中的内容，最后清理空目录。";
+            Label { text: "基础归类规则"; emphasized: true; }
+            Muted {
+                text: "普通文件按扩展名归入一级目录，未匹配的归入「其他」。可在高级选项中让大文件优先单独归类。";
+            }
+            Muted {
+                text: "Git 项目整体移入「Git项目集合」，跳过「解压失败」中的内容，最后清理空目录。";
             }
         }
     }
@@ -195,7 +214,7 @@ export component OrganizerPage inherits VerticalLayout {
                         HorizontalLayout { width: root.plan-check-width; alignment: center; cross-axis-alignment: center;
                             // 待保存的勾选不应锁住其他行；强制执行的空目录清理不可取消。
                             Check { checked: item.selected;
-                                enabled: root.confirm-kind == 0 && !root.busy && (item.state == "待执行" || item.state == "已取消勾选") && item.kind != "空目录复查" && root.plan-editable;
+                                enabled: root.confirm-kind == 0 && !root.busy && (item.state == "待执行" || item.state == "已取消勾选" || item.state == "等待依赖") && item.kind != "空目录复查" && root.plan-editable;
                                 toggled => { root.plan-toggle(item.id, self.checked); } }
                         }
                         VerticalLayout { width: root.plan-state-width;

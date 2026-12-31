@@ -2,7 +2,7 @@
 use super::capture::NoopTreeGuard;
 use super::capture::{
     join_with_deadline, reap, spawn_suspended_with, wait_child_with_deadline, CancelSource,
-    ChildProcess, ChildStatus, PIPE_DRAIN_GRACE,
+    ChildProcess, ChildStatus, SpawnFailure, PIPE_DRAIN_GRACE,
 };
 #[cfg(windows)]
 use super::job::attach_job_or_reap;
@@ -137,9 +137,15 @@ pub(super) fn run_stream_core<C: ChildProcess, G>(
         reap(&mut child);
         return Err(error);
     }
-    // 与捕获入口相同：恢复执行前加入本次拥有的 Job，失败/取消时回收整棵进程树。
-    // 流式入口原路径失败时静默回收，report_failure 传 false 保持日志行为不变。
-    let mut guard = Some(attach(&mut child)?);
+    // 挂接或恢复失败时子进程尚未执行，且已由 attach 回收，不能当作解压失败。
+    let mut guard = match attach(&mut child) {
+        Ok(job) => Some(job),
+        Err(error) => {
+            control.check_cancelled()?;
+            let failure = SpawnFailure(format!("无法启动子进程：{error}"));
+            return Err(error.context(failure));
+        }
+    };
     let (send, recv) = mpsc::sync_channel(64);
     // spawn 成功后若 take 失败，必须 kill+wait 回收子进程，避免残留。
     let Some(stdout_pipe) = child.take_stdout() else {

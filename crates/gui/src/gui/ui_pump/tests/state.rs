@@ -17,7 +17,7 @@ fn tool_switch_preserves_running_status_and_uses_current_tool_idle_language() {
     for (tool, keyword) in [
         (Tool::Organizer, "需要整理"),
         (Tool::Extract, "需要解压"),
-        (Tool::Md, "合并或拆分"),
+        (Tool::Md, "拆分请选择 .md 文件"),
         (Tool::Git, "Git 仓库"),
         (Tool::MarkdownConverter, "选择输入输出"),
         (Tool::SnapOcr, "配置热键"),
@@ -131,7 +131,7 @@ fn md_and_git_probe_only_their_own_input_and_ignore_replaced_paths() {
     let mut state = pump.state.borrow_mut();
     ui.set_directory("解压目录".into());
     for (tool, field, path, prompt) in [
-        (Tool::Md, &ui.md_input_dir, "合并目录", "合并或拆分"),
+        (Tool::Md, &ui.md_input_dir, "合并目录", "合并请选择输入目录"),
         (Tool::Git, &ui.git_repo, "仓库目录", "Git 仓库"),
     ] {
         state.tool = tool;

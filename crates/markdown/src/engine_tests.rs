@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod scene_busy;
+
 // Replace only the broker I/O. Request interpretation, validation, scanning and disk
 // commits still use production code. No test can accidentally start a real broker.
 type Broker = dyn FnMut(Value, &AtomicBool) -> Result<Value, String>;

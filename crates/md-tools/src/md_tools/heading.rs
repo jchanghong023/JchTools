@@ -62,13 +62,22 @@ fn quote_prefix(body: &[u8], column: usize) -> Option<(&[u8], usize)> {
 }
 
 // 制表位从行首计算，切片按字节、续行缩进按列，嵌套时不能混用。
-fn list_prefix(body: &[u8], column: usize) -> Option<(&[u8], usize)> {
+fn list_prefix(
+    body: &[u8],
+    column: usize,
+    parent_marker: Option<u8>,
+) -> Option<(&[u8], usize, u8)> {
     let indent = leading_spaces(body);
     if indent > 3 {
         return None;
     }
     let rest = &body[indent..];
-    let marker_len = match rest.first()? {
+    let marker = *rest.first()?;
+    // 分隔线优先于列表；连续同符号的父项已排除整段为分隔线，无需重复扫描。
+    if parent_marker != Some(marker) && is_thematic_break(rest, marker) {
+        return None;
+    }
+    let marker_len = match marker {
         b'-' | b'+' | b'*' => 1,
         b'0'..=b'9' => {
             let end = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
@@ -82,7 +91,7 @@ fn list_prefix(body: &[u8], column: usize) -> Option<(&[u8], usize)> {
     let tail = &rest[marker_len..];
     let marker_end = column + indent + marker_len;
     if tail.is_empty() {
-        return Some((tail, marker_end + 1));
+        return Some((tail, marker_end + 1, marker));
     }
     let mut padding = 0;
     let mut bytes = 0;
@@ -94,10 +103,10 @@ fn list_prefix(body: &[u8], column: usize) -> Option<(&[u8], usize)> {
         bytes += 1;
         if padding > 4 {
             // 超过四列是缩进代码，不把其中的围栏当成列表围栏。
-            return Some((&[], marker_end + 1));
+            return Some((&[], marker_end + 1, marker));
         }
     }
-    (bytes > 0).then_some((&tail[bytes..], marker_end + padding))
+    (bytes > 0).then_some((&tail[bytes..], marker_end + padding, marker))
 }
 
 fn in_container(body: &[u8], container: Container, column: usize) -> Option<(&[u8], usize)> {
@@ -204,6 +213,21 @@ fn is_blank(body: &[u8]) -> bool {
     body.iter().all(u8::is_ascii_whitespace)
 }
 
+fn is_thematic_break(rest: &[u8], first: u8) -> bool {
+    if !matches!(first, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut markers = 0;
+    for &byte in rest {
+        if byte == first {
+            markers += 1;
+        } else if !matches!(byte, b' ' | b'\t') {
+            return false;
+        }
+    }
+    markers >= 3
+}
+
 /// 是否为其他块结构起始行（列表、引用等）：这些行不能作为 Setext 标题文本，
 /// 其后的下划线行按原样内容（thematic break 等）输出。
 fn is_block_start(body: &[u8]) -> bool {
@@ -216,20 +240,8 @@ fn is_block_start(body: &[u8]) -> bool {
         return true; // 空行
     };
     // M-04/M-05：独立 thematic break 不是文本行，不能暂存后被下一行 === / --- 改成标题。
-    if matches!(first, b'-' | b'*' | b'_') {
-        let mut markers = 0;
-        let mut only_markers = true;
-        for &byte in rest {
-            if byte == first {
-                markers += 1;
-            } else if byte != b' ' && byte != b'\t' {
-                only_markers = false;
-                break;
-            }
-        }
-        if only_markers && markers >= 3 {
-            return true;
-        }
+    if is_thematic_break(rest, first) {
+        return true;
     }
     match first {
         // 无序列表标记只有在后接空格/制表符或行尾时才是真列表语法（CommonMark）；
@@ -294,13 +306,16 @@ impl HeadingShift {
             self.wrote_any = true;
             self.ended_newline = !pending_ending.is_empty();
         }
+        let mut parent_marker = None;
         while !nested.is_empty() {
             if let Some((rest, next)) = quote_prefix(nested, column) {
                 self.containers.push(Container::Quote);
+                parent_marker = None;
                 nested = rest;
                 column = next;
-            } else if let Some((rest, next)) = list_prefix(nested, column) {
+            } else if let Some((rest, next, marker)) = list_prefix(nested, column, parent_marker) {
                 self.containers.push(Container::List(next - column));
+                parent_marker = Some(marker);
                 nested = rest;
                 column = next;
             } else {

@@ -121,7 +121,15 @@ pub(super) fn encode(bytes: &Bytes) -> Vec<u8> {
 }
 
 pub(super) fn decode(image: Image<'_>) -> Option<Bytes> {
-    let grid = Grid::find(image)?;
+    let mut grid = Grid::find(image)?;
+    decode_grid(image, &grid).or_else(|| {
+        let horizontal = refine_axis(&mut grid.x, &mut grid.dx, image.width);
+        let vertical = refine_axis(&mut grid.y, &mut grid.dy, image.height);
+        if horizontal || vertical { decode_grid(image, &grid) } else { None }
+    })
+}
+
+fn decode_grid(image: Image<'_>, grid: &Grid) -> Option<Bytes> {
     let palette = grid.palette(image);
     // 缩放混合相邻像素时，最亮和最暗的单元只会向中间偏移，略扩大这两个判定区间。
     let blur_bias = (palette[3] - palette[0]) / 30;
@@ -232,6 +240,41 @@ impl Grid {
         }
         palette
     }
+}
+
+// 每格不足两像素时，定位标边缘取整的误差可能使整列或整行落入相邻格。
+// 最近邻按 floor(像素 * 格数 / 边长) 取源格，所以格边界在 ceil(格号 * 边长 / 格数)。
+// 两端中心的取整误差之差小于一像素，折算到整幅边长不足两像素。
+fn refine_axis(start: &mut f64, pitch: &mut f64, extent: usize) -> bool {
+    if *pitch >= 2.0 {
+        return false;
+    }
+    let first = *start + (as_f64(MARK) / 2.0) * *pitch;
+    let last = first + as_f64(LAST_MARK) * *pitch;
+    let estimate = pixel(*pitch * as_f64(MATRIX_SIZE));
+    for size in estimate.saturating_sub(1).max(MATRIX_SIZE)..=(estimate + 2).min(extent) {
+        if size.is_multiple_of(MATRIX_SIZE) {
+            continue;
+        }
+        // 与 run_fit 相同，取外圈和中心的四条边；两端必须给出同一个整数偏移。
+        let center = |base: usize| {
+            let edges = [1, 6, MARK - 6, MARK - 1];
+            let sum: usize = edges.into_iter().map(|edge| ((base + edge) * size).div_ceil(MATRIX_SIZE)).sum();
+            as_f64(sum) / 4.0
+        };
+        let origin = first - center(QUIET);
+        let offset = origin.round();
+        if offset < 0.0 || offset + as_f64(size) > as_f64(extent)
+            || (origin - offset).abs() > 0.01
+            || (last - offset - center(QUIET + LAST_MARK)).abs() > 0.01
+        {
+            continue;
+        }
+        *pitch = as_f64(size) / as_f64(MATRIX_SIZE);
+        *start = offset + as_f64(QUIET) * *pitch + 0.5;
+        return true;
+    }
+    false
 }
 
 fn contrast_threshold(image: Image<'_>) -> Option<u8> {

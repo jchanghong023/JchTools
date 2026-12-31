@@ -341,16 +341,40 @@ impl Database {
         };
         Ok(rows)
     }
+    /// 仅记录用户亲自重新勾选、尚未满足依赖的请求。初始默认勾选不属于用户请求。
+    pub fn requested_selections(&self) -> Result<std::collections::HashSet<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT CAST(value AS INTEGER) FROM metadata WHERE key GLOB 'selection_request:*'",
+        )?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn clear_selection_request(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM metadata WHERE key=?1",
+            [format!("selection_request:{id}")],
+        )?;
+        Ok(())
+    }
+
     pub fn set_selected(&self, id: i64, selected: bool) -> Result<()> {
+        let transaction = self.conn.unchecked_transaction()?;
         let status: String = self.get("status")?;
         anyhow::ensure!(status == "ready", "只能修改待确认的整理计划");
-        let changed = self.conn.execute(
+        let changed = transaction.execute(
             "UPDATE actions SET selected=?1 WHERE id=?2 AND state='pending' \
              AND kind <> '\"empty_directory\"' \
              AND EXISTS(SELECT 1 FROM metadata WHERE key='status' AND value=?3)",
             params![selected, id, serde_json::to_string("ready")?],
         )?;
         anyhow::ensure!(changed == 1, "计划已开始执行或该项不存在，选择未改变");
+        if selected {
+            self.set(&format!("selection_request:{id}"), &id)?;
+        } else {
+            self.clear_selection_request(id)?;
+        }
+        transaction.commit()?;
         Ok(())
     }
     pub fn mark_action(&self, id: i64, state: &str) -> Result<()> {

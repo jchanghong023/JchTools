@@ -580,6 +580,29 @@ impl Run {
         }
     }
 
+    // 封包结算独立于采集：即使暂停或同轮断线，仍须保存本批的实际结果。
+    fn record_pack(&self, error: Option<Failure>) {
+        self.update_state(|state| {
+            if state.pending_error == error {
+                return false;
+            }
+            if let Some(failure) = &error {
+                tracing::warn!(event = "welink_pack_failed", %failure, "封包失败，保留原批次等待重试");
+            }
+            state.pending_error = error;
+            if state.collection_fault.is_none() {
+                state.status.set_failure(state.pending_error.as_ref());
+                state.status.phase = if state.pending_error.is_some() {
+                    Phase::Retrying
+                } else {
+                    Phase::Batching
+                };
+                state.status.recovering_secs = None;
+            }
+            true
+        });
+    }
+
     fn record_upload(&self, report: &str, pending: usize, error: Option<&Failure>) {
         self.update_state(|state| {
             state.pending_error = error.cloned();
@@ -621,12 +644,12 @@ impl Run {
                     state.status.error = Some(error.reason);
                     state.status.cause = Some(error.cause);
                 }
-                Ok(()) if state.collection_fault == Some(CollectionFault::Unsaved) => {
-                    state.status.error = Some("有新消息未保存，停止后不会自动补发".into());
-                    state.status.cause = Some(Cause::Unsaved);
-                    tracing::warn!(event = "welink_stopped_with_unsaved_messages", "停止时仍有新消息未写入待发队列");
-                }
                 Ok(()) => state.status.set_failure(state.pending_error.as_ref()),
+            }
+            if state.collection_fault == Some(CollectionFault::Unsaved) {
+                state.status.error = Some("有新消息未保存，重启转发不会自动补发".into());
+                state.status.cause = Some(Cause::Unsaved);
+                tracing::warn!(event = "welink_stopped_with_unsaved_messages", "停止时仍有新消息未写入待发队列");
             }
         }
         drop(lease);
@@ -644,7 +667,12 @@ impl Run {
     fn exit(&self, phase: app_exit::Phase) -> Result<Vec<String>, String> {
         match phase {
             app_exit::Phase::Prepare => {
-                let status = self.snapshot();
+                let mut state = self.lock();
+                state.expire_start(Instant::now());
+                if state.collection_fault == Some(CollectionFault::Unsaved) {
+                    return Ok(vec!["WeLink 黄区转发（有新消息未保存，重启转发不会自动补发）".into()]);
+                }
+                let status = &state.status;
                 if status.phase == Phase::Starting
                     || status.pending > 0
                     || matches!(status.phase, Phase::Uploading | Phase::Stopping)
@@ -837,6 +865,61 @@ enum Stage {
     Local,
 }
 
+/// 数据库和队列仍归采集线程；只把本批消息与目标包交给封包线程。
+#[derive(Default)]
+struct Packing(Option<thread::JoinHandle<Result<PathBuf, Failure>>>);
+
+impl Packing {
+    fn settle(&mut self, queue: &mut Queue, run: &Run, wait: bool) -> Result<(), Failure> {
+        if !wait && self.0.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            return Ok(());
+        }
+        let Some(worker) = self.0.take() else { return Ok(()) };
+        let result = worker.join()
+            .unwrap_or_else(|_| Err(Failure::storage("WeLink 封包工作异常结束")))
+            .and_then(|zip| queue.mark_ready(&zip));
+        run.record_pack(result.as_ref().err().cloned());
+        result
+    }
+
+    fn prepare<D: history::ReadRows>(
+        &mut self,
+        queue: &mut Queue,
+        now: Duration,
+        history: &history::History<D>,
+    ) -> Result<Option<PathBuf>, Failure> {
+        if self.0.is_some() {
+            return Ok(None);
+        }
+        queue.prepare(now, |ids, archive| {
+            let messages = history.messages(ids)?;
+            let account = history.account.clone();
+            let span = tracing::Span::current();
+            let worker = thread::Builder::new()
+                .name("welink-pack".into())
+                .spawn(move || {
+                    let _span = span.enter();
+                    archive.publish(|path| transfer::pack(&account, &messages, path))
+                })
+                .map_err(|error| {
+                    tracing::warn!(event = "welink_pack_spawn_failed", error_code = error.raw_os_error(), "无法启动 WeLink 封包工作");
+                    Cause::Other.failure("无法启动 WeLink 封包工作，请稍后重试")
+                })?;
+            self.0 = Some(worker);
+            Ok(())
+        })
+    }
+}
+
+impl Drop for Packing {
+    fn drop(&mut self) {
+        // 采集线程异常退出也不能让封包越过整机独占期。
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 fn forward<F: Forwarding>(run: &Run, io: &F) -> Result<(), Failure> {
     if run.stopping() {
         return Ok(());
@@ -874,10 +957,12 @@ fn forward<F: Forwarding>(run: &Run, io: &F) -> Result<(), Failure> {
     tracing::info!(event = "welink_ready", account_path = %source.account.display(), group = %source.group, cursor, pending = queue.count(), "WeLink 转发已就绪");
     let begin = io.now();
     let mut batch = BatchUpload::default();
+    let mut packing = Packing::default();
     let mut client_since = None;
     while !run.stopping() {
         let tick = io.now();
         let mut paused = false;
+        let pack_failed = packing.settle(&mut queue, run, false).is_err();
         let result = (|| {
             batch.settle(&mut queue, run, false, || io.now())
                 .map_err(|error| (Stage::Pending, error))?;
@@ -905,11 +990,19 @@ fn forward<F: Forwarding>(run: &Run, io: &F) -> Result<(), Failure> {
                     true
                 });
             }
+            // 本轮封包失败只阻止提交，不能跳过本秒采集或在同一轮重新封包。
+            if pack_failed {
+                return Ok(());
+            }
             // 退避只限制再次提交，采集与待发落盘仍按秒执行。
             batch.start_if_due(run, io, &transfer, || {
-                queue.pack(io.now() - begin, |ids, path| {
-                    transfer::pack(&history.account, &history.messages(ids)?, path)
-                })
+                let already_ready = queue.ready();
+                let zip = packing.prepare(&mut queue, io.now() - begin, history)?;
+                // 上次 ZIP 已发布但 ready 未能落盘时，本轮可能直接恢复原包。
+                if zip.is_some() && !already_ready {
+                    run.record_pack(None);
+                }
+                Ok(zip)
             })
         })();
         // 暂停时未复查客户端，不能据此宣告故障已恢复。
@@ -945,6 +1038,13 @@ fn forward<F: Forwarding>(run: &Run, io: &F) -> Result<(), Failure> {
             if state.collection_fault != Some(CollectionFault::Unsaved) {
                 state.collection_fault = collection_fault;
             }
+            let error = error.or_else(|| {
+                if pack_failed || packing.0.is_some() {
+                    state.pending_error.as_ref()
+                } else {
+                    None
+                }
+            });
             let status = &mut state.status;
             let phase = if batch.active() {
                 Phase::Uploading
@@ -982,6 +1082,7 @@ fn forward<F: Forwarding>(run: &Run, io: &F) -> Result<(), Failure> {
         });
         io.wait(run, POLL.saturating_sub(io.now() - tick));
     }
+    packing.settle(&mut queue, run, true)?;
     batch.settle(&mut queue, run, true, || io.now())
 }
 

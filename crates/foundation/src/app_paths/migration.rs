@@ -59,6 +59,7 @@ impl Group {
             ],
             Self::ScheduledTasks => &[
                 Database("scheduled-tasks.sqlite3"),
+                FileEntry("scheduled-tasks-results.json"),
                 Folder("scheduled-tasks-logs", |path| {
                     path.extension().is_some_and(|ext| ext == "log")
                         && path.file_stem().and_then(|stem| stem.to_str())
@@ -68,6 +69,7 @@ impl Group {
             Self::Meeting => &[Database("meeting.sqlite3")],
             Self::CodeAgentSharing => &[
                 Database("codeagent-sharing.sqlite3"), Database("sharing-usage.sqlite3"),
+                FileEntry("sharing-local-retry.json"), Database("sharing-pending.sqlite3"),
             ],
             Self::CrossClipboard => &[FileEntry("cross-clipboard.json")],
             Self::WeLink => &[
@@ -459,6 +461,7 @@ fn validate_schema(db: &Connection, group: Group, name: &str) -> Result<(), Stri
         Group::ScheduledTasks => &["tasks", "runs"],
         Group::Meeting => &["meeting_state"],
         Group::CodeAgentSharing if name == "codeagent-sharing.sqlite3" => &["settings"],
+        Group::CodeAgentSharing if name == "sharing-pending.sqlite3" => &["pending"],
         Group::CodeAgentSharing => &[],
         Group::FileTasks => &["metadata"],
         _ => unreachable!("only SQLite members are supplied"),

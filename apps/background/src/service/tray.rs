@@ -70,6 +70,7 @@ trait TrayPlatform {
     fn notify(&self, action: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool;
     fn register(&self, hwnd: HWND, id: i32, mods: u32, key: u32) -> Result<(), std::io::Error>;
     fn unregister(&self, hwnd: HWND, id: i32) -> Result<(), std::io::Error>;
+    fn route_to_recorder(&self, copy: bool) -> bool;
     fn set_retry_timer(&self, hwnd: HWND) -> Result<(), std::io::Error>;
     fn kill_retry_timer(&self, hwnd: HWND);
     fn capture(&self) -> Result<Self::Frame, String>;
@@ -86,6 +87,7 @@ trait TrayPlatform {
 }
 
 struct WindowsTray {
+    recorder: fn(bool) -> bool,
     icon: fn() -> HICON,
     shell: unsafe extern "system" fn(NOTIFY_ICON_MESSAGE, *const NOTIFYICONDATAW) -> i32,
     register: unsafe extern "system" fn(HWND, i32, u32, u32) -> i32,
@@ -95,6 +97,7 @@ struct WindowsTray {
 }
 
 const SYSTEM_TRAY: WindowsTray = WindowsTray {
+    recorder: route_registered_shortcut,
     icon: notification_icon,
     shell: Shell_NotifyIconW,
     register: RegisterHotKey,
@@ -103,8 +106,44 @@ const SYSTEM_TRAY: WindowsTray = WindowsTray {
     kill_timer: KillTimer,
 };
 
+fn route_registered_shortcut(copy: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetPropW, SetPropW};
+
+    let Ok(names) = jchtools_assets::snap_ocr_assets::RecorderProperties::current() else {
+        tracing::error!(event = "snap_recorder_identity_failed", "无法确定本安装录制窗口标识");
+        return false;
+    };
+    // 只向本安装的前台录制窗口返回代号，不注销热键，也不跨进程传递指针或按键内容。
+    // SAFETY: 属性名静态且以 NUL 结尾；窗口失效时这些调用返回空值或失败。
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() {
+            return false;
+        }
+        let session = GetPropW(window, names.recording.as_ptr()) as usize;
+        if session == 0 {
+            return false;
+        }
+        let reply = session | usize::from(copy);
+        if SetPropW(window, names.recorded.as_ptr(), reply as _) == 0 {
+            tracing::error!(
+                event = "snap_recorder_reply_failed",
+                error = %std::io::Error::last_os_error(),
+                "无法回送截图热键，已阻止此次截图"
+            );
+        } else {
+            tracing::debug!(event = "snap_recorder_replied", copy, "已回送截图热键");
+        }
+        true
+    }
+}
+
 impl TrayPlatform for WindowsTray {
     type Frame = capture_win::CaptureFrame;
+
+    fn route_to_recorder(&self, copy: bool) -> bool {
+        (self.recorder)(copy)
+    }
 
     fn icon(&self) -> HICON {
         (self.icon)()
@@ -674,7 +713,9 @@ fn dispatch(
                         None
                     };
                     if let Some(command) = command {
-                        let _ = forward_tray_action(platform, hwnd, state, command);
+                        if !platform.route_to_recorder(matches!(command, Command::CopyCaptureRequested)) {
+                            let _ = forward_tray_action(platform, hwnd, state, command);
+                        }
                     }
                 }
             });
@@ -1597,6 +1638,10 @@ mod lifecycle_tests {
 
     impl TrayPlatform for Lifecycle {
         type Frame = ();
+
+        fn route_to_recorder(&self, _: bool) -> bool {
+            false
+        }
 
         fn icon(&self) -> HICON {
             std::ptr::dangling_mut()

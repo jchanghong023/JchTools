@@ -120,6 +120,9 @@ struct Sample {
     generation_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_after: Option<u64>,
+    // 仅节点在中心已预登记、但发送前复核拒绝时声明。旧节点缺省不能据此退账。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    not_sent: bool,
 }
 
 fn day() -> i32 {

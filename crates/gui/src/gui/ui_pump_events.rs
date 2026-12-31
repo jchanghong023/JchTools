@@ -285,6 +285,7 @@ impl UiPump {
             s.task = Some(path.clone());
             if analysis {
                 s.organizer_task_revision = s.organizer_analysis_revision;
+                s.plan_recompute_failed = false;
             }
             s.plan_page_pending = true;
             s.page = 0;

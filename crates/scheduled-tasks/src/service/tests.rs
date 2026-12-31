@@ -440,6 +440,61 @@ fn stop_uses_published_identity_and_preserves_request_until_confirmed() {
     assert!(!stop.exists());
 }
 
+ #[cfg(windows)]
+ #[test]
+ fn pending_result_blocks_idle_exit_and_survives_confirmed_shutdown() {
+     let state = TestStateRoot::new();
+     let mut task = dummy_task(state.path(), "退出时保存");
+     task.id = 0;
+     let id = crate::save(&task).unwrap();
+     crate::run_now(id).unwrap();
+     let db = storage::open().unwrap();
+     db.execute_batch(
+         "CREATE TRIGGER reject_end BEFORE UPDATE OF ended ON runs
+          BEGIN SELECT RAISE(ABORT, '不可写'); END;",
+     ).unwrap();
+     let update = update_request(state.path(), 7);
+     let shutdown = Arc::new(AtomicBool::new(false));
+     let (requests, prepare) = mpsc::channel();
+     let (reply, labels) = mpsc::channel();
+     let rounds = std::cell::Cell::new(0);
+     let dispatches = std::cell::Cell::new(0);
+     run(
+         state.path(),
+         &update,
+         &shutdown,
+         prepare,
+         || {
+             rounds.set(rounds.get() + 1);
+             if rounds.get() >= 4 {
+                 shutdown.store(true, Ordering::Relaxed);
+             }
+             rounds.get() > 1
+         },
+         |start, _| {
+             dispatches.set(dispatches.get() + 1);
+             let name = start.task.name.clone();
+             let run_id = start.run_id;
+             // 已停止，不创建进程；真实保存因数据库拒绝而转入待补。
+             let result = runner::execute(start, &AtomicBool::new(true));
+             requests.send(reply.clone()).unwrap();
+             std::fs::write(&update, b"update").unwrap();
+             Worker { name, run_id, handle: thread::spawn(move || result) }
+         },
+     );
+     assert_eq!(dispatches.get(), 1);
+     assert!(!labels.try_recv().unwrap().is_empty(), "待补结果不能报告空闲");
+     assert!(!update.exists(), "空闲维护不能接管待补结果");
+     db.execute_batch("DROP TRIGGER reject_end").unwrap();
+     storage::recover().unwrap();
+     storage::recover().unwrap();
+     let history = crate::history(id).unwrap();
+     assert_eq!(history.len(), 1);
+     assert_eq!(history[0].status, "已停止");
+     assert!(history[0].ended_at.is_some());
+     assert!(storage::poll().unwrap().is_empty());
+ }
+
 #[cfg(windows)]
 #[test]
 fn confirmation_keeps_dispatching_until_sealed_and_cancel_resumes_dispatch() {

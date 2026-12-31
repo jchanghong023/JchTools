@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "../../../build_support/junction_tests.rs"]
+mod junction_tests;
+
 const PAYLOAD: [(&str, &[u8]); 4] = [
     ("JchTools.exe", b"foreground"),
     ("JchTools.Background.exe", b"background"),
@@ -220,13 +223,7 @@ fn target_junction_is_isolated_and_stage_junction_is_not_published() {
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("model"), b"unrelated model").unwrap();
     let junction = |path: &Path| {
-        let status = std::process::Command::new("cmd.exe")
-            .args(["/D", "/C", "mklink", "/J"])
-            .arg(path)
-            .arg(&outside)
-            .output()
-            .unwrap();
-        assert!(status.status.success(), "{status:?}");
+        junction_tests::make_dir_link(path, &outside).unwrap();
     };
     junction(&link);
     assert_eq!(fixture.deploy(&fixture.root, "replace"), 0);

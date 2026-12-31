@@ -308,6 +308,32 @@ fn input_limit(body: &serde_json::Value) -> InputLimit {
     InputLimit::Unknown
 }
 
+pub(super) fn stream_fault(error: &serde_json::Value, retry: Option<u64>) -> Fault {
+    if model_missing(error) {
+        return Fault::UnknownModel;
+    }
+    // 只采信明确的结构化分类，不能根据报错正文推断权限、限流范围或请求错误。
+    for field in ["code", "type"] {
+        match error[field].as_str() {
+            Some("global_rate_limit" | "rate_limit" | "rate_limit_exceeded"
+                | "rate_limit_error" | "node_quota_exhausted" | "node_quota_exceeded") => {
+                return rate(error, retry);
+            }
+            Some("invalid_request" | "invalid_request_error" | "invalid_parameter") => {
+                return Fault::Invalid;
+            }
+            Some("context_length_exceeded" | "request_too_large") => {
+                return Fault::TooLarge(input_limit(error));
+            }
+            Some("permission_denied" | "permission_error" | "forbidden") => {
+                return Fault::Forbidden;
+            }
+            _ => (),
+        }
+    }
+    Fault::Broken
+}
+
 fn rate(error: &serde_json::Value, retry: Option<u64>) -> Fault {
     // 只有明确标明是节点额度的结构化码才允许换机。信息文本或普通 429 不足以判定范围。
     if matches!(
@@ -394,7 +420,11 @@ pub(super) fn response<R: BufRead>(
         );
     }
     match head.code {
-        Some(200) => event_body(reader, head.headers),
+        Some(200) => {
+            let input = event_body(reader, head.headers)?;
+            *service_retry_after = retry();
+            Ok(input)
+        }
         Some(503) => {
             *service_retry_after = retry();
             Err(Fault::Broken)

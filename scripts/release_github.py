@@ -417,8 +417,23 @@ def candidate(releases: list[dict[str, object]], record: Record) -> dict[str, ob
     return matches[0] if matches else None
 
 
-def before_publish(gh: GitHub, version: str, supersede: str | None) -> str:
-    return check_previous(gh, version, gh.releases(), None, supersede)
+def before_publish(gh: GitHub, version: str, supersede: str | None,
+                   prior: dict[str, object] | None) -> tuple[str, str | None]:
+    releases = gh.releases()
+    if prior is not None:
+        reserved = text(prior.get("version"))
+        matches = [item for item in releases if tag_version(text(item.get("tag_name"))) == reserved]
+        if matches:
+            require(len(matches) == 1 and draft_marker(matches[0])[1] == prior.get("github_release_id"),
+                    "未决版本已公开或草稿身份冲突，不能替代。")
+        elif prior.get("supersede"):
+            require(supersede == prior.get("github_release_id"), "未找到指定的未决草稿，不能替代。")
+            # B 替代 A 后在创建草稿前中断。授权针对本机 B，远端仍须逐项核对 B 预检时的 A。
+            supersede = text(prior.get("supersede"))
+            previous = check_previous(gh, reserved, releases, None, supersede)
+            require(previous == prior.get("github_previous"), "未决发布的 GitHub 前序已变化，不能替代。")
+            return previous, supersede
+    return check_previous(gh, version, releases, None, supersede), supersede
 
 
 def check_previous(gh: GitHub, version: str, releases: list[dict[str, object]], record: Record | None,

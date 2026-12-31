@@ -553,6 +553,8 @@ fn installer_helper(
             Attempt::with_gate(path.to_owned(), intent, guard)?
         } else {
             let attempt = Attempt::begin(system, path.to_owned(), intent)?;
+            // 卸载与正常启动共用事务边界，不能因根目录保留旧材料就拒绝已切换的整套新版。
+            require_ready_at(&root, &running)?;
             verify_cli_idle()?;
             attempt.stop_idle_with(system, inspect_engine)?;
             attempt

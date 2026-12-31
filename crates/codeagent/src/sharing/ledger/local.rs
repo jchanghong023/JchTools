@@ -99,6 +99,7 @@ impl Ledger {
     }
 
     pub(in crate::sharing) fn retry_local(&self, today: i32) {
+        self.retry_settlements();
         let mut backlog = shared(&self.local_failed);
         // 当天只有登记、没有最终用量时不能以部分补记解除保护。跨日后仅登记缺失，不猜用量。
         let due = |item: &Charge| item.total.is_some() || item.day < today;

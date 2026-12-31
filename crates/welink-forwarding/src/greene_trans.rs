@@ -642,6 +642,7 @@ enum Receipt {
 struct ClipboardReceipt {
     discard_prefix: bool,
     transfer: bool,
+    listing: bool,
     data_open: bool,
     terminal: Option<Receipt>,
     reusable_batch: bool,
@@ -655,19 +656,35 @@ impl ClipboardReceipt {
             return Ok(());
         }
         let (header, line) = protocol_record(line);
+        let connection = header.map(connection_identity).transpose()?;
         if self.reusable_batch {
-            let connection = header.map(connection_identity).transpose()?;
             self.scan_reusable_batch(line, filename, connection);
             return Ok(());
         }
         if data_command().is_match(line) {
-            // 允许既有客户端的时间/标签前缀，但一次只接受一条完整的目标 STOR。
-            if self.transfer || line.strip_prefix(b"STOR ") != Some(filename) {
+            // 固定包名覆盖前允许独立的目录查询，不允许重叠事务或第二次上传。
+            if self.transfer || self.listing {
                 return Err(unattributable_log());
             }
-            self.transfer = true;
-        } else if self.transfer {
+            self.connection = connection;
+            let command = line.split(u8::is_ascii_whitespace).next();
+            if matches!(command, Some(b"MLSD" | b"LIST" | b"NLST")) {
+                self.listing = true;
+            } else if line.strip_prefix(b"STOR ") == Some(filename) {
+                self.transfer = true;
+            } else {
+                return Err(unattributable_log());
+            }
+        } else if self.transfer || self.listing {
+            if self.connection != connection && ftp_reply().is_match(line) {
+                return Err(unattributable_log());
+            }
             match line {
+                _ if self.listing && self.data_open && completed_reply(line) => {
+                    self.listing = false;
+                    self.data_open = false;
+                    self.connection = None;
+                }
                 b"226 Transfer complete." if self.terminal.is_none() && self.data_open => {
                     self.terminal = Some(Receipt::Confirmed);
                 }
@@ -677,7 +694,7 @@ impl ClipboardReceipt {
                     self.data_open = true;
                 }
                 [a @ (b'4' | b'5'), b @ b'0'..=b'9', c @ b'0'..=b'9', b' ', ..]
-                    if !self.data_open && self.terminal.is_none()
+                    if self.transfer && !self.data_open && self.terminal.is_none()
                         && matches!(&line[..3], b"425" | b"450" | b"451" | b"452" | b"532" | b"550" | b"552" | b"553") =>
                 {
                     let code = u16::from(a - b'0') * 100
@@ -761,6 +778,7 @@ impl ClipboardReceipt {
     }
 }
 
+#[cfg(test)]
 fn clipboard_protocol_record(line: &[u8]) -> &[u8] {
     protocol_record(line).1
 }
@@ -835,30 +853,33 @@ fn check_log_boundary(log: &mut File, end: u64) -> io::Result<()> {
     if end == 0 {
         return Ok(());
     }
-    // A concurrent upload already in STOR at the observation boundary can
-    // emit a late 226 after our STOR. Reject a visible open data transaction.
+    // 按进程和连接核对窗口内仍在途的事务，另一连接的完成不能解除阻塞。
     let mut tail = [0; 4 * 1024];
     let count = bounded_len(end, tail.len());
     let start = end - count as u64;
     log.seek(SeekFrom::Start(start))?;
     log.read_exact(&mut tail[..count])?;
-    let mut lines = tail[..count].rsplit(|byte| *byte == b'\n').peekable();
-    while let Some(line) = lines.next() {
-        if start != 0 && lines.peek().is_none() {
-            break; // unknown prefix at the bounded lookback
-        }
-        let line = clipboard_protocol_record(line);
+    let mut lines = tail[..count].split(|byte| *byte == b'\n');
+    if start != 0 {
+        lines.next();
+    }
+    let mut open = std::collections::HashSet::new();
+    for line in lines {
+        let (header, line) = protocol_record(line);
+        let connection = header.map(connection_identity).transpose()?;
         if data_command().is_match(line)
             || matches!(
                 line,
                 [b'1', b'2', b'5', b' ', ..] | [b'1', b'5', b'0', b' ', ..]
             )
         {
-            return Err(unattributable_log());
+            open.insert(connection);
+        } else if completed_reply(line) || failed_reply(line) {
+            open.remove(&connection);
         }
-        if completed_reply(line) || failed_reply(line) {
-            break;
-        }
+    }
+    if !open.is_empty() {
+        return Err(unattributable_log());
     }
     Ok(())
 }

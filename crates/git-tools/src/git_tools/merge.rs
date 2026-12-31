@@ -142,7 +142,7 @@ pub(super) fn fetch_and_merge(
             result = "conflict",
             "Git 自动合并出现冲突，保留现场"
         );
-        if let Err(error) = record_conflict(git, root, remote, upstream_branch, ctx.control, &unresolved) {
+        if let Err(error) = record_conflict(git, root, (remote, upstream_branch), ctx, &unresolved, out.success) {
             tracing::warn!(event = "git_merge_recovery_unavailable", "无法保存冲突续办凭据");
             (ctx.log)(&format!("已保留冲突现场，但无法登记自动续办：{error:#}；请手动完成合并"));
         }
@@ -197,27 +197,60 @@ pub(super) fn fetch_and_merge(
 fn record_conflict(
     git: &dyn GitRunner,
     root: &Path,
-    remote: &str,
-    branch: &str,
-    control: &Control,
+    (remote, branch): (&str, &str),
+    ctx: &Ctx<'_>,
     paths: &[String],
+    merge_succeeded: bool,
 ) -> Result<()> {
+    let control = ctx.control;
     control.check_cancelled()?;
     let Some(mut pending) = Pending::load(git, root)? else {
         bail!("没有本工具已核验的待推送提交");
     };
-    let generation = merge_generation(git, root)?;
-    let parents = git.run_ok(root, &["rev-parse", "HEAD", "MERGE_HEAD", "FETCH_HEAD"])?;
-    control.check_cancelled()?;
-    let mut ids = parents.split_whitespace();
-    let (Some(head), Some(incoming), Some(fetched), None) = (ids.next(), ids.next(), ids.next(), ids.next()) else {
-        bail!("无法核对自动合并的父提交");
-    };
-    if pending.head != head || incoming != fetched || !pending.matches_target(remote, branch) {
+    pending.verify_destination(ctx.branch, ctx.push_url)?;
+    if !pending.matches_target(remote, branch) || pending.conflict.is_some() {
         bail!("合并现场不属于本次逐文件任务");
     }
+    let (incoming, generation) = if merge_succeeded
+        && !git.recovery_file(root)?.with_file_name("MERGE_HEAD").try_exists()?
+    {
+        // 自动暂存恢复时合并已经落入 HEAD。只接受本次双亲合并或可证明的快进。
+        control.check_cancelled()?;
+        let fetched = git.run_ok(root, &["rev-parse", "FETCH_HEAD"])?;
+        let fetched = fetched.trim_end();
+        control.check_cancelled()?;
+        let tip = git.run_ok(root, &["rev-list", "--parents", "-n", "1", "HEAD"])?;
+        let mut ids = tip.split_whitespace();
+        let head = ids.next().context("无法核对自动合并结果")?;
+        if head == pending.head || fetched.is_empty() {
+            bail!("未能确认自动合并已完成");
+        }
+        if head == fetched {
+            if !pending.head.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !git_status_flag(git, root, &["merge-base", "--is-ancestor", &pending.head, head], control)?
+            {
+                bail!("快进结果未包含待推送提交");
+            }
+        } else if !ids.eq([pending.head.as_str(), fetched]) {
+            bail!("自动合并结果不是本次预期的双亲提交");
+        }
+        pending.head = head.to_owned();
+        (fetched.to_owned(), None)
+    } else {
+        let generation = merge_generation(git, root)?;
+        control.check_cancelled()?;
+        let parents = git.run_ok(root, &["rev-parse", "HEAD", "MERGE_HEAD", "FETCH_HEAD"])?;
+        let mut ids = parents.split_whitespace();
+        let (Some(head), Some(incoming), Some(fetched), None) = (ids.next(), ids.next(), ids.next(), ids.next()) else {
+            bail!("无法核对自动合并的父提交");
+        };
+        if pending.head != head || incoming != fetched {
+            bail!("合并现场不属于本次逐文件任务");
+        }
+        (incoming.to_owned(), Some(generation))
+    };
     pending.conflict = Some(Conflict {
-        incoming: incoming.to_owned(),
+        incoming,
         generation,
         paths: paths.to_vec(),
         staged: staged_diff(git, root, control)?,

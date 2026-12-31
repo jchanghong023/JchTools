@@ -273,18 +273,17 @@ pub(crate) fn classify(r: &Response) -> Booking {
             || "尚未开放预约".into(),
             |days| format!("尚未开放，最多提前 {days} 天"),
         )),
-        // 只接受现有零码终态；未证实的 data 结构交给预约记录核实。
+        // 只接受已知零码终态；不猜测附带消息的含义，交给原账号预约记录核实。
         Some(0)
             if matches!(r.status, 200 | 201)
                 && (b["code"].as_u64() == Some(0) || b["code"] == "0")
-                && b["error"].is_null()
-                && b["errors"].is_null()
-                && ["success", "ok"]
-                    .iter()
-                    .all(|k| b.get(*k).is_none_or(|v| v.as_bool() == Some(true)))
-                && b["status"].is_null()
-                && b["errorCode"].is_null()
-                && b["data"].is_null() =>
+                && b.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| match key.as_str() {
+                        "code" => true,
+                        "success" | "ok" => value.as_bool() == Some(true),
+                        _ => value.is_null(),
+                    })
+                }) =>
         {
             Booking::Success
         }
@@ -947,22 +946,30 @@ fn spans_page(
             let actual = span.get(field).ok_or(Error::Protocol)?;
             matches &= number(actual).ok_or(Error::Protocol)? == value.unsigned_abs();
         }
-        if matches
-            && span["cancelled"] != true
-            && !matches!(
-                span["state"].as_str(),
-                Some("cancelled" | "canceled" | "completed")
-            )
-        {
-            match span.get("approveState") {
-                None => return Ok((size, true)),
-                Some(state) => match state.as_str() {
-                    Some("rejected") => continue,
-                    Some("pending") => *pending_approval = true,
-                    Some("approved" | "needless") => return Ok((size, true)),
-                    _ => return Err(Error::Protocol),
-                },
+        if !matches {
+            continue;
+        }
+        match span.get("cancelled") {
+            Some(Value::Bool(true)) => continue,
+            None | Some(Value::Bool(false)) => {}
+            _ => return Err(Error::Protocol),
+        }
+        // 待参加列表允许省略状态；显式状态必须能识别，审批通过也不能覆盖未知状态。
+        if let Some(state) = span.get("state") {
+            match state.as_str() {
+                Some("cancelled" | "canceled" | "completed") => continue,
+                Some("inProgress") => {}
+                _ => return Err(Error::Protocol),
             }
+        }
+        match span.get("approveState") {
+            None => return Ok((size, true)),
+            Some(state) => match state.as_str() {
+                Some("rejected") => continue,
+                Some("pending") => *pending_approval = true,
+                Some("approved" | "needless") => return Ok((size, true)),
+                _ => return Err(Error::Protocol),
+            },
         }
     }
     Ok((size, false))

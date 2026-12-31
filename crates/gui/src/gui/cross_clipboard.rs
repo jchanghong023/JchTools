@@ -402,6 +402,8 @@ pub(super) struct ClipboardController<R> {
     hiding: Cell<bool>,
     #[cfg(windows)]
     receiver_generation: Cell<u64>,
+    #[cfg(windows)]
+    configuration_generation: Cell<u64>,
     revision: Cell<u64>,
     request: RefCell<Arc<AtomicBool>>,
     closed: Arc<Mutex<bool>>,
@@ -561,6 +563,8 @@ impl<R: Runtime> ClipboardController<R> {
             hiding: Cell::default(),
             #[cfg(windows)]
             receiver_generation: Cell::default(),
+            #[cfg(windows)]
+            configuration_generation: Cell::default(),
             revision: Cell::default(),
             request: RefCell::default(),
             closed: Arc::default(),
@@ -760,6 +764,8 @@ impl<R: Runtime> ClipboardController<R> {
                         this.apply_configuration();
                     }
                     Err(error) => {
+                        #[cfg(windows)]
+                        super::app_exit::withdraw_window_close("跨机剪贴板配置保存失败，请检查后重试。");
                         view.set_error(error.into());
                         this.ready(&view);
                     }
@@ -802,22 +808,26 @@ impl<R: Runtime> ClipboardController<R> {
 
     #[cfg(windows)]
     fn apply_configuration(self: &Rc<Self>) {
+        // 配置回执属于保存任务，不因切页或关窗停止观察而失效。
         let generation = self.bump_observation();
+        self.configuration_generation.set(generation);
         let io = self.runtime.io();
-        // 落盘后的应用不等前台状态查询，工作线程不持有窗口引用。
-        let weak = Rc::downgrade(self);
-        self.runtime.background(
+        self.background(
             move || io.activate_receiver(),
-            move |result| {
-                let Some(this) = weak.upgrade() else { return };
-                if let Err(error) = result {
-                    if generation == this.receiver_generation.get() {
-                        if let Some(ui) = this.runtime.ui() {
-                            ui.clip().set_error(format!("配置已保存，未确认后台已应用：{error}").into());
-                        }
+            move |this, ui, result| {
+                if generation != this.configuration_generation.get() {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        tracing::info!(event = "cross_clipboard_applied", "后台已确认应用剪贴板配置");
+                        this.poll_receiver();
                     }
-                } else {
-                    this.poll_receiver();
+                    Err(error) => {
+                        tracing::warn!(event = "cross_clipboard_apply_failed", %error, "后台未确认应用剪贴板配置");
+                        ui.clip().set_error(format!("配置已保存，未确认后台已应用：{error}，请重新保存。").into());
+                        super::app_exit::withdraw_window_close("跨机剪贴板配置已保存，但后台未确认应用，请重新保存。");
+                    }
                 }
             },
         );
@@ -967,10 +977,31 @@ impl<R: Runtime> ClipboardController<R> {
         self.runtime.stop(Slot::Drop);
         self.runtime.stop(Slot::Receive);
         self.runtime.stop(Slot::Restore);
-        let _ = self.restore_error.take();
         self.observing.set(false);
         self.bump_observation();
         self.incoming.borrow_mut().cancel();
+    }
+
+    #[cfg(windows)]
+    pub(super) fn resume_after_close(self: &Rc<Self>) {
+        let Some(ui) = self.runtime.ui() else { return };
+        // 旧请求始终持有已取消的令牌，重新开放写入只对新请求有效。
+        request_token(true, &self.request);
+        *self.closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        let view = ui.clip();
+        view.set_preparing(false);
+        if !view.get_can_test() {
+            view.set_can_test(true);
+            view.set_test_feedback(SharedString::default());
+        }
+        if self.sending.replace(false) {
+            view.set_status("发送已取消，结果未确认".into());
+        }
+        self.ready(&view);
+        if self.restore_error.borrow().is_some() {
+            self.retry_restore();
+        }
+        self.observation_changed();
     }
 
     pub(super) fn drop_file(self: &Rc<Self>, path: &Path) {
@@ -1192,11 +1223,14 @@ impl<R: Runtime> ClipboardController<R> {
             return;
         }
         let io = self.runtime.io();
+        let token = self.request.borrow().clone();
         self.background(
             move || io.tray_ready(),
             move |this, ui, result| {
                 this.hiding.set(false);
-                if this.runtime.exit_paused() || ui.screen() != PageKey::CrossClipboard || ui.confirm_open() {
+                if token.load(Ordering::Acquire) || this.runtime.exit_paused()
+                    || ui.screen() != PageKey::CrossClipboard || ui.confirm_open()
+                {
                     return;
                 }
                 if matches!(result, Ok(true)) && this.runtime.hide(ui) {
@@ -1207,6 +1241,11 @@ impl<R: Runtime> ClipboardController<R> {
             },
         );
     }
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn unloaded_fixture(ui: &AppWindow) -> Rc<Controller> {
+    Controller::new(SlintRuntime::new(ui))
 }
 
 pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controller> {

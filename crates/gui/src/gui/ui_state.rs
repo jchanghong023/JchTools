@@ -158,7 +158,7 @@ pub(super) fn invalidate(ui: &impl PumpView, state: &State) {
                 if tool == Tool::Git {
                     "请选择要提交推送的 Git 仓库目录"
                 } else {
-                    "请选择要合并或拆分的目录"
+                    "合并请选择输入目录，拆分请选择 .md 文件"
                 }
                 .into(),
             );
@@ -245,6 +245,11 @@ pub(super) fn sync_ready_after_directory(ui: &impl PumpView, state: &State, out:
         if let Some(task) = state.task.clone() {
             ui.set_ready(false);
             invalidate_idle_directory(state);
+            if state.plan_recompute_failed || !organizer_plan_matches_draft(state) {
+                ui.set_plan_editable(false);
+                ui.set_status("整理计划已失效，请重新分析后再执行".into());
+                return;
+            }
             state.readiness_status_pending.set(true);
             ui.load_plan(
                 out,

@@ -109,6 +109,34 @@ pub fn validate_relative_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 停止信号可能来自关窗或其他进程，阻塞中的工作无法自行轮询。
+/// 工作结束即唤醒并回收监视线程，避免影响下一次任务。
+pub(crate) fn with_interrupt<T>(
+    name: &'static str,
+    should_stop: impl Fn() -> bool + Send,
+    interrupt: impl FnOnce() + Send,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let span = tracing::Span::current();
+        std::thread::Builder::new().name(name.into()).spawn_scoped(scope, move || {
+            let _entered = span.enter();
+            while finished.recv_timeout(std::time::Duration::from_millis(100))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                if should_stop() {
+                    interrupt();
+                    break;
+                }
+            }
+        }).map_err(|error| format!("无法启动取消监视：{error}"))?;
+        let result = run();
+        drop(done);
+        result
+    })
+}
+
 pub fn ensure_not_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
         Err("用户已取消初始化".to_string())

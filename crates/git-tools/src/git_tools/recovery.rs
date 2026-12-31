@@ -4,6 +4,7 @@ use anyhow::{bail, Context as _, Result};
 use std::{fs, io::Read as _, path::Path};
 
 use jchtools_file_core::control::Control;
+use jchtools_file_core::rules::path_digest;
 
 use super::command::GitRunner;
 
@@ -13,6 +14,8 @@ const LIMIT: usize = 10 * 1024 * 1024;
 #[derive(Debug)]
 pub(super) struct Pending {
     pub(super) head: String,
+    pub(super) local_branch: String,
+    pub(super) address_digest: String,
     pub(super) remote: String,
     pub(super) branch: String,
     pub(super) path: String,
@@ -22,12 +25,25 @@ pub(super) struct Pending {
 #[derive(Debug)]
 pub(super) struct Conflict {
     pub(super) incoming: String,
-    pub(super) generation: String,
+    /// 无 MERGE_HEAD 时，自动暂存恢复冲突发生在合并已完成之后。
+    pub(super) generation: Option<String>,
     pub(super) paths: Vec<String>,
     pub(super) staged: String,
 }
 
 impl Pending {
+    pub(super) fn verify_destination(&self, local_branch: &str, address: &str) -> Result<()> {
+        if self.local_branch != local_branch {
+            tracing::error!(event = "git_recovery_mismatch", stage = "branch", "待推送的本地分支已变化");
+            bail!("当前分支已从「{}」切换为「{local_branch}」，已保留待推送记录", self.local_branch);
+        }
+        if self.address_digest != path_digest(address, 64) {
+            tracing::error!(event = "git_recovery_mismatch", stage = "push_address", "实际推送地址已变化");
+            bail!("远端实际推送地址已变化，已保留待推送记录");
+        }
+        Ok(())
+    }
+
     pub(super) fn matches_target(&self, remote: &str, branch: &str) -> bool {
         self.remote == remote && self.branch == branch
     }
@@ -57,12 +73,17 @@ impl Pending {
         let remote = field(&mut fields)?;
         let branch = field(&mut fields)?;
         let path = field(&mut fields)?;
+        if field(&mut fields)? != "v2" {
+            bail!("旧版 Git 续办凭据无法核实原分支和推送地址，已保留记录，请在 Git 中手动核对");
+        }
+        let local_branch = field(&mut fields)?;
+        let address_digest = field(&mut fields)?;
         let kind = field(&mut fields)?;
         let conflict = match kind.as_str() {
             "push" if fields.next().is_none() && staged.is_empty() => None,
-            "merge" => {
+            "merge" | "autostash" => {
                 let incoming = field(&mut fields)?;
-                let generation = field(&mut fields)?;
+                let generation = (kind == "merge").then(|| field(&mut fields)).transpose()?;
                 let paths: Vec<String> = fields.map(str::to_owned).collect();
                 if paths.is_empty() {
                     bail!("Git 合并续办凭据缺少冲突文件");
@@ -71,14 +92,19 @@ impl Pending {
             }
             _ => bail!("无法识别 Git 续办凭据"),
         };
-        Ok(Self { head, remote, branch, path, conflict })
+        Ok(Self { head, local_branch, address_digest, remote, branch, path, conflict })
     }
 
     pub(super) fn save(&self, git: &dyn GitRunner, root: &Path) -> Result<()> {
         use std::fmt::Write as _;
-        let mut data = format!("{}\0{}\0{}\0{}\0", self.head, self.remote, self.branch, self.path);
+        let mut data = format!("{}\0{}\0{}\0{}\0v2\0{}\0{}\0", self.head, self.remote,
+            self.branch, self.path, self.local_branch, self.address_digest);
         if let Some(conflict) = &self.conflict {
-            let _ = write!(data, "merge\0{}\0{}", conflict.incoming, conflict.generation);
+            if let Some(generation) = &conflict.generation {
+                let _ = write!(data, "merge\0{}\0{}", conflict.incoming, generation);
+            } else {
+                let _ = write!(data, "autostash\0{}", conflict.incoming);
+            }
             for path in &conflict.paths {
                 data.push('\0');
                 data.push_str(path);
@@ -127,7 +153,11 @@ pub(super) fn head_id(git: &dyn GitRunner, root: &Path, control: &Control) -> Re
 
 pub(super) fn staged_diff(git: &dyn GitRunner, root: &Path, control: &Control) -> Result<String> {
     control.check_cancelled()?;
-    let diff = git.run_ok(root, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "HEAD", "--"])?;
+    // 即使用户隐藏子模块状态，也不能漏掉合并范围外的 gitlink 变更。
+    let diff = git.run_ok(root, &[
+        "diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
+        "--ignore-submodules=none", "-z", "HEAD", "--",
+    ])?;
     control.check_cancelled()?;
     Ok(diff)
 }

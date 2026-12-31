@@ -165,6 +165,19 @@ pub(super) fn has_window_coordinator() -> bool {
     WINDOW.with(|slot| slot.0.borrow().upgrade().is_some())
 }
 
+pub(super) fn withdraw_window_close(reason: &'static str) {
+    WINDOW.with(|slot| {
+        if let Some(window) = slot.0.borrow().upgrade() {
+            if window.closing.get() && !window.stopping.get() {
+                window.state.borrow_mut().close_after = false;
+                if let Some(ui) = window.platform.view() {
+                    ui.set_notice_text(reason.into());
+                }
+            }
+        }
+    });
+}
+
 pub(super) fn start_window_close(ui: &AppWindow) -> bool {
     WINDOW.with(|slot| {
         let window = slot.0.borrow().upgrade();
@@ -193,6 +206,7 @@ pub(super) trait ExitPlatform: 'static {
     fn background_activity(&self) -> Observers;
     fn stop_meeting(&self);
     fn stop_clipboard(&self);
+    fn resume_observers(&self, ui: &AppWindow);
     fn polling(&self) -> bool;
     fn start_polling(&self, tick: impl Fn() + 'static);
     fn stop_polling(&self);
@@ -273,11 +287,12 @@ impl<P: ExitPlatform> WindowExit<P> {
 
     fn finish_if_idle(&self) {
         let Some(ui) = self.platform.view() else { return };
-        // 转换结果未确认时，普通关窗撤回，让用户能查看最后的文件和提示。
+        // 收尾结果未确认时撤回普通关窗，恢复观察，但不重启已取消的前台任务。
         if self.closing.get() && !self.stopping.get() && !self.state.borrow().close_after {
             self.closing.set(false);
             ui.set_close_draining(false);
             self.platform.stop_polling();
+            self.platform.resume_observers(&ui);
             return;
         }
         let scope = if self.stopping.get() { Scope::Application } else { Scope::Window };
@@ -349,6 +364,13 @@ impl ExitPlatform for SlintExit {
         }
     }
 
+    fn resume_observers(&self, ui: &AppWindow) {
+        self.meeting.resume_after_close(ui);
+        if let Some(clipboard) = self.clipboard.get() {
+            clipboard.resume_after_close();
+        }
+    }
+
     fn polling(&self) -> bool {
         self.drain.running()
     }
@@ -415,6 +437,10 @@ mod tests {
         fn stop_clipboard(&self) {
             self.clipboard_stop_requests
                 .set(self.clipboard_stop_requests.get() + 1);
+        }
+
+        fn resume_observers(&self, _: &AppWindow) {
+            assert!(!self.polling(), "恢复窗口前应停止关窗轮询");
         }
 
         fn polling(&self) -> bool {
@@ -604,6 +630,65 @@ mod tests {
         assert!(migration_cancel.load(Ordering::Acquire));
         drop(coordinator);
         assert!(!stopping());
+    }
+
+    #[test]
+    fn withdrawn_close_releases_clipboard_draft_after_cancelling_drop() {
+        let ui = model();
+        ui.set_active_page(jchtools_ui::PageKey::CrossClipboard);
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        let clipboard = cross_clipboard::unloaded_fixture(&ui);
+        let coordinator = install(
+            &ui,
+            &state,
+            &Rc::new(Clipboard::from(clipboard.clone())),
+            &meeting::wire(&ui),
+            Rc::new(Startup::default()),
+            Arc::default(),
+        );
+        let view = ui.global::<jchtools_ui::ClipBridge<'_>>();
+        view.set_repository("git@host:repo".into());
+        view.set_draft("保留的草稿".into());
+        view.set_can_configure(true);
+        clipboard.drop_file(std::path::Path::new("待处理.txt"));
+        assert!(view.get_preparing());
+        coordinator.start_window_close(&ui);
+        state.borrow_mut().close_after = false;
+        coordinator.finish_if_idle();
+        assert!(!view.get_preparing());
+        assert_eq!(view.get_draft(), "保留的草稿");
+        assert!(view.get_can_send());
+    }
+
+    #[test]
+    fn withdrawn_close_releases_interactive_meeting_controls_without_losing_edits() {
+        let ui = model();
+        ui.set_active_page(jchtools_ui::PageKey::Settings);
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        let coordinator = install(
+            &ui,
+            &state,
+            &Rc::new(Clipboard::new()),
+            &meeting::wire(&ui),
+            Rc::new(Startup::default()),
+            Arc::default(),
+        );
+        let view = ui.global::<Meeting<'_>>();
+        view.set_account("待保存账号".into());
+        view.set_testing(true);
+        coordinator.start_window_close(&ui);
+        state.borrow_mut().close_after = false;
+        coordinator.finish_if_idle();
+        assert!(!ui.get_close_draining());
+        assert!(!view.get_testing());
+        assert_eq!(view.get_account(), "待保存账号");
+
+        ui.set_active_page(jchtools_ui::PageKey::Meeting);
+        view.set_querying(true);
+        coordinator.start_window_close(&ui);
+        state.borrow_mut().close_after = false;
+        coordinator.finish_if_idle();
+        assert!(!view.get_querying());
     }
 
     #[test]

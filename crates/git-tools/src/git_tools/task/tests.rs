@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+mod resume;
 use crate::git_tools::status::FileChange;
 use crate::git_tools::testing::{
     any_err, any_fail, any_ok, checked_message, collect_logs, fail, joined, logs_fn, ok,
@@ -644,6 +645,8 @@ fn pending_push_terminations_preserve_the_verified_commit() {
 fn pending(head: &str) -> Pending {
     Pending {
         head: head.into(), remote: "origin".into(), branch: "main".into(),
+        local_branch: "main".into(),
+        address_digest: jchtools_file_core::rules::path_digest(crate::git_tools::testing::URL, 64),
         path: "a.txt".into(), conflict: None,
     }
 }
@@ -850,7 +853,7 @@ fn run_task_resumes_resolved_merge_then_reports_clean() {
     let mut record = pending("p1");
     record.conflict = Some(crate::git_tools::recovery::Conflict {
         incoming: "p2".into(),
-        generation: merge_generation(&git, root).unwrap(),
+        generation: Some(merge_generation(&git, root).unwrap()),
         paths: vec!["conflict.txt".into()],
         staged: String::new(),
     });

@@ -13,6 +13,7 @@ use super::{Metric, RangeData, Sample, Snapshot, Totals, UsageRow};
 
 mod local;
 mod migration;
+pub(super) mod pending;
 
 #[cfg(test)]
 mod legacy_fixture;
@@ -52,6 +53,7 @@ pub(super) struct Ledger {
     /// 尚未被成功写入覆盖的共享写入目标（尝试或节点），仅用于提示统计可能不完整。
     center_failed: Mutex<HashSet<Uuid>>,
     local_failed: Mutex<local::Backlog>,
+    pending: Mutex<pending::Pending>,
 }
 
 struct NodeLabel {
@@ -81,13 +83,15 @@ impl Ledger {
     ) -> Result<Self, String> {
         std::fs::create_dir_all(root).map_err(|_| "无法创建共享用量目录".to_owned())?;
         let backlog = local::Backlog::load(root)?;
-        Self::initialize(root, decrypt, backlog).map_err(|error| report("打开", error))
+        let pending = pending::Pending::open(root, false)?;
+        Self::initialize(root, decrypt, backlog, pending).map_err(|error| report("打开", error))
     }
 
     fn initialize(
         root: &Path,
         decrypt: &dyn Fn(&[u8]) -> Result<String, crate::codeagent::CheckResult>,
         backlog: local::Backlog,
+        pending: pending::Pending,
     ) -> Stored<Self> {
         let mut db = Connection::open(root.join("sharing-usage.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(2))?;
@@ -119,6 +123,7 @@ impl Ledger {
             since,
             center_failed: Mutex::new(HashSet::new()),
             local_failed: Mutex::new(backlog),
+            pending: Mutex::new(pending),
         })
     }
 
@@ -183,8 +188,74 @@ impl Ledger {
         })
     }
 
+    /// 中心确认与 POST 之间跨日或达限，只能改动同一节点尚未结算的预登记。
+    pub(super) fn revise_admission(
+        &self,
+        attempt: Uuid,
+        node: Uuid,
+        probe: bool,
+        day: Option<i32>,
+    ) -> Result<(), String> {
+        let changed = self.run("更正发送前登记", |db| {
+            let key = params![bytes(&attempt), bytes(&node)];
+            let count = match (probe, day) {
+                (false, Some(day)) => db.execute(
+                    "UPDATE attempts SET day=?3 WHERE id=?1 AND node=?2 AND completed=0 AND total IS NULL",
+                    params![bytes(&attempt), bytes(&node), day],
+                )?,
+                (true, Some(day)) => db.execute(
+                    "UPDATE probe_usage SET day=?3 WHERE id=?1 AND node=?2 AND total IS NULL",
+                    params![bytes(&attempt), bytes(&node), day],
+                )?,
+                (false, None) => db.execute(
+                    "DELETE FROM attempts WHERE id=?1 AND node=?2 AND completed=0 AND total IS NULL",
+                    key,
+                )?,
+                (true, None) => db.execute(
+                    "DELETE FROM probe_usage WHERE id=?1 AND node=?2 AND total IS NULL",
+                    key,
+                )?,
+            };
+            Ok(count)
+        })?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err("尝试未登记或已结算，无法更正发送日期".into())
+        }
+    }
+
     pub(super) fn settle(&self, attempt: Uuid, id: Uuid, tokens: Totals) -> Result<(), String> {
-        let recorded = self.center_write(attempt, "结算用量", |db| {
+        let recorded = self.write_settlement(attempt, id, tokens).inspect_err(|_| {
+            shared(&self.pending).save(attempt, id, tokens);
+        })?;
+        if !recorded {
+            return Err("用量报告不属于该节点的已知尝试".to_owned());
+        }
+        shared(&self.pending).ack(attempt);
+        Ok(())
+    }
+
+    fn retry_settlements(&self) {
+        let mut pending = shared(&self.pending);
+        // 每轮有界，失败的尝试移到队尾，不阻塞后续用量。
+        for _ in 0..pending.entries.len().min(32) {
+            pending.persist(0);
+            let entry = &pending.entries[0];
+            let attempt = entry.attempt;
+            let result = self.write_settlement(attempt, entry.node, entry.totals);
+            if matches!(result, Ok(true)) && pending.ack(attempt) {
+                tracing::info!(event = "sharing_settlement_recovered", %attempt, "中心用量已按原尝试补记");
+            } else {
+                pending.entries.rotate_left(1);
+                tracing::warn!(event = "sharing_settlement_pending", %attempt, "中心用量补记尚未完成，稍后再试");
+                break;
+            }
+        }
+    }
+
+    fn write_settlement(&self, attempt: Uuid, id: Uuid, tokens: Totals) -> Result<bool, String> {
+        self.center_write(attempt, "结算用量", |db| {
             let changed = db.execute(
                 "UPDATE attempts SET input = ?3, output = ?4, total = ?5
                  WHERE id = ?1 AND node = ?2 AND output IS NULL",
@@ -228,12 +299,7 @@ impl Ledger {
                 params![bytes(&attempt), bytes(&id)],
                 |row| row.get(0),
             )?)
-        })?;
-        if recorded {
-            Ok(())
-        } else {
-            Err("用量报告不属于该节点的已知尝试".to_owned())
-        }
+        })
     }
 
     /// 独立保留恢复探测的实际用量，不计对外贡献、客户调用、缺失或性能样本。

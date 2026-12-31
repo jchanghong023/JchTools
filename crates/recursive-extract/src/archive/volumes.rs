@@ -204,9 +204,15 @@ impl VolumeScheme {
             .and_then(|name| name.to_str())
             .context("无效分卷名称")?;
         // X-10：档案头证明卷数，但不能扩大精确命名族的删除授权。
+        // RAR5 固定递增主干数字；旧版 RAR 仅在 NewVolName 置位时如此。
+        let new_names = info.new_rar_names || kind.eq_ignore_ascii_case("rar5");
         ensure!(
-            self != Self::OldRar || (!info.new_rar_names && !kind.eq_ignore_ascii_case("rar5")),
+            self != Self::OldRar || !new_names,
             "RAR 新式卷名不属于老式 .rNN 命名族，保留源包"
+        );
+        ensure!(
+            self != Self::RarParts || new_names,
+            "RAR 老式卷名不属于 part 命名族，保留源包"
         );
         ensure!(
             match self {
@@ -518,15 +524,25 @@ pub(super) struct VolumeIndex {
     directories: HashMap<PathBuf, Families>,
 }
 
+// 保留 Path 的分隔符比较语义；索引只折叠键，文件操作仍用原始拼写。
+fn directory_key(dir: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(name) = dir.to_str() {
+        return std::borrow::Cow::Owned(PathBuf::from(fsutil::fold_rel(name)));
+    }
+    std::borrow::Cow::Borrowed(dir)
+}
+
 impl VolumeIndex {
     fn directory(&mut self, dir: &Path, control: &Control, planning: bool) -> Result<&Families> {
         control.checkpoint()?;
-        if !self.directories.contains_key(dir) {
+        let key = directory_key(dir);
+        if !self.directories.contains_key(key.as_ref()) {
             let mut families = Families::new();
             let entries = match fs::read_dir(dir) {
                 Ok(entries) => entries,
                 Err(error) if planning && error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(self.directories.entry(dir.to_owned()).or_default());
+                    return Ok(self.directories.entry(key.into_owned()).or_default());
                 }
                 Err(error) => {
                     return Err(error)
@@ -542,17 +558,21 @@ impl VolumeIndex {
                 }
             }
             tracing::debug!(event = "archive_volume_index_ready", path = %dir.display(), families = families.len(), "目录分卷索引已建立");
-            self.directories.insert(dir.to_owned(), families);
+            return Ok(self.directories.entry(key.into_owned()).or_insert(families));
         }
-        Ok(&self.directories[dir])
+        Ok(&self.directories[key.as_ref()])
     }
 
     pub(super) fn occupied(&mut self, dir: &Path, control: &Control) -> Result<&Families> {
         self.directory(dir, control, true)
     }
 
+    fn indexed_parent(&mut self, path: &Path) -> Option<&mut Families> {
+        self.directories.get_mut(directory_key(path.parent()?).as_ref())
+    }
+
     pub(super) fn published(&mut self, path: &Path) {
-        if let Some(families) = path.parent().and_then(|dir| self.directories.get_mut(dir)) {
+        if let Some(families) = self.indexed_parent(path) {
             if let Some(key) = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -564,7 +584,7 @@ impl VolumeIndex {
     }
 
     pub(super) fn removed(&mut self, path: &Path) {
-        let Some(families) = path.parent().and_then(|dir| self.directories.get_mut(dir)) else {
+        let Some(families) = self.indexed_parent(path) else {
             return;
         };
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -641,9 +661,18 @@ fn resolve_volumes(
             padded_width = part_padding_width(digits);
         }
     }
+    let entry_name = archive.file_name();
+    let mut folded_entry = None;
     for path in families.get(&key).into_iter().flatten() {
         control.checkpoint()?;
-        if path == archive {
+        // 同一目录索引中的入口可能来自另一种目录或文件名大小写拼写。
+        if path.file_name() == entry_name
+            || (cfg!(windows)
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(|candidate| {
+                    let entry = folded_entry.get_or_insert_with(|| fsutil::fold_rel(&name));
+                    fsutil::fold_rel(candidate) == *entry
+                }))
+        {
             continue;
         }
         let metadata = fs::symlink_metadata(path)

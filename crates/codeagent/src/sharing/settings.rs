@@ -314,6 +314,7 @@ pub(super) enum Section {
     Catalog,
     Preferences,
     Selection,
+     Limits,
 }
 
 // 同一个 ID 跨中心重启保留代次；删除、重加（即使期间没有节点在线）也必须换代。
@@ -359,6 +360,8 @@ pub(super) fn apply(
     }
     if matches!(section, Section::All | Section::Preferences) {
         next.sharing = config.sharing;
+     }
+     if matches!(section, Section::All | Section::Preferences | Section::Limits) {
         next.capacity = config.capacity;
         next.daily_limit = config.daily_limit;
     }
@@ -414,9 +417,36 @@ pub fn save(config: &Config) -> Result<(), String> {
 pub fn save_catalog(config: &Config) -> Result<(), String> {
     update(config, Section::Catalog)
 }
-pub fn save_preferences(config: &Config) -> Result<(), String> {
-    update(config, Section::Preferences)
-}
+ impl Config {
+     pub fn save_limits(&self) -> Result<(), String> {
+         update(self, Section::Limits)
+     }
+ }
+ pub fn save_preferences(
+     config: &Config,
+     start_host: impl FnOnce() -> Result<(), String>,
+ ) -> Result<(), String> {
+     if !config.sharing {
+         return update(config, Section::Preferences);
+     }
+     let result = update_with(
+         config,
+         Section::Preferences,
+         jchtools_foundation::app_exit::paused(),
+         db,
+         || codeagent::ensure_started_with_host(start_host),
+         is_center,
+         send,
+     );
+     if let Err(error) = &result {
+         tracing::warn!(
+             event = "sharing_activation_failed",
+             reason = %jchtools_foundation::logging::safe_error(error),
+             "本机共享开启未获后台确认"
+         );
+     }
+     result
+ }
 pub fn save_selected_model(config: &Config) -> Result<(), String> {
     update(config, Section::Selection)
 }
@@ -445,11 +475,27 @@ fn update_with(
         return Err("应用正在退出，暂不受理共享设置更新".into());
     }
     let c = open()?;
-    let service = status()?;
-    if !service.running {
-        return apply(&c, config, section, center()).map(|_| ());
-    }
-    let instance = live_instance(&c, service.pid)?;
+     let service = status()?;
+     let enabling = config.sharing && matches!(section, Section::All | Section::Preferences);
+     if !service.running {
+         if enabling {
+             return Err("共享后台未运行，无法开启本机共享".into());
+         }
+         return apply(&c, config, section, center()).map(|_| ());
+     }
+     let instance = if enabling {
+         // 维护 PID 发布早于共享线程登记。只等待登记，投递后不重发。
+         let deadline = Instant::now() + Duration::from_secs(5);
+         wait_for_instance(&c, service.pid, || {
+             if Instant::now() >= deadline || jchtools_foundation::app_exit::paused() {
+                 return false;
+             }
+             std::thread::sleep(Duration::from_millis(50));
+             true
+         })?
+     } else {
+         live_instance(&c, service.pid)?
+     };
     deliver(&c, &instance, &Control::Update(config.clone(), section))
 }
 
@@ -552,15 +598,26 @@ fn await_response(
     }
     Err("共享后台未确认操作，请检查运行状态".into())
 }
-fn live_instance(c: &Connection, pid: Option<u32>) -> Result<String, String> {
-    get::<String>(c, "instance")?
-        .filter(|value| {
-            value
-                .split_once(':')
-                .is_some_and(|(s, _)| s.parse::<u32>().ok() == pid && pid.is_some())
-        })
-        .ok_or_else(|| "共享后台尚未就绪".into())
-}
+ fn live_instance(c: &Connection, pid: Option<u32>) -> Result<String, String> {
+     wait_for_instance(c, pid, || false)
+ }
+ fn wait_for_instance(
+     c: &Connection,
+     pid: Option<u32>,
+     mut wait: impl FnMut() -> bool,
+ ) -> Result<String, String> {
+     let pid = pid.ok_or("共享后台尚未就绪")?;
+     loop {
+         if let Some(instance) = get::<String>(c, "instance")?.filter(|value| {
+             value.split_once(':').is_some_and(|(s, _)| s.parse::<u32>().ok() == Some(pid))
+         }) {
+             return Ok(instance);
+         }
+         if !wait() {
+             return Err("共享后台尚未就绪".into());
+         }
+     }
+ }
 pub(super) fn initialize(c: &Connection) -> Result<String, String> {
     let instance = format!("{}:{}", std::process::id(), Uuid::new_v4());
     let tx = c.unchecked_transaction().map_err(|_| STORE_ERROR)?;

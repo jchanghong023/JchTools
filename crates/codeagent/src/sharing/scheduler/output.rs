@@ -1,15 +1,15 @@
 //! CS-06/07：只交付可见流块或成功尝试的聚合输入。交付后不再回放。
 use super::{ClientResponse, Clock, Fault, Input, Uuid, Value};
+use crate::sharing::gateway::Aggregator;
 
 const BUFFER_BYTES: usize = 32 * 1024 * 1024;
-const BUFFER_CHUNKS: usize = 32 * 1024;
 
 pub(super) struct Output<'a> {
     response: ClientResponse<'a>,
     request: Option<Uuid>,
     emit: &'a mut dyn FnMut(Value) -> bool,
     handed_off: bool,
-    chunks: Vec<Value>,
+    aggregate: Option<Aggregator>,
     bytes: usize,
 }
 
@@ -24,7 +24,7 @@ impl<'a> Output<'a> {
             request,
             emit,
             handed_off: false,
-            chunks: Vec::new(),
+            aggregate: Some(Aggregator::default()),
             bytes: 0,
         }
     }
@@ -44,13 +44,14 @@ impl<'a> Output<'a> {
             }
             return Ok(());
         }
-        if self.chunks.len() >= BUFFER_CHUNKS {
-            return Err(Fault::Broken);
-        }
         let mut budget = Budget(BUFFER_BYTES - self.bytes);
         serde_json::to_writer(&mut budget, &chunk).map_err(|_| Fault::Broken)?;
         self.bytes = BUFFER_BYTES - budget.0;
-        self.chunks.push(chunk);
+        // 非流式格式错误属于最终响应。仍接收结束原因和用量，不能提前取消上游、
+        // 触发换机重放或将节点置于冷却。超出缓存预算仍在上面立即停止。
+        if self.aggregate.as_mut().is_some_and(|value| value.push(&chunk).is_err()) {
+            self.aggregate = None;
+        }
         Ok(())
     }
 
@@ -58,14 +59,16 @@ impl<'a> Output<'a> {
         if self.handed_off {
             return false;
         }
-        self.chunks.clear();
+        self.aggregate = Some(Aggregator::default());
         self.bytes = 0;
         true
     }
 
     pub(super) fn flush(&mut self, input: &Input<'_>, clock: &dyn Clock) -> Result<(), Fault> {
-        for chunk in self.chunks.drain(..) {
+        if self.bytes != 0 {
             input.check(clock.now())?;
+            let chunk = self.aggregate.take().ok_or(Fault::Broken)?.into_chunk()?;
+            self.bytes = 0;
             if !(self.emit)(chunk) {
                 return Err(Fault::Cancelled);
             }

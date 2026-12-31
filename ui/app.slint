@@ -129,6 +129,7 @@ export component AppWindow inherits StyledWindow {
     callback update-install(string);
     in-out property <int> theme: 1;
     in-out property <[RuleRow]> rules;
+    in-out property <bool> organizer-permanent-delete;
     in-out property <[PlanRow]> plans;
     in-out property <[ToolRow]> tools;
     in-out property <int> tool-count: 1;
@@ -225,6 +226,18 @@ export component AppWindow inherits StyledWindow {
     in-out property <string> snap-hotkey-draft: "Ctrl+Alt+O";
     in-out property <string> snap-hotkey-status: "热键（待后台确认）";
     in-out property <bool> snap-recording: false;
+    in-out property <string> snap-record-error;
+    private property <int> snap-recorder: root.snap-copy-recording ? 2 : root.snap-recording ? 1 : 0;
+    callback snap-recorder-changed();
+    changed snap-recorder => { root.snap-recorder-changed(); }
+    private property <bool> snap-can-record: root.active-page == PageKey.snap-ocr && root.window-active
+        && root.snap-connected && root.effective-confirm-kind == 0 && !root.minimized;
+    changed snap-can-record => {
+        if (!root.snap-can-record) {
+            root.snap-recording = false;
+            root.snap-copy-recording = false;
+        }
+    }
     in-out property <string> snap-copy-hotkey: "Ctrl+Alt+C";
     in-out property <string> snap-copy-hotkey-draft: "Ctrl+Alt+C";
     in-out property <string> snap-max-image-kb: "1000";
@@ -685,6 +698,7 @@ export component AppWindow inherits StyledWindow {
                 // ============ 目录整理 ============
 if root.active-page == PageKey.organizer: OrganizerPage {
         organizer-running: root.busy && root.runtime-tool == PageKey.organizer;
+        permanent-delete: root.organizer-permanent-delete;
         busy: root.busy;
         confirm-kind: root.effective-confirm-kind;
         has-task: root.has-task;
@@ -929,6 +943,7 @@ if root.active-page == PageKey.git: GitPage {
                     snap-task: root.snap-task;
                     snap-detail-open <=> root.snap-detail-open;
                     snap-recording <=> root.snap-recording;
+                    snap-record-error: root.snap-record-error;
                     open-settings => root.navigation(PageKey.settings);
                     snap-record-key(a, b, c, d, e) => root.snap-record-key(a, b, c, d, e);
                     snap-save-settings => root.snap-save-settings();

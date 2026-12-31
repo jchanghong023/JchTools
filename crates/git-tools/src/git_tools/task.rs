@@ -160,6 +160,8 @@ fn process_change_inner(
         }
         let mut pending = Pending {
             head, remote: remote.to_owned(), branch: upstream_branch.to_owned(),
+            local_branch: ctx.branch.to_owned(),
+            address_digest: jchtools_file_core::rules::path_digest(ctx.push_url, 64),
             path: display.clone(), conflict: None,
         };
         if let Err(error) = pending.save(git, root) {
@@ -378,18 +380,62 @@ fn ahead_behind(git: &dyn GitRunner, root: &Path) -> Result<(u64, u64)> {
 }
 
 /// 先续办本工具已核验、但尚未确认推送的一项；不能确认归属时不得越过它提交下一项。
-fn recover_pending(git: &dyn GitRunner, info: &RepoInfo, ctx: &Ctx<'_>, ahead: u64) -> Result<Pending> {
-    let head = head_id(git, &info.root, ctx.control)?;
+fn recover_pending(git: &dyn GitRunner, info: &RepoInfo, ctx: &Ctx<'_>, ahead: u64) -> Result<Option<Pending>> {
     let pending = Pending::load(git, &info.root)?;
-    let Some(pending) = pending.filter(|pending| {
-        pending.head == head
-            && pending.matches_target(&info.upstream_remote, &info.upstream_branch)
-            && pending.conflict.is_none()
-    }) else {
+    if ahead == 0 && pending.is_none() {
+        return Ok(None);
+    }
+    let head = head_id(git, &info.root, ctx.control)?;
+    let Some(mut pending) = pending else {
         tracing::error!(event = "git_recovery_unverified", ahead, "不能核实本地领先提交属于已核验的逐文件任务");
         bail!("本地领先 upstream {ahead} 个提交，未能确认它们已通过本工具的提交核验；不会自动推送或开始下一项，请先在 Git 中核对并处理这些提交");
     };
-    Ok(pending)
+    pending.verify_destination(ctx.branch, ctx.push_url)?;
+    if !pending.matches_target(&info.upstream_remote, &info.upstream_branch) {
+        bail!("上游远端或目标分支已变化，已保留待推送记录");
+    }
+    if let Some(conflict) = &pending.conflict {
+        let expected_staged = if conflict.generation.is_some() {
+            // 外部合并必须恰有原来的两个父提交，且不能借解决冲突带入其他文件。
+            let tip = git.run_ok(&info.root, &["rev-list", "--parents", "-n", "1", "HEAD"])?;
+            if !tip.split_whitespace().eq([head.as_str(), pending.head.as_str(), conflict.incoming.as_str()]) {
+                bail!("HEAD 不是本次冲突的合并提交，已保留待推送记录");
+            }
+            let committed = git.run_ok(&info.root, &[
+                "diff", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none",
+                "-z", "HEAD^1", "HEAD", "--",
+            ])?;
+            if !staging_matches(&conflict.staged, &committed, &conflict.paths)? {
+                bail!("外部合并提交改动了非冲突文件，已保留待推送记录");
+            }
+            ""
+        } else {
+            if pending.head != head {
+                bail!("自动暂存恢复冲突后的 HEAD 已变化，已保留待推送记录");
+            }
+            conflict.staged.as_str()
+        };
+        let staged = staged_diff(git, &info.root, ctx.control)?;
+        if !staging_matches(expected_staged, &staged, &conflict.paths)? {
+            bail!("解决冲突后暂存区含有额外改动，已保留待推送记录");
+        }
+        tracing::info!(event = "git_merge_resume_verified", external_commit = conflict.generation.is_some(),
+            "已核实冲突解决后的提交和非冲突路径");
+        pending.head = head;
+        pending.conflict = None;
+        if ahead != 0 {
+            pending.save(git, &info.root)?;
+        }
+    } else if pending.head != head {
+        bail!("HEAD 已从待推送提交 {} 变为 {head}，已保留待推送记录", pending.head);
+    }
+    if ahead == 0 {
+        // 只有原分支、原目标和提交仍匹配时，才可按已同步处理，避免新任务覆盖旧凭据。
+        ctx.control.check_cancelled()?;
+        Pending::clear(git, &info.root);
+        return Ok(None);
+    }
+    Ok(Some(pending))
 }
 
 fn finish_without_changes(behind: u64) -> String {
@@ -575,7 +621,7 @@ fn run_task(
         Ok(MiddleState::Clean) => {}
         Ok(MiddleState::Merge { unresolved }) => {
             if unresolved.is_empty() {
-                let pending = match confirm_merge_ownership(&probe, &info, control) {
+                let pending = match confirm_merge_ownership(&probe, &info, &ctx) {
                     Ok(pending) => pending,
                     Err(_) if control.is_cancelled() => {
                         shared.set_state("已停止");
@@ -677,18 +723,20 @@ fn run_task(
     };
     let mut done = shared.done.load(Ordering::Relaxed);
     let mut total = changes.len() as u64 + done;
-    if ahead != 0 {
-        let mut pending = match recover_pending(&probe, &info, &ctx, ahead) {
-            _ if control.is_cancelled() => {
-                shared.set_state("已停止");
-                return "任务已停止：未开始处理新的文件".into();
-            }
-            Ok(pending) => pending,
-            Err(error) => {
-                shared.set_failed();
-                return format!("{error:#}");
-            }
-        };
+    let pending = match recover_pending(&probe, &info, &ctx, ahead) {
+        _ if control.is_cancelled() => {
+            shared.set_state("已停止");
+            return "任务已停止：未开始处理新的文件".into();
+        }
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::error!(event = "git_recovery_refused", ahead, branch = %info.branch,
+                error_type = "pending_verification_failed", "核对待推送记录失败，未启动下一项");
+            shared.set_failed();
+            return format!("{error:#}");
+        }
+    };
+    if let Some(mut pending) = pending {
         total += 1;
         shared.total.store(total, Ordering::Relaxed);
         shared.set_current(&pending.path);
@@ -792,14 +840,16 @@ fn run_task(
     format!("全部完成：{done} / {total} 个文件已逐个 commit 并 push 成功")
 }
 
-fn confirm_merge_ownership(git: &dyn GitRunner, info: &RepoInfo, control: &Control) -> Result<Pending> {
+fn confirm_merge_ownership(git: &dyn GitRunner, info: &RepoInfo, ctx: &Ctx<'_>) -> Result<Pending> {
+    let control = ctx.control;
     control.check_cancelled()?;
     let root = &info.root;
     const UNOWNED: &str = "无法确认此合并由本工具启动；已保留现场，未提交或推送，请在 Git 中手动处理";
     let pending = Pending::load(git, root)?.context(UNOWNED)?;
+    pending.verify_destination(ctx.branch, ctx.push_url)?;
     let conflict = pending.conflict.as_ref().context(UNOWNED)?;
     if !pending.matches_target(&info.upstream_remote, &info.upstream_branch)
-        || conflict.generation != merge_generation(git, root).context(UNOWNED)?
+        || conflict.generation.as_ref().context(UNOWNED)? != &merge_generation(git, root).context(UNOWNED)?
     {
         bail!("{UNOWNED}");
     }

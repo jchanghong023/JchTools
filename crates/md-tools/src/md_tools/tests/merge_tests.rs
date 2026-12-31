@@ -79,6 +79,24 @@ fn merge_setext_accepts_trailing_tabs() {
 }
 
 #[test]
+fn merge_prefers_thematic_breaks_to_list_prefixes_before_fences() {
+    for (rule, fence) in [("- - -", "~~~"), ("   *\t* *  ", "```")] {
+        let dir = tempfile::tempdir().unwrap();
+        let code = format!("{rule}\n  {fence}bash\n# shell comment\n{fence}\n");
+        let merged = super::merge_single(dir.path(), "a.md", &format!("{code}# 正文\n"));
+        assert_eq!(merged, format!("# a.md\n\n{code}## 正文\n"));
+    }
+}
+
+#[test]
+fn merge_ends_nested_list_fence_when_returning_to_parent_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = "- - - ~~~bash\n      # shell comment\n";
+    let merged = super::merge_single(dir.path(), "a.md", &format!("{code}  # 正文\n"));
+    assert_eq!(merged, format!("# a.md\n\n{code}  ## 正文\n"));
+}
+
+#[test]
 fn merge_closes_tab_separated_list_fence_before_parent_heading() {
     let dir = tempfile::tempdir().unwrap();
     let body = "- -\t```\n    # code\n    ```\n  # after\n";

@@ -68,7 +68,7 @@ impl Runtime {
         let pool = scheduler::Pool::new(ledger.clone());
         pool.set_catalog(&catalog);
         Ok(Self {
-            receipts: Arc::default(),
+            receipts: wire::Receipts::open(root)?,
             local_publication: Mutex::default(),
             root: root.to_owned(),
             catalog: RwLock::new(Arc::new(catalog)),
@@ -455,7 +455,8 @@ impl<N: Network> Roles<N> {
         let status = self.node_status();
         let text = status.text();
         let (mut node, node_reason) = status.runtime(&text);
-        if node == Status::Ready && (snapshot.active > 0 || snapshot.refreshing) {
+        // 断线重连时旧连接仍可能有已受理的调用，不能用连接状态掩盖实际工作。
+        if snapshot.active > 0 || (snapshot.refreshing && node != Status::Disabled) {
             node = Status::Working;
         }
         publish(Key::CodeAgentSharing, node, node_reason);
@@ -480,6 +481,7 @@ impl<N: Network> Roles<N> {
             (String::new(), Vec::new())
         };
         let date = day();
+        self.rt.receipts.flush();
         self.rt.ledger.retry_local(date);
         let (today, incomplete) = self.rt.ledger.today(date).unwrap_or((0, true));
         let status = self.node_status();
@@ -527,7 +529,8 @@ impl<N: Network> Drop for Roles<N> {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        // 最后一次周期报告之后，排空中的调用仍可能产生用量。只补本机账，不重放请求。
+        // 排空中的旧连接也可能收到最终用量；只补写本地记录，不联网或重放请求。
+        self.rt.receipts.flush();
         self.rt.ledger.retry_local(day());
     }
 }

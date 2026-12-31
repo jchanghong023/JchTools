@@ -199,9 +199,43 @@ impl ListingParser {
     }
 }
 
-/// 最外层档案头（`l -slt` 无 `-ba`）的逐行解析器：只认首个头块，
-/// 注释文本不可信，出现后绝不重新进入头块。
-pub(in crate::archive) struct VolumeHeaderParser {
+// List.cpp 的多行值以独占一行的 { 和 } 包围，但正文里的 } 不转义。
+// 只按 ZIP 尾记录确定正文行数，不从尾记录推断实际打开的卷数。
+fn zip_comment_lines(archive: &Path, tail: u64) -> Result<usize> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const END_SIZE: usize = 22;
+    let mut file = std::fs::File::open(archive).context("无法打开 ZIP 核对注释边界")?;
+    let end = file
+        .metadata()?
+        .len()
+        .checked_sub(tail)
+        .context("ZIP 尾部长度无效")?;
+    let len = end.min((END_SIZE + u16::MAX as usize) as u64);
+    file.seek(SeekFrom::Start(end - len))?;
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes).context("读取 ZIP 注释边界失败")?;
+    let mut starts = bytes.windows(END_SIZE).enumerate().filter_map(|(pos, record)| {
+        let start = pos + END_SIZE;
+        (record.starts_with(b"PK\x05\x06")
+            && usize::from(u16::from_le_bytes([record[20], record[21]])) == bytes.len() - start)
+            .then_some(start)
+    });
+    let start = starts.next().context("无法确认 ZIP 注释边界，保留源包")?;
+    ensure!(starts.next().is_none(), "ZIP 注释边界有歧义，保留源包");
+    // ZipHandler 的 BytesToString 在首个 NUL 处截断；List.cpp 不为末尾 LF 补空行。
+    let comment = bytes[start..].split(|&b| b == 0).next().unwrap_or_default();
+    let breaks = comment.iter().filter(|&&b| b == b'\n').count();
+    ensure!(breaks > 0, "ZIP 多行注释与引擎输出不一致，保留源包");
+    Ok(breaks + usize::from(!comment.ends_with(b"\n")))
+}
+
+/// 最外层档案头（`l -slt` 无 `-ba`）的逐行解析器：只认首个头块。
+pub(in crate::archive) struct VolumeHeaderParser<'a> {
+    archive: &'a Path,
+    tail: u64,
+    zip_comment_pending: bool,
+    comment_lines: Option<usize>,
     in_header: bool,
     header_seen: bool,
     kind: String,
@@ -210,9 +244,13 @@ pub(in crate::archive) struct VolumeHeaderParser {
     new_rar_names: bool,
 }
 
-impl VolumeHeaderParser {
-    pub(in crate::archive) fn new() -> Self {
+impl<'a> VolumeHeaderParser<'a> {
+    pub(in crate::archive) fn new(archive: &'a Path) -> Self {
         Self {
+            archive,
+            tail: 0,
+            zip_comment_pending: false,
+            comment_lines: None,
             in_header: false,
             header_seen: false,
             kind: String::new(),
@@ -226,13 +264,34 @@ impl VolumeHeaderParser {
         if err {
             return Ok(());
         }
+        if let Some(remaining) = self.comment_lines {
+            if remaining == 0 {
+                ensure!(line == "}", "ZIP 注释结束位置不符，保留源包");
+                self.comment_lines = None;
+            } else {
+                self.comment_lines = Some(remaining - 1);
+            }
+            return Ok(());
+        }
+        if std::mem::take(&mut self.zip_comment_pending) && line == "{" {
+            let lines = zip_comment_lines(self.archive, self.tail).inspect_err(|error| {
+                tracing::warn!(event = "zip_comment_boundary_failed", archive = %self.archive.display(), error = %error, "无法核对 ZIP 全局注释边界");
+            })?;
+            tracing::debug!(event = "zip_comment_boundary", archive = %self.archive.display(), lines, "已核对 ZIP 全局注释行数");
+            self.comment_lines = Some(lines);
+            return Ok(());
+        }
         let line = line.trim_end();
         if line == "--" && !self.header_seen {
             self.header_seen = true;
             self.in_header = true;
             return Ok(());
         }
-        // Comment 是不可信的原样文本；此后绝不重新进入头块，哪怕注释伪造 } / --。
+        // ZIP 的卷属性在全局注释之后。单行值不会跨行；空值后跟 { 才是多行。
+        if self.in_header && self.kind.eq_ignore_ascii_case("zip") && line.starts_with("Comment =") {
+            self.zip_comment_pending = line == "Comment =";
+            return Ok(());
+        }
         if line.starts_with("----") || line.starts_with("Comment =") || line == "{" {
             self.in_header = false;
         }
@@ -242,6 +301,9 @@ impl VolumeHeaderParser {
         if let Some((key, value)) = line.split_once(" = ") {
             match key {
                 "Type" => value.clone_into(&mut self.kind),
+                "Tail Size" if self.kind.eq_ignore_ascii_case("zip") => {
+                    self.tail = value.parse().context("ZIP 尾部长度无效")?;
+                }
                 "Volumes" => {
                     let value = value.parse::<usize>().context("引擎分卷数量无效")?;
                     ensure!(value > 0, "引擎分卷数量不能为零");
@@ -259,6 +321,7 @@ impl VolumeHeaderParser {
     }
 
     pub(in crate::archive) fn finish(self) -> Result<ArchiveVolumes> {
+        ensure!(self.comment_lines.is_none(), "ZIP 注释未完整结束，保留源包");
         ensure!(
             !self.multipart || self.count.is_some(),
             "引擎未提供可信的实际分卷数量，保留源包"
@@ -429,7 +492,7 @@ impl SevenZip {
                 command
                     .args(["l", "-slt", "-sccUTF-8", "-p-", "--"])
                     .arg(archive);
-                let mut parser = VolumeHeaderParser::new();
+                let mut parser = VolumeHeaderParser::new(archive);
                 let ctl = job.context.control.clone();
                 let run_result = self.run_protocol(
                     &mut command,

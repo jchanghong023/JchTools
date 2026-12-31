@@ -27,7 +27,8 @@ impl Drop for TestState {
     fn drop(&mut self) {
         drop(RETRY_GUARD.lock().unwrap().take());
         super::super::HOSTING_MODULES.store(self.was_hosting, Ordering::Release);
-        PAUSED.store(false, Ordering::Release);
+        PAUSED.cancel(0);
+        STOPPING.store(false, Ordering::Release);
     }
 }
 
@@ -652,7 +653,7 @@ fn responder_commits_or_cancels_using_the_received_decision() {
     }
 
     for (decision, outcome) in [(b"C", Phase::Cancel), (b"S", Phase::Stop)] {
-        let paused = std::sync::atomic::AtomicBool::new(false);
+        let paused = super::super::ExitPause::new(false);
         let mut pipe = ResponderPipe {
             decision,
             replies: Vec::new(),
@@ -808,6 +809,8 @@ fn committed_coordinate_waits_for_module_and_peer_before_returning_guard() {
             || Ok(vec!["本地任务".into()]),
             |labels| {
                 assert_eq!(labels, ["本地任务"]);
+                assert!(crate::app_exit::paused());
+                assert!(!stopping());
                 true
             },
             || waiting.set(true),
@@ -815,6 +818,7 @@ fn committed_coordinate_waits_for_module_and_peer_before_returning_guard() {
         .unwrap()
         .unwrap();
     assert!(waiting.get());
+    assert!(stopping());
     assert_eq!(*phases.lock().unwrap(), [Phase::Prepare, Phase::Prepare, Phase::Stop]);
     assert!(fixture.now() >= start + Duration::from_millis(60));
     assert!(lifetime.borrow().is_none());

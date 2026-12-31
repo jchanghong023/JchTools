@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn remapped_directory_keeps_original_archive_and_volume_exclusions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a"), b"existing").unwrap();
+    fs::write(root.join("outer.7z"), b"archive").unwrap();
+    let (fake, engine) = fake_harness();
+    let files = [
+        "a/inner.zip",
+        "a/set.7z.001",
+        "a/set.7z.002",
+        "a/plain.txt",
+        "other.zip",
+    ];
+    fake.register(
+        "outer.7z",
+        fake_spec(&files.map(|name| (name, 3)), &files.map(|name| (name, &b"new"[..]))),
+    );
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    job.config.exclusions = "a/inner.zip;a/set.7z.002".into();
+    assert!(engine.extract_one(&mut job, "outer.7z", 0).unwrap());
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"existing");
+    for file in files {
+        assert_eq!(fs::read(root.join(file.replace("a/", "a (1)/"))).unwrap(), b"new");
+    }
+    let pending: String = job.db.conn.query_row(
+        "SELECT group_concat(rel) FROM archives WHERE state='pending'",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(pending, "other.zip");
+    assert_eq!(job.summary.archives_skipped, 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn staged_directory_attributes_limit_nested_archives_but_not_siblings() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let stage = temp.path().join("stage");
+    fs::create_dir(&root).unwrap();
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    for (name, attribute) in [("hidden", FILE_ATTRIBUTE_HIDDEN), ("system", FILE_ATTRIBUTE_SYSTEM)] {
+        let dir = stage.join(name);
+        fs::create_dir_all(dir.join("child")).unwrap();
+        fs::write(dir.join("child/inner.zip"), b"new").unwrap();
+        let wide: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: 以 NUL 结尾的临时目录路径，缓冲区在调用期间有效。
+        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attribute) }, 0);
+    }
+    fs::write(stage.join("other.zip"), b"ok").unwrap();
+    for (hidden, system, expected) in [
+        (false, true, "hidden/child/inner.zip"),
+        (true, false, "system/child/inner.zip"),
+    ] {
+        job.config.include_hidden = hidden;
+        job.config.include_system = system;
+        let plan = plan_volume_renames(
+            &job, &stage, &root, &HashMap::new(), &HashMap::new(),
+            &DestinationParents::default(), &mut GitBoundaries::default(), &mut VolumeIndex::default(),
+        ).unwrap();
+        assert_eq!(plan.restricted, HashSet::from([expected.to_string()]));
+    }
+}
+
+#[test]
 fn parent_creation_rechecks_occupancy_after_planning() {
     let temp = tempfile::tempdir().unwrap();
     let parent = temp.path().join("parent");

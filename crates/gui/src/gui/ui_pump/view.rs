@@ -235,6 +235,7 @@ pump_properties! {
     metrics: (SharedString) get_metrics set_metrics;
     notice_text: (SharedString) get_notice_text set_notice_text;
     organizer_directory_draft: (SharedString) get_organizer_directory_draft set_organizer_directory_draft;
+    organizer_permanent_delete: (bool) _ set_organizer_permanent_delete;
     panel: (i32) get_panel set_panel;
     paused: (bool) get_paused set_paused;
     plan_delete_count: (i32) _ set_plan_delete_count;

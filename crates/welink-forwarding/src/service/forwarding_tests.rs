@@ -61,6 +61,7 @@ struct Fixture<'a> {
     paused: Cell<bool>,
     waits: Cell<usize>,
     disconnected: Cell<bool>,
+    pack_failed: Cell<bool>,
     held_queue: RefCell<Option<fs::File>>,
     recover: bool,
     on_wait: Option<fn(&Fixture<'_>, &Status)>,
@@ -87,6 +88,7 @@ impl<'a> Fixture<'a> {
             paused: Cell::new(false),
             waits: Cell::new(0),
             disconnected: Cell::new(false),
+            pack_failed: Cell::new(false),
             held_queue: RefCell::new(None),
             recover: true,
             on_wait: None,
@@ -205,6 +207,10 @@ impl<'a> Forwarding for Fixture<'a> {
             (2, 0, Phase::Batching) => {
                 assert_eq!(status.pending, 1);
                 self.elapsed.set(Duration::from_secs(6));
+            }
+            (_, 0, Phase::Batching) if self.elapsed.get() == Duration::from_secs(6) => {
+                assert_eq!(status.pending, 1);
+                thread::yield_now();
             }
             (_, 1, Phase::Retrying) => {
                 assert_eq!(status.pending, 1);
@@ -526,6 +532,11 @@ fn stopping_before_a_failed_append_recovers_warns_about_unsaved_messages() {
                     assert_eq!(status.pending, 0);
                     assert!(status.error.as_deref().unwrap().contains("保存"));
                     assert!(status.reminder().unwrap().contains("磁盘空间"));
+                    let warnings = fixture.run.exit(app_exit::Phase::Prepare).unwrap();
+                    assert!(warnings.iter().any(|warning| {
+                        warning.contains("新消息未保存") && warning.contains("不会自动补发")
+                    }));
+                    fixture.run.exit(app_exit::Phase::Cancel).unwrap();
                     fs::remove_dir(pending).unwrap();
                     if !fixture.recover {
                         fixture.run.request_stop();
@@ -534,6 +545,8 @@ fn stopping_before_a_failed_append_recovers_warns_about_unsaved_messages() {
                 2 => {
                     assert_eq!(status.pending, 1);
                     assert!(status.error.is_none());
+                    let warnings = fixture.run.exit(app_exit::Phase::Prepare).unwrap();
+                    assert_eq!(warnings, ["WeLink 黄区转发（保留未确认消息）"]);
                     fixture.run.request_stop();
                 }
                 _ => panic!("停止后不应继续采集"),
@@ -553,6 +566,79 @@ fn stopping_before_a_failed_append_recovers_warns_about_unsaved_messages() {
         }
         assert!(Controller::stored_status(temp.path()).unwrap().error.is_none());
     }
+}
+
+#[test]
+fn message_arriving_during_pack_is_durable_before_stopping_at_first_upload() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = starting(temp.path().into());
+    let mut fixture = Fixture::new(&run);
+    let mut queue = Queue::open(&run.root, &run.root.join("fixture-account"), "7").unwrap();
+    queue.append(&[41], || Duration::ZERO).unwrap();
+    drop(queue);
+    fixture.on_wait = Some(|fixture, status| {
+        if fixture.waits.replace(1) == 0 {
+            fixture.db.execute_batch(
+                "INSERT INTO RecordTab VALUES(42, 1740000001000, 'during pack', '', '', '7', 'redomp');",
+            ).unwrap();
+            fixture.elapsed.set(POLL);
+        }
+        match status.phase {
+            Phase::Batching => thread::yield_now(),
+            Phase::Uploading => fixture.run.request_stop(),
+            other => panic!("封包期间出现意外状态：{other:?}"),
+        }
+    });
+    forward(&run, &fixture).unwrap();
+    let attempts = fixture.receipt.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert!(attempts[0].name.ends_with("_41_41.zip"));
+    assert!(!attempts[0].text().contains("during pack"));
+    assert_eq!(Queue::stored_count(&run.root).unwrap(), 2);
+}
+
+#[test]
+fn failed_pack_collects_on_the_failure_tick_and_warns_until_republished() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = starting(temp.path().into());
+    let mut fixture = Fixture::new(&run);
+    let mut queue = Queue::open(&run.root, &run.root.join("fixture-account"), "7").unwrap();
+    queue.append(&[41], || Duration::ZERO).unwrap();
+    drop(queue);
+    // 超出日期范围的库记录在封包线程中失败；恢复源数据后重试同一批。
+    fixture.db.execute_batch("UPDATE RecordTab SET UTCSTAMP=9223372036854775807").unwrap();
+    fixture.on_wait = Some(|fixture, status| {
+        let inserted = fixture.waits.get();
+        assert_eq!(Queue::stored_count(&fixture.run.root).unwrap(), 1 + inserted);
+        assert_eq!(status.pending, 1 + inserted);
+        if status.phase == Phase::Uploading {
+            assert!(fixture.pack_failed.get());
+            assert!(status.error.is_none());
+            assert!(Summary::load(&fixture.run.root).error.is_none());
+            fixture.run.request_stop();
+            return;
+        }
+        assert!(fixture.receipt.attempts.lock().unwrap().is_empty());
+        if !fixture.pack_failed.get() && status.phase == Phase::Batching {
+            fixture.db.execute(
+                "INSERT INTO RecordTab VALUES(?1, 1740000001000, 'next', '', '', '7', 'redomp')",
+                [42 + inserted as u64],
+            ).unwrap();
+            fixture.waits.set(inserted + 1);
+        } else {
+            assert_eq!(status.phase, Phase::Retrying);
+            assert_eq!(status.cause, Some(Cause::Storage));
+            assert!(status.reminder().unwrap().contains("磁盘空间"));
+            assert!(Summary::load(&fixture.run.root).error.is_some());
+            if !fixture.pack_failed.replace(true) {
+                fixture.db.execute_batch("UPDATE RecordTab SET UTCSTAMP=1740000000000 WHERE RECORD_ID=41").unwrap();
+            }
+        }
+        thread::yield_now();
+    });
+    forward(&run, &fixture).unwrap();
+    assert!(fixture.waits.get() > 0);
+    assert_eq!(fixture.receipt.attempts.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -636,7 +722,9 @@ fn confirmed_upload_resets_the_next_batch_delay_and_recovery_clock() {
                     [if count == 0 { 42 } else { 43 }],
                 ).unwrap();
             }
-            (Phase::Batching, _) => fixture.elapsed.set(fixture.elapsed.get() + Duration::from_secs(5)),
+            (Phase::Batching, 0) if seconds == 0 => fixture.elapsed.set(Duration::from_secs(5)),
+            (Phase::Batching, 3) if seconds == 20 => fixture.elapsed.set(Duration::from_secs(25)),
+            (Phase::Batching, _) => thread::yield_now(),
             (Phase::Retrying, 1 | 2 | 4) => {
                 let (expected, recovery, delay) = match count {
                     1 => (5, 0, 5),

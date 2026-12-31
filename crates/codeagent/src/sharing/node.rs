@@ -155,6 +155,7 @@ impl Node {
                 proofs.insert(id.clone(), proof.revision);
             }
         }
+        let refreshing = self.refreshing_with(&state);
         let advert = Advert {
             id: self.id,
             models,
@@ -162,9 +163,10 @@ impl Node {
             old_load: state.load(Some(generation)),
             ready: state.config.sharing
                 && state.validation.credential.is_some()
+                && !refreshing
                 && limit != Err(Fault::Offline),
             limited: limit == Err(Fault::Limited),
-            refreshing: state.recovery.refreshing(),
+            refreshing,
         };
         Report {
             advert,
@@ -210,7 +212,9 @@ impl Node {
         services: &impl Services,
     ) -> Option<(Automatic, String, i32)> {
         let mut state = lock(&self.state);
-        if !state.config.sharing || (state.validation.models.is_empty() && state.manual_active == 0)
+        if !state.config.sharing
+            || (state.validation.models.is_empty() && state.manual_active == 0)
+            || self.refreshing_with(&state)
         {
             return None;
         }
@@ -218,10 +222,7 @@ impl Node {
         if state.credential_check.is_none_or(|due| now >= due) {
             fresh = state.credential(services).ok();
         }
-        if state.automatic
-            || state.recovery.refreshing()
-            || state.load(None) >= state.config.capacity
-        {
+        if state.automatic || state.load(None) >= state.config.capacity {
             return None;
         }
         state.validation.next(now)?;
@@ -330,7 +331,11 @@ impl Node {
     }
 
     pub(super) fn refreshing(&self) -> bool {
-        lock(&self.state).recovery.refreshing()
+        self.refreshing_with(&lock(&self.state))
+    }
+
+    fn refreshing_with(&self, state: &State) -> bool {
+        state.recovery.refreshing() || self.intake.refresh_requested()
     }
 
     pub(super) fn idle(&self) -> bool {
@@ -379,7 +384,7 @@ impl Node {
             None
         };
         self.check_limit(&state, day)?;
-        if state.recovery.refreshing() || state.load(None) >= state.config.capacity {
+        if self.refreshing_with(&state) || state.load(None) >= state.config.capacity {
             return Err(Fault::Busy);
         }
         let token = state.credential(services)?;
@@ -439,6 +444,25 @@ impl Node {
         result.map(|()| day)
     }
 
+    fn confirm_send_day(
+        &self,
+        day: i32,
+        services: &impl Services,
+        emit: &mut dyn FnMut(Event) -> bool,
+    ) -> Result<i32, Fault> {
+        // 中心建账确认可能跨午夜。只允许更正同一尝试一次，确认期间仍未发出 POST。
+        let current = self.start_day(day, services)?;
+        if current != day {
+            if !emit(Event::StartedOn(current)) {
+                return Err(Fault::Cancelled);
+            }
+            if self.start_day(current, services)? != current {
+                return Err(Fault::Offline);
+            }
+        }
+        Ok(current)
+    }
+
     fn settle(&self, attempt: Uuid, today: i32, usage: Option<Totals>) {
         // 与取得许可串行；用量到达后不可再根据较旧的账目接单。
         let _state = lock(&self.state);
@@ -490,19 +514,23 @@ impl Node {
         }
 
         let mut send_day = Ok(today);
+        let mut admitted = false;
         let (sample, mut fault) = services.call(
             &job.body,
             &token,
             deadline,
             &mut |event| match event {
                 Event::Started => {
-                    send_day = self.start_day(today, services);
+                    send_day = self.start_day(today, services).and_then(|day| {
+                        if !emit(Event::StartedOn(day)) {
+                            return Err(Fault::Cancelled);
+                        }
+                        admitted = true;
+                        self.confirm_send_day(day, services, emit)
+                    });
                     let Ok(today) = send_day else {
                         return false;
                     };
-                    if !emit(Event::StartedOn(today)) {
-                        return false;
-                    }
                     self.settle(job.attempt, today, None);
                     true
                 }
@@ -518,6 +546,15 @@ impl Node {
             &stop,
         );
 
+        if admitted && send_day == Err(Fault::Offline) {
+            // 与 POST 之后的真实离线区分；不能让中心把拒发登记为失败调用和缺失用量。
+            drop(permit);
+            return finish(
+                emit,
+                Sample { not_sent: true, ..Sample::default() },
+                Some(Fault::Offline),
+            );
+        }
         send_day?;
         if let Some(reason @ (Fault::Forbidden | Fault::UnknownModel)) = fault {
             lock(&self.state)

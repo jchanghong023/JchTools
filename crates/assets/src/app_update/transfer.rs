@@ -189,25 +189,18 @@ fn with_check_cancellation<T>(
     interrupt: impl FnOnce() + Send,
     run: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    std::thread::scope(|scope| {
-        let (done, finished) = std::sync::mpsc::channel::<()>();
-        let span = tracing::Span::current();
-        std::thread::Builder::new().name("jchtools-update-interrupt".into()).spawn_scoped(scope, move || {
-            let _entered = span.enter();
-            while finished.recv_timeout(Duration::from_millis(100))
-                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
-                if let Err(reason) = ensure() {
-                    tracing::info!(event = "update_request_interrupted", %reason);
-                    interrupt();
-                    break;
-                }
+    crate::asset_util::with_interrupt(
+        "jchtools-update-interrupt",
+        || {
+            if let Err(reason) = ensure() {
+                tracing::info!(event = "update_request_interrupted", %reason);
+                return true;
             }
-        }).map_err(|error| format!("无法启动更新取消监视：{error}"))?;
-        let result = run();
-        drop(done);
-        result
-    })
+            false
+        },
+        interrupt,
+        run,
+    )
 }
 
 fn read_index(body: impl Read, installed: &str) -> Result<(Manifest, Vec<u8>, bool), String> {

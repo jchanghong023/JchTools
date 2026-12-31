@@ -120,6 +120,25 @@ fn restart_drops_old_request_and_probe_gets_a_longer_acknowledgment_window() {
     }).unwrap_err(), timeout);
 }
 
+ #[test]
+ fn enabling_sharing_never_commits_when_the_service_is_stopped() {
+     let root = tempfile::tempdir().unwrap();
+     let candidate = Config { sharing: true, ..Config::default() };
+     for section in [Section::Preferences, Section::All] {
+         let result = update_with(
+             &candidate,
+             section,
+             false,
+             || open(root.path()),
+             || Ok(Status::default()),
+             || true,
+             |_, _, _| panic!("没有后台实例不能投递"),
+         );
+         assert!(result.is_err(), "未受理的共享开启不能报告成功");
+         assert!(!stored_for(&open(root.path()).unwrap(), true).unwrap().sharing);
+     }
+ }
+
 #[test]
 fn updates_apply_locally_only_without_a_running_service() {
     let root = tempfile::tempdir().unwrap();

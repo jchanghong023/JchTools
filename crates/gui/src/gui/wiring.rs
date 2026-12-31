@@ -420,6 +420,52 @@ fn revoke_organizer_plan(ui: &impl PumpView, state: &mut State) {
     ui.set_plan_editable(false);
 }
 
+/// 在交给写入线程前废止有交集的计划。只比较路径分量，不在界面线程访问文件系统。
+pub(super) fn revoke_plan_for_write(ui: &impl PumpView, state: &mut State, output: &Path) {
+    if state.task.is_none() || !super::ui_state::organizer_plan_matches_draft(state) {
+        return;
+    }
+    fn key(path: &Path) -> Option<PathBuf> {
+        let absolute = std::path::absolute(path).ok()?;
+        if absolute.components().any(|part| part == std::path::Component::ParentDir) {
+            return None;
+        }
+        let text = absolute.to_str()?;
+        #[cfg(windows)]
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return Some(jchtools_file_core::fsutil::fold_rel(&format!(r"\\{unc}")).into());
+        }
+        #[cfg(windows)]
+        let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+        Some(jchtools_file_core::fsutil::fold_rel(text).into())
+    }
+    // Windows 自动生成的 8.3 别名（如 REPORT~1）可能与长名指向同一目录。
+    // 不查磁盘展开短名；仅当有其他可明确区分的分量时才保留计划。
+    fn possible_alias(part: std::path::Component<'_>) -> bool {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        let Some(name) = name.to_str() else {
+            return true;
+        };
+        let stem = name.split('.').next().unwrap_or_default();
+        stem.rsplit_once('~').is_some_and(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    }
+    let directory = ui.get_organizer_directory_draft();
+    if let (Some(root), Some(target)) = (key(Path::new(directory.as_str())), key(output)) {
+        if root.components().zip(target.components()).any(|(a, b)| {
+            a != b && !possible_alias(a) && !possible_alias(b)
+        }) {
+            return;
+        }
+    }
+    revoke_organizer_plan(ui, state);
+    tracing::info!(event = "organizer_plan_revoked", root = %directory, output = %output.display(),
+        "写入范围与整理计划重叠或无法区分，须重新分析");
+}
+
 pub(super) fn revoke_organizer_on_directory_edit(ui: &impl PumpView, state: &mut State) {
     if state.tool == Tool::Organizer && ui.get_organizer_directory_draft() != ui.get_directory() {
         ui.set_organizer_directory_draft(ui.get_directory());
@@ -1971,11 +2017,12 @@ mod tests {
         let generation = directory_edited(&ui, &state, &out).unwrap();
 
         apply_tool_switch(&ui, &state, &out, Tool::Md, || {});
-        apply_tool_switch(&ui, &state, &out, Tool::Organizer, || {});
         {
+            // 模拟新分析已接管，再切回申请就绪快照；失效的旧计划不再发起校验。
             let mut state = state.borrow_mut();
             state.organizer_task_revision = state.organizer_draft_revision;
         }
+        apply_tool_switch(&ui, &state, &out, Tool::Organizer, || {});
         assert_ne!(state.borrow().idle_directory_generation.get(), generation);
         let mut config = serde_json::to_value(&state.borrow().config).unwrap();
         config.as_object_mut().unwrap().remove("theme");
@@ -2026,6 +2073,25 @@ mod tests {
             .get_rules()
             .iter()
             .any(|row| row.key == "max_depth" && row.value == "invalid"));
+    }
+
+    #[test]
+    fn organizer_sections_show_the_current_global_policy_without_changing_overrides() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let ui = rule_model(&state);
+        ui.invoke_toggle_advanced(true);
+        ui.invoke_select_section(2);
+        ui.invoke_rule_choice("junk_delete".into(), 1);
+        for (index, permanent) in [(0, false), (1, true), (0, false)] {
+            ui.invoke_select_section(3);
+            ui.invoke_rule_choice("global_delete".into(), index);
+            ui.invoke_select_section(0);
+            assert_eq!(ui.get_organizer_permanent_delete(), permanent);
+            ui.invoke_select_section(2);
+            assert_eq!(ui.get_organizer_permanent_delete(), permanent);
+            let cleanup = ui.get_rules().iter().find(|row| row.key == "junk_delete").unwrap();
+            assert_eq!(cleanup.index, 1, "全局方式不能覆盖已明确选择的单项保留");
+        }
     }
 
     #[test]

@@ -122,6 +122,8 @@ const COPY: &str = "Ctrl+Alt+C";
 
 #[derive(Default)]
 struct InMemoryTray {
+    recording: Cell<bool>,
+    recorded_copy: Cell<Option<bool>>,
     keys: RefCell<BTreeMap<i32, (u32, u32)>>,
     reject_register: Cell<Option<i32>>,
     reject_unregister: Cell<Option<i32>>,
@@ -314,6 +316,7 @@ unsafe extern "system" fn cancel_timer(hwnd: HWND, _: usize) -> i32 {
 }
 
 const WIN32_TRAY: WindowsTray = WindowsTray {
+    recorder: |copy| NATIVE_TRAY.with(|platform| platform.route_to_recorder(copy)),
     icon: || NATIVE_TRAY.with(InMemoryTray::icon),
     shell: shell_icon,
     register: register_key,
@@ -533,6 +536,15 @@ fn utf16(text: &[u16]) -> String {
 
 impl TrayPlatform for InMemoryTray {
     type Frame = ();
+
+    fn route_to_recorder(&self, copy: bool) -> bool {
+        if self.recording.get() {
+            self.recorded_copy.set(Some(copy));
+            true
+        } else {
+            false
+        }
+    }
 
     fn icon(&self) -> HICON {
         if self.missing_icon.get() {
@@ -757,6 +769,25 @@ fn queued_hotkey_replacement_is_fifo_receives_late_result_and_rolls_back() {
     );
     platform.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
     assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+}
+
+#[test]
+fn recording_routes_registered_keys_to_the_recorder_then_restores_capture() {
+    let platform = InMemoryTray::default();
+    let (tray, commands) = platform.setup();
+    platform.recording.set(true);
+    for (id, copy) in [(ID_ACTIVE, false), (ID_COPY_ACTIVE, true)] {
+        platform.dispatch(WM_HOTKEY, id as usize, 0);
+        assert!(commands.try_recv().is_err(), "录制期间不能发起截图");
+        assert_eq!(platform.recorded_copy.take(), Some(copy));
+    }
+    platform.recording.set(false);
+    assert!(tray.ocr_available(OCR) && tray.copy_available(COPY));
+    platform.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+    platform.dispatch(WM_HOTKEY, ID_COPY_ACTIVE as usize, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::CopyCaptureRequested)));
+    platform.destroy(null_mut());
 }
 
 #[test]

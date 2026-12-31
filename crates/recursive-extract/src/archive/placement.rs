@@ -126,6 +126,10 @@ pub(super) fn plan_volume_renames(
     let mut families: BTreeMap<(PathBuf, String, usize), Vec<(String, PathBuf)>> = BTreeMap::new();
     let mut excluded_groups = HashSet::new();
     let mut reserved = HashSet::new();
+    // 暂存目录不会随成员一起移动，正式位置的新目录不一定保留原属性。
+    // WalkDir 按深度优先遍历，只需记住当前最外层受限目录的深度。
+    #[cfg(windows)]
+    let mut restricted_depth = None;
     for entry in walkdir::WalkDir::new(content)
         .follow_links(false)
         .min_depth(1)
@@ -133,6 +137,30 @@ pub(super) fn plan_volume_renames(
         job.context.control.checkpoint()?;
         let entry = entry?;
         let relative = fsutil::relative_string(content, entry.path())?;
+        #[cfg(windows)]
+        let staged_restricted = {
+            use walkdir::os::windows::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+
+            if restricted_depth.is_some_and(|depth| entry.depth() <= depth) {
+                restricted_depth = None;
+            }
+            if restricted_depth.is_none()
+                && entry.file_type().is_dir()
+                && (!job.config.include_hidden || !job.config.include_system)
+            {
+                let attributes = entry.metadata()?.file_attributes();
+                if (!job.config.include_hidden && attributes & FILE_ATTRIBUTE_HIDDEN != 0)
+                    || (!job.config.include_system && attributes & FILE_ATTRIBUTE_SYSTEM != 0)
+                {
+                    restricted_depth = Some(entry.depth());
+                }
+            }
+            restricted_depth.is_some()
+        };
+        #[cfg(not(windows))]
+        let staged_restricted = !job.config.include_hidden
+            && super::boundaries::has_hidden_component(&relative);
         let decoded_name = decoded_names.get(&fsutil::fold_rel(&relative));
         let original = decoded_name.map_or(relative.as_str(), |name| name.original.as_str());
         let mapped = mapped_entry_rel(directories, original);
@@ -158,6 +186,16 @@ pub(super) fn plan_volume_renames(
         {
             excluded_groups.insert(group);
             continue;
+        }
+        // 原名命中范围限制时仍按 X-04 发布到合法的新位置，但整族不得再入队。
+        if staged_restricted
+            || (mapped.is_some()
+                && parents.excluded(&fsutil::relative_string(
+                    &job.root,
+                    &base.join(fsutil::safe_relative(original)?),
+                )?))
+        {
+            excluded_groups.insert(group.clone());
         }
         families.entry(group).or_default().push((relative, destination));
     }

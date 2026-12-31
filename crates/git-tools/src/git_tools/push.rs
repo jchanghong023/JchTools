@@ -121,12 +121,15 @@ fn verify_pending(
             anyhow::bail!("待推送记录已不存在");
         };
         if saved.head != pending.head
+            || saved.local_branch != pending.local_branch
+            || saved.address_digest != pending.address_digest
             || saved.path != pending.path
             || saved.conflict.is_some()
             || !saved.matches_target(&pending.remote, &pending.branch)
         {
             anyhow::bail!("待推送记录已变化");
         }
+        pending.verify_destination(ctx.branch, ctx.push_url)?;
         stage = "branch";
         let branch = current_branch(&probe, root)?;
         if branch != ctx.branch {

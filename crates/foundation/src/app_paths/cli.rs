@@ -4,7 +4,10 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     os::windows::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 use windows_sys::Win32::{
     Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
@@ -16,21 +19,48 @@ use windows_sys::Win32::{
 const PENDING: &str = ".jchtools-cli-pending";
 const COMMAND: &str = "jchocr.exe";
 
-pub fn repair_cli() {
-    let Ok(dir) = super::application_directory() else { return };
+fn pending_paths() -> Option<(PathBuf, PathBuf)> {
+    let dir = super::application_directory().ok()?;
     match plain_file(&dir.join(PENDING)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(error) => {
             tracing::warn!(event = "installer_cli_marker_unusable", directory = %dir.display(), %error);
-            return;
+            return None;
         }
         Ok(_) => {}
     }
     let Some(windows_apps) = super::windows_apps_directory() else {
         tracing::warn!(event = "installer_cli_windows_apps_unavailable", directory = %dir.display());
-        return;
+        return None;
     };
-    repair_at(&dir, &windows_apps, super::installed_directory, RegSetKeyValueW);
+    Some((dir, windows_apps))
+}
+
+pub fn repair_cli() {
+    if let Some((dir, apps)) = pending_paths() {
+        repair_once(&dir, &apps, super::installed_directory, RegSetKeyValueW);
+    }
+}
+
+/// 安装器只尝试一次；常驻后台在入口仍被占用时继续接手。
+#[must_use = "常驻服务结束时释放，唤醒并收尾待处理的命令更新"]
+pub fn repair_cli_while_resident() -> Option<impl Drop> {
+    let (dir, apps) = pending_paths()?;
+    repair_at(&dir, &apps, super::installed_directory, RegSetKeyValueW)
+}
+
+struct Retry {
+    stop: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Retry {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if self.worker.take().is_some_and(|worker| worker.join().is_err()) {
+            tracing::error!(event = "installer_cli_retry_panicked", "命令补齐线程异常退出");
+        }
+    }
 }
 
 type SetValue = unsafe extern "system" fn(
@@ -38,16 +68,64 @@ type SetValue = unsafe extern "system" fn(
 ) -> u32;
 
 fn repair_at(
+    dir: &Path, apps: &Path,
+    registered: impl Fn() -> Result<Option<PathBuf>, String> + Send + 'static, set: SetValue,
+) -> Option<Retry> {
+    if !repair_once(dir, apps, &registered, set) { return None; }
+    let dir = dir.to_owned();
+    let apps = apps.to_owned();
+    let (stop, shutdown) = mpsc::channel();
+    let worker = thread::Builder::new().name("cli-repair".into()).spawn(move || {
+        let mut delay = Duration::from_secs(1);
+        let target = apps.join(COMMAND);
+        let marker = dir.join(PENDING);
+        loop {
+            // 退出唤醒后只尝试最后一次，不等待命令自然结束。
+            let exiting = !matches!(shutdown.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Timeout));
+            delay = (delay * 2).min(Duration::from_secs(30));
+            // 映像仍在使用时避免反复哈希、复制和刷盘。探测不截断、不写入，
+            // 也不代替发布前的归属核实；其他错误交给完整流程判断。
+            if !exiting && plain_file(&marker).is_ok() && command_still_busy(&target) { continue; }
+            if !repair_once(&dir, &apps, &registered, set) || exiting { break; }
+        }
+    }).map_err(|error| {
+        tracing::warn!(event = "installer_cli_retry_unavailable", %error, "无法启动命令补齐线程，保留待处理记录");
+    }).ok()?;
+    Some(Retry { stop, worker: Some(worker) })
+}
+
+fn command_still_busy(target: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::{
+        Foundation::ERROR_SHARING_VIOLATION,
+        Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    File::options().write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(target)
+        .is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed()))
+}
+
+fn repair_once(
     dir: &Path, windows_apps: &Path,
-    registered: impl Fn() -> Result<Option<std::path::PathBuf>, String>, set: SetValue,
-) {
+    registered: impl Fn() -> Result<Option<PathBuf>, String>, set: SetValue,
+) -> bool {
     let _span = tracing::info_span!("installer_cli", directory = %dir.display(), target = %windows_apps.display()).entered();
     tracing::info!(event = "installer_cli_requested", "核实待更新命令及安装身份");
     let current = || registered().ok().flatten()
         .and_then(|p| p.canonicalize().ok()).is_some_and(|path| path == dir);
     match apply(dir, windows_apps, current, read_registered_digest, |digest| register(digest, set)) {
-        Ok(()) => tracing::info!(event = "installer_cli_published", "命令和登记已更新"),
-        Err(error) => tracing::warn!(event = "installer_cli_pending", %error, "保留待处理记录"),
+        Ok(()) => {
+            tracing::info!(event = "installer_cli_published", "命令和登记已更新");
+            false
+        }
+        Err(error) => {
+            use windows_sys::Win32::Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
+            };
+            let busy = matches!(error.raw_os_error().map(i32::cast_unsigned),
+                Some(ERROR_ACCESS_DENIED | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION | ERROR_USER_MAPPED_FILE));
+            tracing::warn!(event = "installer_cli_pending", %error, busy, "保留待处理记录");
+            busy
+        }
     }
 }
 
@@ -209,6 +287,59 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn resident_finishes_a_released_command_on_shutdown_but_never_takes_a_foreign_one() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE}, System::Registry::HKEY,
+        };
+
+        unsafe extern "system" fn registry(
+            _: HKEY, _: *const u16, _: *const u16, _: u32, data: *const std::ffi::c_void, bytes: u32,
+        ) -> u32 {
+            let expected = hex::encode(Sha256::digest(b"new"));
+            // SAFETY: register 提供包含尾零的宽字符串。
+            if bytes == 130 && unsafe { crate::test_support::registry::matches(data.cast(), &expected) } {
+                0
+            } else {
+                5
+            }
+        }
+
+        for foreign in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let apps = dir.join("WindowsApps");
+            fs::create_dir(&apps)?;
+            let target = apps.join(COMMAND);
+            let source = dir.join(COMMAND);
+            let marker = dir.join(PENDING);
+            fs::write(&target, b"old")?;
+            fs::write(&source, b"new")?;
+            fs::write(&marker, format!("{}:{}", digest(&target)?, digest(&source)?))?;
+            {
+                let lock = File::options().read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&target)?;
+                let installed = dir.clone();
+                let _resident = repair_at(&dir, &apps, move || Ok(Some(installed.clone())), registry);
+                assert_eq!(fs::read(&target)?, b"old");
+                assert!(marker.exists());
+                if foreign {
+                    fs::write(&target, b"foreign")?;
+                }
+                drop(lock);
+            }
+            if foreign {
+                assert_eq!(fs::read(&target)?, b"foreign");
+                assert!(marker.exists());
+            } else {
+                assert_eq!(fs::read(&target)?, b"new");
+                assert!(!marker.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn registration_retry_preserves_the_installed_copy_and_refuses_foreign_commands() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let bin = dir.path();
@@ -261,15 +392,15 @@ mod tests {
         fs::write(&source, b"previous")?;
         let old = digest(&source)?;
         fs::write(&marker, format!("missing:{old}"))?;
-        repair_at(&dir, &apps, || Ok(Some(apps.clone())), registry);
+        repair_once(&dir, &apps, || Ok(Some(apps.clone())), registry);
         assert!(!apps.exists(), "旧安装不能抢占命令");
         let current = || Ok(Some(dir.clone()));
-        repair_at(&dir, &apps, current, registry);
+        repair_once(&dir, &apps, current, registry);
         assert!(marker.is_file(), "登记未写入时不报告完成");
         assert_eq!(fs::read(apps.join(COMMAND))?, b"previous");
         fs::write(&source, b"new")?;
         fs::write(&marker, format!("{old}:{}", digest(&source)?))?;
-        repair_at(&dir, &apps, current, registry);
+        repair_once(&dir, &apps, current, registry);
         assert_eq!(fs::read(apps.join(COMMAND))?, b"new");
         assert!(!marker.exists());
         Ok(())

@@ -186,6 +186,56 @@ fn invalid_save_writes_nothing_and_corrupt_config_errors() {
     assert_eq!(crate::list().unwrap().tasks[0].task.id, other);
 }
 
+ #[test]
+ fn malformed_schedule_columns_isolate_only_their_own_tasks() {
+     let root = TestStateRoot::new();
+     let db = open().unwrap();
+     let mut broken = Vec::new();
+     for field in ["enabled='坏'", "next_run=0.5", "manual=x'01'", "running_run='坏'", "stop=2"] {
+         let id = save(&task_at(root.path(), field)).unwrap();
+         db.execute("UPDATE tasks SET manual=1,next_run=1 WHERE id=?1", [id]).unwrap();
+         db.execute(&format!("UPDATE tasks SET {field} WHERE id=?1"), [id]).unwrap();
+         broken.push(id);
+     }
+     let manual = save(&task_at(root.path(), "手动")).unwrap();
+     let due = save(&task_at(root.path(), "周期")).unwrap();
+     request_run(manual).unwrap();
+     db.execute("UPDATE tasks SET next_run=1 WHERE id=?1", [due]).unwrap();
+     let mut started: Vec<_> = poll().unwrap().into_iter().map(|s| s.task.id).collect();
+     started.sort_unstable();
+     assert_eq!(started, [manual, due]);
+     let snapshot = crate::list().unwrap();
+     assert_eq!(snapshot.tasks.len(), broken.len() + 2);
+     for entry in &snapshot.tasks[..broken.len()] {
+         assert_eq!(entry.current_status, "配置损坏");
+         assert_eq!(entry.next_run, None);
+     }
+     for id in broken {
+         assert!(request_run(id).is_err());
+         set_enabled(id, false).unwrap();
+         assert!(request_run(id).is_err());
+         assert!(set_enabled(id, true).is_err());
+         assert!(history(&db, id).unwrap().is_empty());
+         delete(id).unwrap();
+     }
+ }
+
+ #[test]
+ fn malformed_plan_during_execution_preserves_result_and_does_not_block_recovery() {
+     let root = TestStateRoot::new();
+     let id = save(&task_at(root.path(), "运行中")).unwrap();
+     request_run(id).unwrap();
+     let start = poll().unwrap().pop().unwrap();
+     let db = open().unwrap();
+     db.execute("UPDATE tasks SET next_run=1.5 WHERE id=?1", [id]).unwrap();
+     assert!(delete(id).is_err());
+     finish(id, start.run_id, start.started, now(), "成功", Some(0)).unwrap();
+     recover().unwrap();
+     assert_eq!(history(&db, id).unwrap()[0].status, "成功");
+     assert_eq!(crate::list().unwrap().tasks[0].current_status, "配置损坏");
+     delete(id).unwrap();
+ }
+
 #[test]
 fn corrupt_period_does_not_block_recovery_or_erase_history() {
     let root = TestStateRoot::new();

@@ -313,6 +313,39 @@ fn unverified_installer_stages_do_not_publish_acceptance() {
 }
 
 #[test]
+fn uninstall_preserves_old_rollback_but_rejects_an_unfinished_active_deployment() {
+    let fixture = Fixture::new();
+    let rollback = fixture.attempt_dir(".jchtools-install-rollback").join("unfinished");
+    fs::write(&rollback, b"previous").unwrap();
+    let running = fixture.attempt_dir("JchTools-update-456");
+    fs::write(running.join("update-installed"), b"").unwrap();
+    let pending = fixture.attempt_dir("JchTools-deployment-123").join("unfinished");
+    fixture.current.set(KEEPER);
+    let uninstall = |dir: &Path, name: &str, allowed: bool| {
+        let path = fixture.attempt_dir(name);
+        fixture.release_when_ready(&path, false);
+        let args = [fixture.running.clone().into_os_string(), dir.as_os_str().to_owned(),
+            "-".into(), INSTALLER.to_string().into(), path.clone().into_os_string()];
+        let result = run_installer_helper_with(&fixture, args.into_iter(), || Ok(()));
+        if allowed {
+            result.unwrap();
+            assert_eq!(accepted(&path), Ok(Some(INSTALLER)));
+        } else {
+            assert!(result.unwrap_err().contains("未完成"));
+            assert_eq!(accepted(&path), Ok(None));
+        }
+        assert_eq!(fixture.gate.get(), 0);
+    };
+    uninstall(&fixture.running, "maintenance-21-101", false);
+    fs::write(&pending, b"JchTools-update-456").unwrap();
+    uninstall(&running, "maintenance-21-102", false);
+    fs::write(&pending, b".").unwrap();
+    uninstall(&running, "maintenance-21-103", true);
+    assert_eq!(fs::read(rollback).unwrap(), b"previous");
+    assert_eq!(fs::read(pending).unwrap(), b".");
+}
+
+#[test]
 fn uninstall_does_not_terminate_a_background_without_a_safe_exit() {
     let fixture = Fixture::new();
     let path = fixture.attempt_dir("maintenance-21-003");

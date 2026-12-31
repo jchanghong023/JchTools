@@ -4,6 +4,7 @@ use super::{
     apply_theme, default_tools, invalidate, refresh_scope_notice, rule_validation_error, Config,
     DeleteChoice, ModelRc, Rc, RefCell, Result, RuleRow, SharedString, State, Tier, Tool, VecModel,
 };
+use jchtools_file_core::config::DeleteMode;
 use serde::Deserialize;
 use slint::Model;
 
@@ -188,6 +189,9 @@ fn rule_rows(state: &State) -> Result<ModelRc<RuleRow>> {
 }
 
 pub(super) fn refresh(ui: &impl PumpView, state: &State) {
+    if state.tool == Tool::Organizer {
+        ui.set_organizer_permanent_delete(state.config.global_delete == DeleteMode::Permanent);
+    }
     match rule_rows(state) {
         Ok(rows) => ui.set_rules(rows),
         Err(error) => super::show_error(ui, error),

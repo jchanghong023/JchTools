@@ -107,6 +107,26 @@ impl Batch {
     }
 }
 
+/// 只拥有当前批次的 ZIP 路径，不持有或修改待发队列。
+pub(super) struct Archive(PathBuf);
+
+impl Archive {
+    pub(super) fn publish(self, make_zip: impl FnOnce(&Path) -> Result<(), Failure>) -> Result<PathBuf, Failure> {
+        let zip = self.0;
+        let root = zip.parent().ok_or_else(|| Failure::storage("WeLink 待发目录不存在"))?;
+        let tmp = storage(root, "create_zip_temp", || tempfile::NamedTempFile::new_in(root))
+            .map_err(|_| Failure::storage("无法创建 WeLink 临时包"))?
+            .into_temp_path();
+        make_zip(tmp.as_ref())?;
+        storage(&zip, "publish_zip", || {
+            fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+            tmp.persist_noclobber(&zip).map_err(|error| error.error)
+        })
+        .map_err(|_| Failure::storage("无法保存 WeLink 待发 ZIP"))?;
+        Ok(zip)
+    }
+}
+
 impl Queue {
     pub(super) fn open(root: &Path, account: &Path, group: &str) -> Result<Self, Failure> {
         let state = root.join("pending.json");
@@ -177,6 +197,22 @@ impl Queue {
         Ok(())
     }
 
+    pub(super) fn ready(&self) -> bool {
+        self.pending.current.as_ref().is_some_and(|batch| batch.ready)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        now: Duration,
+        launch: impl FnOnce(&[u64], Archive) -> Result<(), Failure>,
+    ) -> Result<Option<PathBuf>, Failure> {
+        self.prepare_at(now, Local::now().timestamp_millis(), |ids, archive| {
+            launch(ids, archive)?;
+            Ok(None)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn pack(
         &mut self,
         now: Duration,
@@ -185,11 +221,23 @@ impl Queue {
         self.pack_at(now, Local::now().timestamp_millis(), make_zip)
     }
 
+    #[cfg(test)]
     fn pack_at(
         &mut self,
         now: Duration,
         timestamp: i64,
         make_zip: impl FnOnce(&[u64], &Path) -> Result<(), Failure>,
+    ) -> Result<Option<PathBuf>, Failure> {
+        self.prepare_at(now, timestamp, |ids, archive| {
+            archive.publish(|path| make_zip(ids, path)).map(Some)
+        })
+    }
+
+    fn prepare_at(
+        &mut self,
+        now: Duration,
+        timestamp: i64,
+        build: impl FnOnce(&[u64], Archive) -> Result<Option<PathBuf>, Failure>,
     ) -> Result<Option<PathBuf>, Failure> {
         if self.pending.current.is_none()
             && !self.pending.next.is_empty()
@@ -227,19 +275,22 @@ impl Queue {
             tracing::error!(event = "welink_batch_unavailable", batch = %batch.file, stage = "locate_zip", decision = "preserve_queue", upload_started = false, "已备妥的待发包丢失，不能安全重试");
             return Err(Cause::Incomplete.failure("待发 ZIP 已丢失，无法安全重试；已保留待发状态"));
         }
-        if !exists {
-            let tmp = storage(root, "create_zip_temp", || {
-                tempfile::NamedTempFile::new_in(root)
-            })
-            .map_err(|_| Failure::storage("无法创建 WeLink 临时包"))?;
-            let tmp = tmp.into_temp_path();
-            make_zip(&batch.ids, tmp.as_ref())?;
-            storage(&zip, "publish_zip", || {
-                fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
-                tmp.persist_noclobber(&zip).map_err(|error| error.error)
-            })
-            .map_err(|_| Failure::storage("无法保存 WeLink 待发 ZIP"))?;
-        }
+        let zip = if exists {
+            zip
+        } else if let Some(published) = build(&batch.ids, Archive(zip))? {
+            published
+        } else {
+            // 异步封包尚未完成，下一轮收回任务后再核实原包并持久化 ready。
+            return Ok(None);
+        };
+        self.mark_ready(&zip)?;
+        Ok(Some(zip))
+    }
+
+    pub(super) fn mark_ready(&mut self, zip: &Path) -> Result<(), Failure> {
+        let batch = self.pending.current.as_ref()
+            .filter(|batch| zip.file_name() == Some(std::ffi::OsStr::new(&batch.file)))
+            .ok_or_else(|| Failure::storage("封包结果与 WeLink 待发批次不匹配"))?;
         if !batch.ready {
             tracing::info!(
                 event = "welink_batch_prepared",
@@ -259,7 +310,7 @@ impl Queue {
                 return Err(Failure::storage(error));
             }
         }
-        Ok(Some(zip))
+        Ok(())
     }
 
     /// 先持久确认，再清包；清理失败不重新发送。

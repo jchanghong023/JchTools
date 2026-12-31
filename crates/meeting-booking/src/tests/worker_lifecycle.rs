@@ -13,6 +13,128 @@ fn save(task: &Task) -> Result<()> {
     })
 }
 
+#[cfg(windows)]
+#[test]
+fn cancelling_tray_exit_keeps_the_scheduled_round_in_its_period() -> Result<()> {
+    fresh();
+    crate::tests::set_clock(B - 6000);
+    let task = store::create(sample(), B - 6000, "", "sample")?;
+    save(&task)?;
+    exit_request(ExitPhase::Prepare, &task.id, store::connect)?;
+    let mut paused = PausedRound::default();
+    paused.observe(&task, B - 5000);
+    crate::tests::set_clock(B + 1000);
+    exit_request(ExitPhase::Cancel, &task.id, store::connect)?;
+    let mut waiting = store::read(&store::connect()?)?;
+    let cancelled = Some((B - 6000, B + 1000));
+    assert!(paused.begin(&mut waiting, now(), cancelled));
+    assert_eq!(waiting.next, B);
+    assert_eq!(waiting.rounds, 1);
+    assert_eq!(waiting.phase, Phase::Running);
+    paused.observe(&task, B - 5000);
+    let mut late = task.clone();
+    assert!(!paused.begin(&mut late, B + 300_000, cancelled));
+    assert_eq!(late.rounds, 0);
+    paused.observe(&task, B - 5000);
+    let mut replaced = task;
+    replaced.epoch = "replacement".into();
+    assert!(!paused.begin(&mut replaced, now(), cancelled));
+    assert_eq!(replaced.rounds, 0);
+    Ok(())
+}
+
+#[test]
+fn cancelled_pause_must_span_target_even_when_no_poll_fits_the_preparation_window() -> Result<()> {
+    fresh();
+    for (window, expected) in [
+        (Some((B - 6000, B + 99)), false),
+        (Some((B + 101, B + 200)), false),
+        (None, false),
+        (Some((B - 6000, B + 200)), true),
+        (Some((B + 10, B + 150)), true),
+    ] {
+        let mut task = store::create(crate::tests::sample(), B - 6000, "", "sample")?;
+        task.limited_until = B;
+        assert_eq!(task.wake_at(), B);
+        let mut paused = PausedRound::default();
+        paused.observe(&task, B - 50);
+        assert_eq!(paused.begin(&mut task, B + 200, window), expected);
+        assert_eq!(task.next, if expected { B } else { B + 300_000 });
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_rolls_back_a_hot_journal_before_deciding_if_work_remains() -> Result<()> {
+    fresh();
+    let task = Task {
+        id: "committed".into(),
+        phase: Phase::Stopped,
+        ..Task::default()
+    };
+    save(&task)?;
+    let db = store::connect()?;
+    let path = std::path::PathBuf::from(db.path().ok_or("缺少测试数据库路径")?);
+    let journal = path.with_file_name("meeting.sqlite3-journal");
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; BEGIN IMMEDIATE;
+         UPDATE meeting_state SET task='未提交';
+         CREATE TABLE spill AS SELECT zeroblob(262144) AS payload;",
+    )
+    .map_err(|e| e.to_string())?;
+    let image = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let rollback = std::fs::read(&journal).map_err(|e| e.to_string())?;
+    assert_eq!(&rollback[..8], &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    drop(db);
+    std::fs::write(&path, image).map_err(|e| e.to_string())?;
+    std::fs::write(&journal, rollback).map_err(|e| e.to_string())?;
+    recover_once()?;
+    let saved = store::snapshot()?;
+    assert_eq!(saved.id, task.id);
+    assert_eq!(saved.phase, Phase::Stopped);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn recovered_booking_moves_to_the_successor_without_losing_the_submission() -> Result<()> {
+    fresh();
+    let root = store::root()?;
+    let old = root.join("旧版");
+    let new = root.join("新版");
+    std::fs::create_dir(&old).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&new).map_err(|e| e.to_string())?;
+    std::fs::write(
+        new.join(".jchtools-entry-source"),
+        format!("{}|{}|", old.display(), old.display()),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut task = store::create(sample(), B, "original-version", "sample")?;
+    task.exe = old.join("JchTools.exe");
+    task.phase = Phase::Running;
+    task.pending = Some("original-submission".into());
+    save(&task)?;
+    let running = new.canonicalize().map_err(|e| e.to_string())?;
+    let listen = |_: &str| Ok(());
+    assert!(recover_at(&task, &running, || Ok(Some(old.clone())), listen).is_err());
+    let mut unrelated = task.clone();
+    unrelated.exe = root.join("其他安装").join("JchTools.exe");
+    save(&unrelated)?;
+    assert!(recover_at(&unrelated, &running, || Ok(Some(new.clone())), listen).is_err());
+    let retained = store::read(&store::connect()?)?;
+    assert_eq!(retained.exe, unrelated.exe);
+    assert_eq!(retained.pending, task.pending);
+    save(&task)?;
+    std::fs::remove_dir(&old).map_err(|e| e.to_string())?;
+    recover_at(&task, &running, || Ok(Some(new)), listen)?;
+    let saved = store::read(&store::connect()?)?;
+    assert_eq!(saved.exe, running.join("JchTools.exe"));
+    assert_eq!(saved.id, task.id);
+    assert_eq!(saved.pending, task.pending);
+    assert_eq!(saved.phase, Phase::Waiting);
+    Ok(())
+}
+
 #[test]
 fn startup_retries_the_transaction_under_lease_and_checks_identity_again() -> Result<()> {
     for replace in [false, true] {

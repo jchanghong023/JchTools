@@ -342,9 +342,13 @@ fn rules_table_exposes_only_contracted_switches() {
 fn hint_for_choice_uses_third_field_else_default_hint() {
     let spec = spec_by_key("keep_duplicate");
     let newest = hint_for(spec, &serde_json::json!("newest"));
-    assert!(newest.contains("修改时间相同按路径稳定决胜"), "{newest}");
     let oldest = hint_for(spec, &serde_json::json!("oldest"));
     assert_ne!(newest, oldest);
+    assert!(newest.contains("修改时间最新"), "{newest}");
+    assert!(oldest.contains("修改时间最旧"), "{oldest}");
+    for hint in [&newest, &oldest] {
+        assert!(hint.contains("时间相同按路径稳定决胜"), "{hint}");
+    }
     assert_eq!(hint_for(spec, &serde_json::json!("unknown")), spec.hint);
     assert_eq!(hint_for(spec, &serde_json::json!(3)), spec.hint);
 }

@@ -181,12 +181,13 @@ impl History {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Completion {
     task_id: i64,
     run_id: i64,
     started: i64,
     ended: i64,
-    outcome: &'static str,
+    outcome: std::borrow::Cow<'static, str>,
     code: Option<i32>,
     launch_failure: Option<String>,
 }
@@ -198,7 +199,7 @@ impl Completion {
             run_id: start.run_id,
             started: start.started,
             ended: storage::now(),
-            outcome,
+            outcome: outcome.into(),
             code: None,
             launch_failure: None,
         }
@@ -224,19 +225,42 @@ impl Completion {
     }
 
     pub(crate) fn persist(&self) -> Result<(), String> {
+        self.persist_in(&mut storage::open_poll()?)
+    }
+
+    fn persist_in(&self, db: &mut rusqlite::Connection) -> Result<(), String> {
         storage::finish_with(
-            &mut storage::open_poll()?,
+            db,
             self.task_id,
             self.run_id,
             self.started..self.ended,
-            self.outcome,
+            &self.outcome,
             self.code,
             self.launch_failure.as_deref(),
         )
     }
 
+    #[cfg(windows)]
+    pub(crate) fn pending_label(&self) -> String {
+        format!("定时任务 #{}（执行 #{}，结果待保存）", self.task_id, self.run_id)
+    }
+
+    pub(crate) fn restore(&self, db: &mut rusqlite::Connection) -> Result<(), String> {
+        // 上次补写提交后可能尚未来得及移除文件。已结束或已删除的执行不能覆盖。
+        let unfinished: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND task_id=?2 AND started=?3
+             AND ended IS NULL AND status='运行中')",
+            [self.run_id, self.task_id, self.started],
+            |row| row.get(0),
+        ).map_err(|_| "无法核对待补执行记录")?;
+        if unfinished {
+            self.persist_in(db)?;
+        }
+        Ok(())
+    }
+
     fn save_with_delay(&self, mut delay: impl FnMut(Duration)) -> bool {
-        let category = match self.outcome {
+        let category = match self.outcome.as_ref() {
             "成功" => "success",
             "超时" => "timeout",
             "已停止" => "stopped",
@@ -652,7 +676,7 @@ impl<P: Process> Execution<P> {
                 "失败"
             } else {
                 result
-            },
+            }.into(),
             code: self.exit.and_then(|value| value.code()),
             launch_failure: None,
         }

@@ -518,14 +518,20 @@ begin
   if CurUninstallStep <> usUninstall then Exit;
   try
     ResolveInstall(ExpandConstant('{app}'), True);
-    if FileExists(InstallRoot + '\' + TxDirName + '\unfinished') then
+    // 旧根可能仍保留回退材料；维护控制器持锁核对编号目录的切换回执和部署记录。
+    if FileOrDirExists(ActiveDir + '\' + TxDirName + '\unfinished') or
+      (not SameInstallPath(ActiveDir, InstallRoot) and
+       FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') and
+       ((PayloadAttributes(ActiveDir + '\update-installed') and $410) <> 0)) then
       RaiseException('安装还未恢复完整，请先用同一安装包修复，再重新卸载。');
     PreviousDir := ActiveDir;
     ReadEntryOrigin(ActiveDir, EntryRoot, EntryDir, EntryUninstaller);
     CliOwned := CheckCliOwnership;
-    CliRemovalDigest := CliMatchedDigest;
     Failure := BeginLease(True, CliOwned);
     if Failure <> '' then RaiseException(Failure);
+    // 常驻后台退出时可能刚补齐命令；用停机后的归属复核进程并固定删除摘要。
+    CliOwned := CheckCliOwnership;
+    CliRemovalDigest := CliMatchedDigest;
     VerifyUninstallProcesses(CliOwned);
     BuildFilePlan;
     RemoveInstalledFiles;

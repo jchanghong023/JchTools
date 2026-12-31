@@ -99,7 +99,7 @@ export component MdPage inherits VerticalLayout {
                     min-width: 0px;
                     horizontal-stretch: 1;
                     text: root.md-subpage == 0
-                        ? "输出文件不参与合并，覆盖前会请你确认。每个文件以「# 文件名.md」为一级标题，原有标题下移一级，最深六级。"
+                        ? "输出文件不参与合并，覆盖前会确认。以「# 文件名.md」作一级标题，原有标题下移一级，最深六级。"
                         : "每片都不超过上限，不添加额外文本。按编号顺序拼接即可还原原文件。1 KB = 1024 字节，1 MB = 1024 KB。";
                 }
             }

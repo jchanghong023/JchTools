@@ -655,14 +655,16 @@ fn extract_log_waits_for_visible_panel_even_if_its_refresh_budget_has_elapsed() 
 
 #[test]
 fn background_analysis_completion_does_not_switch_current_tool_or_show_stale_plan_rows() {
-    use super::super::super::{PlanRow, VecModel};
+    use super::super::super::{ui_state::invalidate, PlanRow, VecModel};
     use slint::Model;
 
     let (pump, ui) = fixture();
     pump.state.borrow_mut().tool = Tool::Md;
     ui.set_active_page(PageKey::Md);
     ui.set_panel(0);
-    ui.set_status("请选择要合并或拆分的目录".into());
+    invalidate(&ui, &pump.state.borrow());
+    let md_status = ui.get_status();
+    assert!(md_status.contains("输入目录") && md_status.contains(".md 文件"));
     ui.set_plans(
         Rc::new(VecModel::from(vec![PlanRow {
             id: "42".into(),
@@ -679,7 +681,7 @@ fn background_analysis_completion_does_not_switch_current_tool_or_show_stale_pla
     ));
     assert_eq!(ui.get_active_page(), PageKey::Md);
     assert_eq!(ui.get_panel(), 0);
-    assert_eq!(ui.get_status(), "请选择要合并或拆分的目录");
+    assert_eq!(ui.get_status(), md_status);
     assert!(!ui.get_ready());
     assert_eq!(ui.get_plans().row_count(), 0);
 }

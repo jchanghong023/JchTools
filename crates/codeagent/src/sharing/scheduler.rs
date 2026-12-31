@@ -1073,6 +1073,8 @@ impl Pool {
         let rejected = Cell::new(None);
         let mut accounting_failed = false;
         let mut started = false;
+        let mut pending_day = None;
+        let mut corrected = false;
         let mut refreshing = false;
         let mut finished = None;
         let active = || {
@@ -1137,12 +1139,37 @@ impl Pool {
                             return false;
                         }
                         started = true;
+                        if matches!(event, Event::StartedOn(_)) {
+                            pending_day = Some(started_day);
+                        }
                         if !slot.recovery {
                             self.lock().stats.started += 1;
                         }
                         phase.set(self.clock.now() + super::FIRST_OUTPUT_LIMIT);
                     }
+                    Event::StartedOn(current)
+                        if !corrected && finished.is_none()
+                            && pending_day.is_some_and(|previous| previous != current) =>
+                    {
+                        if cancelled() {
+                            return false;
+                        }
+                        if current != self.clock.day() {
+                            stopped.set(Some(Fault::Offline));
+                            return false;
+                        }
+                        if let Err(error) = self.ledger.revise_admission(id, slot.id, slot.recovery, Some(current)) {
+                            accounting_failed = true;
+                            stopped.set(Some(Fault::Offline));
+                            tracing::warn!(event = "codeagent_attempt_day_update_failed", attempt = %id,
+                                node = %slot.id, %error, "更正发送日期失败，禁止发出上游请求");
+                            return false;
+                        }
+                        corrected = true;
+                        pending_day = Some(current);
+                    }
                     Event::Usage(tokens) if started => {
+                        pending_day = None;
                         Self::persist(&self.ledger.settle(id, slot.id, tokens));
                     }
                     Event::Finished(sample, fault) if finished.is_none() => {
@@ -1158,6 +1185,7 @@ impl Pool {
                         finished = Some((sample, fault));
                     }
                     Event::Refreshing if started && !refreshing && finished.is_none() => {
+                        pending_day = None;
                         if let Ok(now) = active() {
                             if retry || output.handed_off() {
                                 rejected.set(Some(Fault::Auth));
@@ -1171,6 +1199,7 @@ impl Pool {
                         }
                     }
                     Event::Chunk(chunk) if started && !refreshing && finished.is_none() => {
+                        pending_day = None;
                         match active() {
                             Ok(now) => {
                                 if super::gateway::has_output(&chunk) {
@@ -1195,6 +1224,25 @@ impl Pool {
         );
         if accounting_failed {
             return Err(AttemptFault::Accounting);
+        }
+        // Limited 只在发送前发生；离线须有节点明确的拒发回执，断线或旧版未知结果不能撤账。
+        if pending_day.is_some()
+            && matches!(
+                (finished, transport),
+                (Some((_, Some(Fault::Limited))), _)
+                    | (None, Err(Fault::Limited))
+                    | (Some((Sample { not_sent: true, .. }, Some(Fault::Offline))), _)
+            )
+        {
+            if let Err(error) = self.ledger.revise_admission(id, slot.id, slot.recovery, None) {
+                tracing::warn!(event = "codeagent_attempt_withdraw_failed", attempt = %id,
+                    node = %slot.id, %error, "本机拒发，撤销发送前登记失败");
+                return Err(AttemptFault::Accounting);
+            }
+            started = false;
+            if !slot.recovery {
+                self.lock().stats.started -= 1;
+            }
         }
         // 总截止和客户端取消优先。已知拒绝不会因错误详情跨过阶段时限而变成可重试超时。
         let terminal_rejection = finished.is_some_and(|(_, fault)| {

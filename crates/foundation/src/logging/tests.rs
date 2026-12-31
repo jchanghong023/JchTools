@@ -1562,6 +1562,80 @@ fn inconsistent_history_tail_is_not_overwritten() {
 }
 
 #[test]
+fn gui_writer_retries_unwritten_levels_once_lock_is_available() {
+    let temp = workspace();
+    let directory = temp.path().join(LOG_DIR);
+    let (appender, _) = open_appender(&directory, RetentionWait::Bounded).unwrap();
+    let mut writer = ObservedWriter::new(appender);
+    let first = info_record("before-contention", 0);
+    let other = info_record("during-contention", 0).replacen(" [INFO]", " [ERROR]", 1);
+    writer
+        .write_all(format!("1{first}3{other}").as_bytes())
+        .unwrap();
+    let lock = std::fs::File::create(directory.with_extension("retention.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(writer.flush().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    lock.unlock().unwrap();
+    let last = info_record("after-contention", 0);
+    writer.write_all(format!("1{last}").as_bytes()).unwrap();
+    writer.flush().unwrap();
+    writer.flush().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(directory.join("info.log")).unwrap(),
+        format!("{first}{last}")
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.join("error.log")).unwrap(),
+        other
+    );
+}
+
+#[test]
+fn gui_writer_keeps_full_batch_and_next_record_until_final_flush() {
+    let temp = workspace();
+    let directory = temp.path().join(LOG_DIR);
+    let (appender, _) = open_appender(&directory, RetentionWait::Bounded).unwrap();
+    let mut writer = ObservedWriter::new(appender);
+    let first = info_record("full", RECORD_LIMIT);
+    let second = info_record("next", 0);
+    let lock = std::fs::File::create(directory.with_extension("retention.lock")).unwrap();
+    lock.lock().unwrap();
+    writer
+        .write_all(format!("1{first}1{second}").as_bytes())
+        .unwrap();
+    lock.unlock().unwrap();
+    drop(writer);
+    assert_eq!(
+        std::fs::read_to_string(directory.join("info.log")).unwrap(),
+        format!("{first}{second}")
+    );
+}
+
+#[test]
+fn gui_writer_rejects_overflow_without_evicting_accepted_records() {
+    let temp = workspace();
+    let directory = temp.path().join(LOG_DIR);
+    let (appender, _) = open_appender(&directory, RetentionWait::Bounded).unwrap();
+    let mut writer = ObservedWriter::new(appender);
+    let first = info_record("first", RECORD_LIMIT);
+    let second = info_record("second", RECORD_LIMIT);
+    let lock = std::fs::File::create(directory.with_extension("retention.lock")).unwrap();
+    lock.lock().unwrap();
+    writer
+        .write_all(format!("1{first}1{second}").as_bytes())
+        .unwrap();
+    assert!(writer
+        .write_all(format!("1{}", info_record("overflow", 0)).as_bytes())
+        .is_err());
+    lock.unlock().unwrap();
+    writer.flush().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(directory.join("info.log")).unwrap(),
+        format!("{first}{second}")
+    );
+}
+
+#[test]
 fn diagnostic_writer_flushes_full_batches_without_losing_records() {
     let temp = workspace();
     let directory = temp.path().join(LOG_DIR);

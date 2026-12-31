@@ -35,7 +35,7 @@ use windows_sys::Win32::{
 };
 
 mod coordinator;
-pub use coordinator::{coordinate, coordinate_checked, coordinate_progress};
+ pub use coordinator::{coordinate, coordinate_checked, coordinate_progress, stopping};
 pub mod maintenance;
 mod control;
 pub use control::{ControlEndpoint, ControlListener, ControlRequestError, ScopedControlListener};
@@ -49,7 +49,71 @@ pub enum Phase {
     Stop,
 }
 
-static PAUSED: AtomicBool = AtomicBool::new(false);
+static PAUSED: ExitPause = ExitPause::new(false);
+
+struct ExitPause {
+    active: AtomicBool,
+    timing: Mutex<PauseTiming>,
+}
+
+#[derive(Clone, Copy)]
+enum PauseTiming {
+    Idle,
+    Preparing(i64),
+    Cancelled(i64, i64),
+}
+
+fn wall_time_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+impl ExitPause {
+    const fn new(active: bool) -> Self {
+        Self {
+            active: AtomicBool::new(active),
+            timing: Mutex::new(PauseTiming::Idle),
+        }
+    }
+
+    fn load(&self, ordering: Ordering) -> bool {
+        self.active.load(ordering)
+    }
+
+    fn begin(&self, at: i64) -> bool {
+        let mut timing = self.timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let already_paused = self.active.swap(true, Ordering::AcqRel);
+        if !already_paused {
+            *timing = PauseTiming::Preparing(at);
+        }
+        already_paused
+    }
+
+    fn cancel(&self, at: i64) {
+        let mut timing = self.timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *timing = match *timing {
+            PauseTiming::Preparing(start) if start <= at => PauseTiming::Cancelled(start, at),
+            _ => PauseTiming::Idle,
+        };
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn cancelled(&self) -> Option<(i64, i64)> {
+        match *self.timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            PauseTiming::Cancelled(start, end) => Some((start, end)),
+            _ => None,
+        }
+    }
+}
+
+/// 本进程最近一次已撤销的预检起止时刻（Unix 毫秒）；新预检开始时失效。
+pub fn cancelled_pause() -> Option<(i64, i64)> {
+    PAUSED.cancelled()
+}
 static SERVER: Mutex<Option<File>> = Mutex::new(None);
 static HOSTING_MODULES: AtomicBool = AtomicBool::new(false);
 type ModuleHandler = dyn Fn(Phase) -> Reply + Send + Sync;
@@ -579,7 +643,7 @@ fn serve_exit_peer_with<P, Q>(
     pipe: &mut Q,
     pid: u32,
     broker: bool,
-    paused: &AtomicBool,
+    paused: &ExitPause,
     handler: &impl Fn(Phase) -> Reply,
     verify: impl Fn(u32, bool) -> Result<P, String>,
     helper: impl FnOnce(u32) -> Result<P, String>,
@@ -605,7 +669,7 @@ fn serve_exit_peer<P>(
     pid: u32,
     verify: impl FnOnce(u32, bool) -> Result<P, String>,
     broker: bool,
-    paused: &AtomicBool,
+    paused: &ExitPause,
     handler: &impl Fn(Phase) -> Reply,
 ) {
     let Ok(_peer) = verify(pid, true) else {
@@ -619,7 +683,7 @@ fn serve_exit_peer<P>(
 fn respond(
     pipe: &mut (impl Read + Write),
     broker: bool,
-    paused: &AtomicBool,
+    paused: &ExitPause,
     handler: &impl Fn(Phase) -> Reply,
 ) -> io::Result<()> {
     if broker {
@@ -638,7 +702,7 @@ fn respond(
             result => result,
         };
     }
-    let committed = paused.swap(true, Ordering::AcqRel);
+    let committed = paused.begin(wall_time_ms());
     let result: io::Result<bool> = (|| {
         loop {
             let response = prepare_reply(handler(Phase::Prepare));
@@ -662,7 +726,7 @@ fn respond(
         }
     } else {
         if !committed {
-            paused.store(false, Ordering::Release);
+            paused.cancel(wall_time_ms());
             if let Err(error) = handler(Phase::Cancel) {
                 tracing::warn!(%error,"撤销退出失败");
             }
@@ -1231,7 +1295,7 @@ mod direct_tests {
 
     #[test]
     fn exit_peer_fallback_distinguishes_worker_desktop_and_maintenance_roles() {
-        let paused = AtomicBool::new(false);
+        let paused = ExitPause::new(false);
         let broker = |_: Phase| -> Reply { panic!("代理不能调用业务") };
 
         let roles = RefCell::new(Vec::new());
@@ -1317,7 +1381,7 @@ mod direct_tests {
 
     #[test]
     fn repeated_preflight_request_loops_until_commit_or_cancel() {
-        let paused = AtomicBool::new(false);
+        let paused = ExitPause::new(false);
         let mut pipe = PipeBytes::new(b"RS");
         let prepares = Cell::new(0);
         respond(&mut pipe, false, &paused, &|phase| match phase {
@@ -1333,7 +1397,7 @@ mod direct_tests {
         assert_eq!(pipe.outbound, "P任务1\nP任务2\nS\n".as_bytes());
         assert!(paused.load(Ordering::Acquire));
 
-        let paused = AtomicBool::new(false);
+        let paused = ExitPause::new(false);
         let mut pipe = PipeBytes::new(b"R?");
         let prepares = Cell::new(0);
         let cancelled = Cell::new(false);

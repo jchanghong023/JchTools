@@ -100,6 +100,18 @@ fn recompute_file_dependencies(db: &Database) -> Result<usize> {
             row.state == "pending" && row.kind != ActionKind::EmptyDirectory
         }));
     }
+    // 互相依赖的两项不可能在同一点击中恢复。先合并仍在等待的显式选择，
+    // 再统一求出可执行集合；不能让默认选中项在依赖恢复后自行复活。
+    let mut requested = db.requested_selections()?;
+    let mut waiting = HashSet::new();
+    if !requested.is_empty() {
+        for row in &mut actions {
+            if !row.selected && requested.contains(&row.id) {
+                waiting.insert(row.id);
+                row.selected = true;
+            }
+        }
+    }
     let folded: Vec<_> = actions.iter().map(|row| fsutil::fold_rel(&row.source)).collect();
     let mut git_roots: Vec<_> = task_git_roots(db)?
         .into_iter()
@@ -130,13 +142,17 @@ fn recompute_file_dependencies(db: &Database) -> Result<usize> {
         let mut new = false;
         for (row, reason) in actions.iter_mut().zip(reasons) {
             let deselected = reason.is_some() && row.selected;
+            let persisted_change = deselected && !waiting.contains(&row.id);
             if deselected {
                 row.selected = false;
                 new = true;
-                cancelled += 1;
+                requested.remove(&row.id);
+                if persisted_change {
+                    cancelled += 1;
+                }
             }
             let existing = row.reason.split_once(DEPENDENCY_NOTE);
-            if existing.map(|(_, detail)| detail) != reason.as_deref() || deselected {
+            if existing.map(|(_, detail)| detail) != reason.as_deref() || persisted_change {
                 let original = existing.map_or(row.reason.as_str(), |(text, _)| text);
                 let next = reason.map_or_else(
                     || original.to_owned(),
@@ -150,6 +166,9 @@ fn recompute_file_dependencies(db: &Database) -> Result<usize> {
             }
         }
         if !new {
+            for id in requested {
+                db.clear_selection_request(id)?;
+            }
             return Ok(cancelled);
         }
     }
@@ -175,7 +194,7 @@ fn dependency_reason(
         ActionKind::Delete => {
             let (keeper, _) = row.keeper.as_ref()?;
             cancelled_moves.contains(fsutil::fold_rel(keeper).as_str()).then(|| {
-                format!("保留者「{keeper}」的移动未勾选；请先重新勾选该移动，再勾选本项；若其目标依赖本项，请重新分析")
+                format!("保留者「{keeper}」的移动未勾选；请重新勾选该移动与本项，两项依赖均满足后才可执行")
             })
         }
         ActionKind::EmptyDirectory => None,

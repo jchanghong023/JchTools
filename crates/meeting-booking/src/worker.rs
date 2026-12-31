@@ -12,6 +12,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(windows)]
+mod origin;
+
 const POLL: Duration = Duration::from_millis(250);
 
 fn exit_paused() -> bool {
@@ -532,12 +535,50 @@ fn schedule(t: &mut Task, until: i64, reason: &str) {
     t.log(&t.message.clone());
 }
 
+// 只保留确因退出确认暂停的当轮；休眠错过、换账号和跨周期都不能补跑。
+#[derive(Default)]
+struct PausedRound {
+    boundary: Option<i64>,
+    epoch: String,
+}
+
+impl PausedRound {
+    fn observe(&mut self, task: &Task, at: i64) {
+        if task.phase == Phase::Waiting
+            && !task.immediate()
+            && task.pending.is_none()
+            && at < task.target()
+            && (self.boundary != Some(task.next) || self.epoch != task.epoch)
+        {
+            self.boundary = Some(task.next);
+            self.epoch.clone_from(&task.epoch);
+        }
+    }
+
+    fn begin(&mut self, task: &mut Task, at: i64, cancelled: Option<(i64, i64)>) -> bool {
+        let target = task.target();
+        let resumed = self.boundary.take() == Some(task.next)
+            && self.epoch == task.epoch
+            && cancelled.is_some_and(|(start, end)| start <= target && target <= end && end <= at)
+            && at < task.next.saturating_add(task.form.period());
+        if resumed {
+            start_round(task, at)
+        } else {
+            begin(task, at)
+        }
+    }
+}
+
 pub(crate) fn begin(t: &mut Task, at: i64) -> bool {
-    if at < t.wake_at() || at >= t.start {
+    if t.pending.is_none() && !t.immediate() && at >= t.target() && at < t.start {
+        t.schedule(at, 0);
         return false;
     }
-    if t.pending.is_none() && !t.immediate() && at >= t.target() {
-        t.schedule(at, 0);
+    start_round(t, at)
+}
+
+fn start_round(t: &mut Task, at: i64) -> bool {
+    if at < t.wake_at() || at >= t.start {
         return false;
     }
     if t.immediate() {
@@ -576,6 +617,7 @@ fn publish_status(
 
 fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool> {
     let mut session: Option<(String, Client)> = None;
+    let mut paused = PausedRound::default();
     let reader = store::connect()?;
     loop {
         let task = store::read(&reader)?;
@@ -590,10 +632,6 @@ fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool
         }
         let at = now();
         if task.phase != Phase::Stopping && at < task.start {
-            if exit_paused() {
-                sleep(POLL);
-                continue;
-            }
             let (user, epoch) = store::identity(&reader)?;
             if task.epoch != epoch || task.account != user || task.auth_blocked {
                 session = None;
@@ -606,6 +644,12 @@ fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool
                 .is_some_and(|(version, _)| version != &epoch)
             {
                 session = None;
+            }
+            // 限流解除与提交目标之间可能仅有 100 毫秒，不能指望恰在窗口内轮询。
+            paused.observe(&task, at);
+            if exit_paused() {
+                sleep(POLL);
+                continue;
             }
             if task.phase == Phase::Running {
                 change(id, |t| {
@@ -621,10 +665,19 @@ fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool
             }
         }
         let Some(current) = change(id, |t| {
-            if stopped(t) || t.epoch != task.epoch || exit_paused() {
+            if stopped(t) || t.epoch != task.epoch {
                 return Ok(None);
             }
-            Ok(begin(t, now()).then(|| t.clone()))
+            if exit_paused() {
+                paused.observe(t, now());
+                return Ok(None);
+            }
+            let at = now();
+            #[cfg(windows)]
+            let cancelled = if at >= t.target() { app_exit::cancelled_pause() } else { None };
+            #[cfg(not(windows))]
+            let cancelled = None;
+            Ok(paused.begin(t, at, cancelled).then(|| t.clone()))
         })?
         else {
             continue;
@@ -835,7 +888,7 @@ pub fn recover() -> Result<()> {
 }
 
 fn recover_once() -> Result<()> {
-    let Some(reader) = store::observe()? else {
+    let Some(reader) = store::recovery_reader()? else {
         return Ok(());
     };
     let saved = store::read(&reader)?;
@@ -850,22 +903,57 @@ fn recover_once() -> Result<()> {
     if current.id != saved.id || !current.phase.active() {
         return Ok(());
     }
-    use jchtools_foundation::app_paths::{application_directory, install_root};
-    let running = application_directory()?;
-    let owner = current
-        .exe
-        .parent()
-        .and_then(|path| path.canonicalize().ok())
-        .ok_or("无法确认预约所属安装目录")?;
-    if install_root(&running) != install_root(&owner) {
-        return Err("预约属于其他安装，未恢复".into());
-    }
-    let _lifetime = listen_exit(&current.id)?;
-    let recovered = store::modify(store::prepare_recovery)?;
+    let running = jchtools_foundation::app_paths::application_directory()?;
+    let (recovered, _lifetime) = recover_at(
+        &current,
+        &running,
+        #[cfg(windows)]
+        jchtools_foundation::app_paths::installed_directory,
+        listen_exit,
+    )?;
     if recovered.phase.active() {
         run_registered(&current.id, guard)?;
     }
     Ok(())
+}
+
+fn recover_at<T>(
+    current: &Task,
+    running: &std::path::Path,
+    #[cfg(windows)] registered: impl FnOnce() -> Result<Option<std::path::PathBuf>>,
+    listen: impl FnOnce(&str) -> Result<T>,
+) -> Result<(Task, T)> {
+    use jchtools_foundation::{app_identity::DESKTOP_EXE, app_paths::install_root};
+    let owner = current.exe.parent().ok_or("无法确认预约所属安装目录")?;
+    let resolved = owner.canonicalize().ok();
+    let same_root = resolved
+        .as_deref()
+        .is_some_and(|path| install_root(running) == install_root(path));
+    if !same_root {
+        #[cfg(windows)]
+        let successor = current
+            .exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(DESKTOP_EXE))
+            && origin::matches(running, owner, registered()?.as_deref())?;
+        #[cfg(not(windows))]
+        let successor = false;
+        if !successor {
+            return Err("预约属于其他安装，未恢复".into());
+        }
+    }
+    let lifetime = listen(&current.id)?;
+    let recovered = store::modify(|db, task| {
+        if task.id != current.id || task.exe != current.exe || !task.phase.active() {
+            return Err("任务已更换".into());
+        }
+        if resolved.as_deref() != Some(running) {
+            task.exe = running.join(DESKTOP_EXE);
+        }
+        store::prepare_recovery(db, task)
+    })?;
+    Ok((recovered, lifetime))
 }
 
 fn retry_storage<T>(

@@ -136,7 +136,7 @@ type CaptureChunk = (bool, Vec<u8>);
 
 /// The process could not be started, rather than reporting an unsuccessful exit.
 #[derive(Debug)]
-pub struct SpawnFailure(String);
+pub struct SpawnFailure(pub(super) String);
 
 impl std::fmt::Display for SpawnFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

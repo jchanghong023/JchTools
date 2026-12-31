@@ -294,8 +294,34 @@ pub fn run_service(
     run_service_logged(autostart, || {
         route_start(
             autostart,
-            protocol::claim_instance(),
-            |request| jchtools_foundation::app_exit::ControlEndpoint::Background.request(request),
+            protocol::claim_instance,
+            || {
+                use jchtools_foundation::app_exit;
+                if let Err(reason) = app_exit::maintenance::require_install_ready() {
+                    tracing::warn!(event = "background_launch_skipped", stage = "install_readiness",
+                        reason = %jchtools_foundation::logging::safe_error(&reason), "等待期间安装状态改变，未接管后台");
+                    return Ok(false);
+                }
+                if app_exit::exiting().map_err(|error| service_failure(error, "exit_check"))? {
+                    tracing::info!(event = "background_launch_skipped", stage = "exit_check",
+                        reason = "application_exiting", "应用正在退出，未接管后台");
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+            |request, timeout| {
+                let endpoint = jchtools_foundation::app_exit::ControlEndpoint::Background;
+                if autostart {
+                    let reply = endpoint.request_if_present_waiting_for_retirement(request, timeout)?;
+                    if reply.is_none() {
+                        // 也可能是锁已被占用、控制管道尚未就绪。
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Ok(reply)
+                } else {
+                    endpoint.request(request).map(Some)
+                }
+            },
             |instance| {
                 ownership.0 = Some(instance);
                 run_resident(autostart, None)
@@ -374,19 +400,36 @@ fn service_timer_tick(
 
 fn route_start<I>(
     autostart: bool,
-    instance: Result<Option<I>, String>,
-    notify: impl FnOnce(&str) -> Result<String, String>,
+    mut claim: impl FnMut() -> Result<Option<I>, String>,
+    mut can_take_over: impl FnMut() -> Result<bool, String>,
+    mut notify: impl FnMut(&str, Duration) -> Result<Option<String>, String>,
     run: impl FnOnce(I) -> Result<Option<ExitGuard>, String>,
 ) -> Result<Option<ExitGuard>, String> {
-    let Some(instance) = instance.map_err(|error| service_failure(error, "claim_instance"))? else {
-        let request = if autostart {
-            jchtools_foundation::background_runtime::LOGIN_REQUEST
-        } else {
-            jchtools_foundation::background_runtime::RESIDENT_REQUEST
-        };
-        return notify(request).map(|_| None);
+    let request = if autostart {
+        jchtools_foundation::background_runtime::LOGIN_REQUEST
+    } else {
+        jchtools_foundation::background_runtime::RESIDENT_REQUEST
     };
-    run(instance)
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut waited = false;
+    loop {
+        let instance = claim().map_err(|error| service_failure(error, "claim_instance"))?;
+        // 等待可能跨过维护或退出起点，取得锁与向新持有者转交都须重新核准。
+        if waited && !can_take_over()? {
+            return Ok(None);
+        }
+        if let Some(instance) = instance {
+            return run(instance);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("等待已有后台接管登录启动超时".into());
+        }
+        if notify(request, remaining)?.is_some() {
+            return Ok(None);
+        }
+        waited = true;
+    }
 }
 
 /// 独立 CLI 不初始化托盘、热键和调度；常驻入口可以接管现有引擎。
@@ -490,6 +533,9 @@ fn run_resident(
     autostart: bool,
     maintenance: Option<modules::Maintenance>,
 ) -> Result<Option<ExitGuard>, String> {
+    // 仅由实际常驻的实例接手，包含从临时推理提升的后台。
+    #[cfg(windows)]
+    let _cli_repair = jchtools_foundation::app_paths::repair_cli_while_resident();
     run_resident_with(autostart, maintenance, std::env::args(), &NativeResident)
 }
 
@@ -911,6 +957,54 @@ mod startup_tests {
     use std::sync::atomic::AtomicU8;
 
     #[test]
+    fn login_after_retirement_respects_new_maintenance_and_exit_gates() {
+        for won in [true, false] {
+            for gate in [Ok(false), Err("退出状态不可确认".to_owned())] {
+                let waited = Cell::new(false);
+                let result = route_start(
+                    true,
+                    || Ok((waited.get() && won).then_some(())),
+                    || {
+                        assert!(waited.get());
+                        gate.clone()
+                    },
+                    |_, _| {
+                        assert!(!waited.replace(true), "门禁建立后不得再转交");
+                        Ok(None)
+                    },
+                    |()| panic!("门禁建立后不得启动常驻后台"),
+                );
+                assert!(waited.get());
+                assert_eq!(result.map(|guard| guard.is_some()), gate);
+            }
+        }
+    }
+
+    #[test]
+    fn login_reclaims_only_after_verified_retirement_or_yields_to_another_winner() {
+        for won in [true, false] {
+            let retired = Cell::new(false);
+            let resident = Cell::new(false);
+            let result = route_start(
+                true,
+                || Ok((retired.get() && won).then_some(())),
+                || Ok(true),
+                |request, _| {
+                    assert_eq!(request, jchtools_foundation::background_runtime::LOGIN_REQUEST);
+                    Ok(retired.replace(true).then(String::new))
+                },
+                |()| {
+                    resident.set(true);
+                    Ok(None)
+                },
+            );
+            assert!(matches!(result, Ok(None)));
+            assert!(retired.get());
+            assert_eq!(resident.get(), won);
+        }
+    }
+
+    #[test]
     fn second_invocation_notifies_existing_instance_and_propagates_failure() {
         for (autostart, expected) in [
             (false, jchtools_foundation::background_runtime::RESIDENT_REQUEST),
@@ -920,8 +1014,9 @@ mod startup_tests {
             let result = run_service_logged(autostart, || {
                 route_start(
                     autostart,
-                    Ok(None::<()>),
-                    |request| {
+                    || Ok(None::<()>),
+                    || panic!("未等待退役，不重复检查"),
+                    |request, _| {
                         seen.borrow_mut().push_str(request);
                         Err("后台正退出".into())
                     },
@@ -935,10 +1030,11 @@ mod startup_tests {
             run_service_logged(false, || {
                 route_start(
                     false,
-                    Ok(None::<()>),
-                    |request| {
+                    || Ok(None::<()>),
+                    || panic!("未等待退役，不重复检查"),
+                    |request, _| {
                         assert_eq!(request, jchtools_foundation::background_runtime::RESIDENT_REQUEST);
-                        Ok(String::new())
+                        Ok(Some(String::new()))
                     },
                     |()| panic!("已有驻留进程，不应另起实例"),
                 )

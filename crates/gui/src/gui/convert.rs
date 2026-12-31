@@ -1,5 +1,6 @@
 //! 转 Markdown 页：组件就绪检查、预检与转换启动接线（自 gui.rs 拆分）。
 use super::settings::AssetChecks;
+use super::task_flow::DirectoryChoice;
 use super::{
     markdown, pick_directory, AppWindow, Arc, ComponentHandle, ConvertCounts, Duration, Event,
     EventSender, FormatGroup, Instant, Ordering, PageKey, PathBuf, Rc, RefCell, Result,
@@ -18,7 +19,7 @@ pub(super) fn wire_markdown_converter(
     wire_converter_with(
         ui,
         state,
-        pick_tool_directory,
+        pick_directory,
         |start| {
             let title = "选择待转换文件";
             super::logged_file_dialog(title, start, || {
@@ -44,7 +45,7 @@ type PreflightJob = (u64, markdown::Options, Arc<AtomicBool>);
 fn wire_converter_with(
     ui: &AppWindow,
     state: &Rc<RefCell<State>>,
-    pick: impl Fn(&AppWindow, &str, &str) -> Option<PathBuf> + Clone + 'static,
+    pick: impl Fn(&AppWindow, &'static str, &str, DirectoryChoice) + Clone + 'static,
     pick_file: impl Fn(Option<&Path>) -> Option<PathBuf> + 'static,
     exit_paused: impl Fn() -> bool + 'static,
     submit: impl Fn(PreflightJob) + 'static,
@@ -119,24 +120,28 @@ fn wire_converter_with(
             let Some(ui) = weak.upgrade() else { return };
             let current = ui.get_convert_input();
             let start = input_directory(&ui, current.as_str()).unwrap_or_else(|| Path::new(""));
-            if let Some(path) = pick(&ui, "选择待转换目录", &start.to_string_lossy()) {
-                edits.fetch_add(1, Ordering::Relaxed);
-                ui.set_convert_input(path.display().to_string().into());
-                apply_input_kind(&ui, Ok(false));
-            }
+            let original = current.clone();
+            let edits = edits.clone();
+            pick(&ui, "选择待转换目录", &start.to_string_lossy(), DirectoryChoice::new(
+                move |ui| ui.get_convert_input() == original && !ui.get_convert_preparing(),
+                move |ui, path| {
+                    edits.fetch_add(1, Ordering::Relaxed);
+                    ui.set_convert_input(path.display().to_string().into());
+                    apply_input_kind(ui, Ok(false));
+                },
+            ));
         });
     }
     {
         let weak = ui.as_weak();
         ui.on_convert_choose_output(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if let Some(path) = pick(
-                &ui,
-                "选择 Markdown 输出目录",
-                ui.get_convert_output_dir().as_str(),
-            ) {
-                ui.set_convert_output_dir(path.display().to_string().into());
-            }
+            let original = ui.get_convert_output_dir();
+            pick(&ui, "选择 Markdown 输出目录", original.clone().as_str(), DirectoryChoice::new(
+                move |ui| ui.get_convert_output_dir() == original
+                    && !ui.get_convert_single_file() && !ui.get_convert_preparing(),
+                |ui, path| ui.set_convert_output_dir(path.display().to_string().into()),
+            ));
         });
     }
     {
@@ -205,13 +210,6 @@ fn apply_input_kind(ui: &AppWindow, kind: Result<bool, String>) {
     if single || was_single {
         ui.invoke_convert_selection_changed();
     }
-}
-
-// 复用目录选择器的起点、取消语义与日志，页面只负责把选中结果写回自己的字段。
-pub(super) fn pick_tool_directory(ui: &AppWindow, title: &str, entered: &str) -> Option<PathBuf> {
-    let mut chosen = None;
-    pick_directory(ui, title, entered, |_, path| chosen = Some(path));
-    chosen
 }
 
 fn stop_conversion(ui: Option<&AppWindow>, state: &RefCell<State>) {
@@ -777,10 +775,10 @@ mod tests {
         wire_converter_with(
             &ui,
             &state,
-            move |_, _, current| match current {
-                "原始输入" => Some("新输入".into()),
-                "原始输出" if select.get() => Some("新输出".into()),
-                _ => None,
+            move |ui, _, current, choice| match current {
+                "原始输入" => choice.commit(ui, "新输入".into()),
+                "原始输出" if select.get() => choice.commit(ui, "新输出".into()),
+                _ => (),
             },
             |_| None,
             || false,
@@ -805,7 +803,7 @@ mod tests {
         wire_converter_with(
             &ui,
             &state,
-            |_, _, _| None,
+            |_, _, _, _| {},
             move |start| {
                 seen.borrow_mut().push(start.map(Path::to_path_buf));
                 None
@@ -873,7 +871,7 @@ mod tests {
         wire_converter_with(
             &ui,
             &state,
-            |_, _, _| None,
+            |_, _, _, _| {},
             move |_| Some(selected.clone()),
             || false,
             move |job| *enqueue.borrow_mut() = Some(job),
@@ -1019,7 +1017,7 @@ mod tests {
         wire_converter_with(
             &ui,
             &state,
-            |_, _, _| None,
+            |_, _, _, _| {},
             |_| None,
             || false,
             move |job| {
@@ -1183,7 +1181,7 @@ mod tests {
         wire_converter_with(
             &ui,
             &state,
-            |_, _, _| None,
+            |_, _, _, _| {},
             |_| None,
             move || exit.get(),
             move |job| enqueue.borrow_mut().push(job),

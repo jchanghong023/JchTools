@@ -73,15 +73,24 @@ fn data_dir() -> Result<PathBuf> {
 }
 
 pub(crate) fn observe() -> Result<Option<Connection>> {
+    existing(OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+// 恢复时 SQLite 可能需要先回滚崩溃留下的热日志。没有数据库时仍不建档。
+pub(crate) fn recovery_reader() -> Result<Option<Connection>> {
+    existing(OpenFlags::SQLITE_OPEN_READ_WRITE)
+}
+
+fn existing(flags: OpenFlags) -> Result<Option<Connection>> {
     use jchtools_foundation::app_paths::{read_group_dir, Group};
     let path = read_group_dir(&root()?, Group::Meeting)
         .map_err(|e| storage_error(&e))?
         .join("meeting.sqlite3");
     match path.try_exists() {
         Ok(false) => Ok(None),
-        Ok(true) => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        Ok(true) => Connection::open_with_flags(path, flags)
             .map(Some)
-            .map_err(|_| DB.into()),
+            .map_err(|e| storage_error(&e.to_string()).into()),
         Err(_) => Err(DB.into()),
     }
 }

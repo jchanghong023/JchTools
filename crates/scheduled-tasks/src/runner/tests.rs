@@ -336,6 +336,35 @@ fn execute_with_shutdown_pending_saves_stopped_without_launching() {
     assert_eq!(history[0].status, "已停止");
 }
 
+#[cfg(windows)]
+#[test]
+fn locked_result_file_allows_recovery_without_settling_twice() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = TestStateRoot::new();
+    let id = storage::save(&dummy_task(root.path(), "cmd.exe", "echo ok")).unwrap();
+    storage::request_run(id).unwrap();
+    let start = storage::poll().unwrap().pop().unwrap();
+    let failure = Completion::launch_failed(&start, "创建进程", None);
+    storage::save_pending_results(&[failure]).unwrap();
+    let path = storage::data_dir().unwrap().join("scheduled-tasks-results.json");
+    // 允许读取但不共享删除权限，模拟补写提交后清理被占用。
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+    let events = crate::trace_fixture::events(|| storage::recover().unwrap());
+    assert!(events.iter().any(|event| event.get("event") == Some("scheduled_results_cleanup_failed")));
+    assert!(path.is_file());
+    drop(held);
+
+    // 重复结算会再次插入同一条启动失败详情，触发主键冲突。
+    storage::recover().unwrap();
+    assert!(!path.exists());
+    let history = crate::history(id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, "失败");
+    assert_eq!(history[0].launch_failure.as_deref(), Some("无法创建进程"));
+    assert!(storage::poll().unwrap().is_empty());
+}
+
 #[test]
 fn completion_retries_rejected_storage_write_without_regressing_run_state() {
     let root = TestStateRoot::new();

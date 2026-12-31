@@ -194,6 +194,7 @@ impl BrokerPipe for &mut MemoryPipe<'_> {
 
 struct MemoryRuntime {
     paused: bool,
+    exit_committed: bool,
     saved: Result<PathBuf, String>,
     missing: bool,
     next: RefCell<Option<TestEngine>>,
@@ -204,6 +205,7 @@ impl Default for MemoryRuntime {
     fn default() -> Self {
         Self {
             paused: false,
+            exit_committed: false,
             saved: Ok(ROOT.into()),
             missing: false,
             next: RefCell::new(None),
@@ -215,6 +217,10 @@ impl Default for MemoryRuntime {
 impl Runtime<FakeProcess> for MemoryRuntime {
     fn paused(&self) -> bool {
         self.paused
+    }
+
+    fn exit_committed(&self) -> bool {
+        self.exit_committed
     }
 
     fn saved_root(&self) -> Result<PathBuf, String> {
@@ -1150,7 +1156,37 @@ fn broken_engine_blocks_maintenance_and_replacement_until_original_exit_is_confi
 }
 
 #[test]
-fn keepalive_has_pid_without_submission_and_paused_transport_allows_cancellation() {
+fn exit_confirmation_preserves_inference_for_running_tasks() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 55);
+    let engine = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let handlers = Arc::new(AtomicUsize::new(0));
+    let runtime = MemoryRuntime { paused: true, ..Default::default() };
+    let mut pipe = MemoryPipe::default();
+    exchange(&mut pipe, json!({"runtime_dir":ROOT,"request":{"id":"live","command":"keepalive"}}),
+        &engine, &stopping, &handlers, &runtime).unwrap();
+    assert_eq!(pipe.lines()[0]["jchtools_xberg_pid"], 55);
+    std::thread::scope(|scope| {
+        let commands = ["ocr_snapshot", "extract", "transcribe"];
+        scope.spawn(move || {
+            for command in commands {
+                let request = worker.recv_request();
+                assert_eq!(request["command"], command);
+                worker.respond(json!({"id":request["id"],"ok":true,"text":"已完成"}));
+            }
+        });
+        for command in commands {
+            let mut pipe = MemoryPipe::default();
+            exchange(&mut pipe, json!({"runtime_dir":ROOT,"acknowledge_submission":true,
+                "request":{"id":command,"command":command}}),
+                &engine, &stopping, &handlers, &runtime).unwrap();
+            assert_eq!(pipe.lines()[1]["text"], "已完成");
+        }
+    });
+}
+
+#[test]
+fn keepalive_has_pid_without_submission_and_committed_exit_allows_cancellation() {
     let (engine, worker) = fake_engine(Path::new(ROOT), 55);
     let engine = Mutex::new(Some(engine));
     let stopping = AtomicBool::new(false);
@@ -1164,6 +1200,7 @@ fn keepalive_has_pid_without_submission_and_paused_transport_allows_cancellation
     assert_eq!(frames[0]["ok"], true);
     let runtime = MemoryRuntime {
         paused: true,
+        exit_committed: true,
         ..Default::default()
     };
     assert_eq!(

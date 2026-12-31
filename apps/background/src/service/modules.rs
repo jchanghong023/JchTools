@@ -326,7 +326,7 @@ fn initial_actions(
     collect_actions(
         tool_catalog::capabilities().iter()
             .filter(|item| item.activation == Activation::Foreground)
-            .filter(|item| first || matches!(item.key, Key::ScheduledTasks | Key::CodeAgentCenter))
+            .filter(|item| first || matches!(item.key, Key::ScheduledTasks | Key::CrossClipboardReceive | Key::CodeAgentCenter))
             .map(|item| item.key),
         &mut launch,
     )
@@ -373,7 +373,7 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
         let mut activated = modules.foreground_activated;
         let result = initial_actions(&mut activated, |key| match key {
             Key::ScheduledTasks => start_role(modules, Role::Scheduled, ""),
-            Key::CrossClipboardReceive => self.attach_clipboard(&mut modules.clipboard),
+            Key::CrossClipboardReceive => clipboard_command(&mut modules.clipboard, "", self.board, || self.host.start_clipboard()).map(drop),
             Key::CodeAgentToken => start_role(modules, Role::Codeagent, ""),
             Key::CodeAgentCenter => start_role(modules, Role::Center, ""),
             _ => unreachable!("非首屏能力"),
@@ -571,7 +571,7 @@ fn route<'a>(
     };
     if let Some(next) = next {
         return match mode.compare_exchange(TEMPORARY, next, Ordering::AcqRel, Ordering::Acquire) {
-            Err(RETIRING) if request == background_runtime::ACTIVATE_REQUEST => Ok(Route::Retiring),
+            Err(RETIRING) if request != background_runtime::RESIDENT_REQUEST => Ok(Route::Retiring),
             Err(RETIRING) => Err("临时推理后台正在退出，请稍后重试".into()),
             _ if request == background_runtime::ACTIVATE_REQUEST => Ok(Route::Activate),
             _ => Ok(Route::Promoted),
@@ -825,7 +825,7 @@ mod tests {
         }).unwrap();
         assert_eq!(ran, [
             Key::ScheduledTasks, Key::CrossClipboardReceive, Key::CodeAgentToken, Key::CodeAgentCenter,
-            Key::ScheduledTasks, Key::CodeAgentCenter,
+            Key::ScheduledTasks, Key::CrossClipboardReceive, Key::CodeAgentCenter,
         ]);
         assert_eq!(mode.load(Ordering::Acquire), AUTOSTART);
     }
@@ -877,7 +877,7 @@ mod tests {
         control.dispatch(Key::ScheduledTasks.as_str(), || Ok(false), &mut modules).unwrap();
         assert!(modules.codeagent.is_none(), "重开不会重新提交已激活的凭据维护");
         assert_eq!(host.migrations.get(), 1, "已完成的随包迁移不会重复提交");
-        assert_eq!(host.root_reads.get(), 1);
+        assert_eq!(host.root_reads.get(), 2, "上次未附接接收器，重开应检查最新配置");
         assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
         let live = view(&mut modules, background_runtime::STATUS_REQUEST);
         assert!(live.capabilities.iter().any(|item| item.capability == Key::CrossClipboardReceive && item.status == Status::Disabled));
@@ -1157,6 +1157,8 @@ mod tests {
             );
         }
         let mode = AtomicU8::new(RETIRING);
+        assert_eq!(route(&mode, background_runtime::LOGIN_REQUEST, || Ok(false)), Ok(Route::Retiring));
+        assert!(route(&mode, background_runtime::LOGIN_REQUEST, || Ok(true)).unwrap_err().contains("正在退出"));
         assert!(route(&mode, background_runtime::RESIDENT_REQUEST, || Ok(false))
             .unwrap_err()
             .contains("正在退出"));
@@ -1343,7 +1345,13 @@ mod tests {
             clipboard_command_with(inbox, action, || panic!("接收器已运行"))
         };
         assert_eq!(dispatch(&mut inbox, "attached"), Ok("true".into()));
-        dispatch(&mut inbox, "").unwrap();
+        let mut activated = true;
+        initial_actions(&mut activated, |key| {
+            if key == Key::CrossClipboardReceive {
+                dispatch(&mut inbox, "")?;
+            }
+            Ok(())
+        }).unwrap();
         let status: Value = serde_json::from_str(&dispatch(&mut inbox, "status").unwrap()).unwrap();
         assert_eq!(status["status"], "暂停");
         assert_eq!(status["entries"], serde_json::json!(["current:42"]));

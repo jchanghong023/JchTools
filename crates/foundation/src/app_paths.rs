@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod cli;
 #[cfg(windows)]
-pub use cli::{pending_cli_owns, repair_cli};
+pub use cli::{pending_cli_owns, repair_cli, repair_cli_while_resident};
 mod migration;
 pub use migration::{group_dir, read_group_dir, Group};
 
@@ -92,7 +92,7 @@ pub(crate) fn windows_apps_cli(executable: &Path, parent: &Path, windows_apps: O
 }
 
 #[cfg(windows)]
-pub(crate) fn installed_directory() -> Result<Option<PathBuf>, String> {
+pub fn installed_directory() -> Result<Option<PathBuf>, String> {
     read_installation(windows_sys::Win32::System::Registry::RegGetValueW)
 }
 

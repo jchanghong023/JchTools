@@ -61,10 +61,32 @@ pub(super) fn probe_body(model: &str) -> Value {
     })
 }
 
-pub(super) fn probe_text(chunk: &Value) -> bool {
+fn probe_text(chunk: &Value) -> bool {
     chunk["choices"][0]["delta"]["content"]
         .as_str()
         .is_some_and(|s| !s.trim().is_empty())
+}
+
+#[derive(Default)]
+pub(super) struct ProbeAnswer {
+    text: bool,
+    stopped: bool,
+    refused: bool,
+}
+
+impl ProbeAnswer {
+    pub(super) fn observe(&mut self, chunk: &Value) {
+        let choice = &chunk["choices"][0];
+        self.text |= probe_text(chunk);
+        self.stopped |= choice["finish_reason"] == "stop";
+        self.refused |= choice["delta"]["refusal"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty());
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.text && self.stopped && !self.refused
+    }
 }
 
 fn probe_with<S: Read + Write>(
@@ -76,7 +98,7 @@ fn probe_with<S: Read + Write>(
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Fault> {
     let body = probe_body(model);
-    let mut text = false;
+    let mut answer = ProbeAnswer::default();
     let (_, fault) = call_with(
         connect,
         &body,
@@ -84,7 +106,7 @@ fn probe_with<S: Read + Write>(
         deadline,
         &mut |event| {
             if let Event::Chunk(chunk) = &event {
-                text |= probe_text(chunk);
+                answer.observe(chunk);
             }
             emit(event)
         },
@@ -92,9 +114,10 @@ fn probe_with<S: Read + Write>(
     );
     match fault {
         Some(fault) => Err(fault),
-        None if text => Ok(()),
+        None if answer.valid() => Ok(()),
         None => {
-            tracing::warn!(event = "codeagent_probe_empty", %model, "上游探测正常结束，但未返回有效正文");
+            tracing::warn!(event = "codeagent_probe_invalid", %model, text = answer.text,
+                stopped = answer.stopped, refused = answer.refused, "上游探测未正常返回有效正文");
             Err(Fault::Broken)
         }
     }
@@ -220,9 +243,10 @@ impl Call<'_> {
             .inspect_err(|fault| self.log_failure("http_send", *fault))?;
         let input = http::response(BufReader::new(io), time, &mut self.sample.retry_after)
             .inspect_err(|fault| self.log_failure("http_response", *fault))?;
+        let retry_after = self.sample.retry_after.take();
         let mut usage = None;
         let status = self
-            .events(BufReader::new(input), time, &mut usage)
+            .events(BufReader::new(input), time, &mut usage, retry_after)
             .inspect_err(|fault| self.log_failure("sse", *fault));
         if let Some((totals, usage)) = usage {
             // 统计报告独立于回复和取消；即使失败也保留已实际收到的有效用量。
@@ -250,6 +274,7 @@ impl Call<'_> {
         mut input: impl std::io::BufRead,
         time: &http::Time<'_>,
         usage: &mut Option<(Totals, Value)>,
+        retry_after: Option<u64>,
     ) -> Result<(), Fault> {
         let mut sse = http::Sse::default();
         let mut tools = response::ToolIdentities::default();
@@ -270,11 +295,7 @@ impl Call<'_> {
             }
             let mut chunk: Value = serde_json::from_str(text).map_err(|_| Fault::Broken)?;
             if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
-                return Err(if http::model_missing(error) {
-                    Fault::UnknownModel
-                } else {
-                    Fault::Broken
-                });
+                return Err(http::stream_fault(error, retry_after));
             }
             let now = Instant::now();
             if let Some(current) = response::usage(&chunk["usage"]) {

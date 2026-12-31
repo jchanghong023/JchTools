@@ -23,6 +23,8 @@ fn make_ctx<'a>(control: &'a Control, shared: &'a GitShared, log: &'a dyn Fn(&st
 fn retry(git: &FakeGit, root: &Path, ctx: &Ctx<'_>, attempt: &mut u64) -> StepOutcome {
     let mut pending = Pending {
         head: "a1".into(),
+        local_branch: ctx.branch.into(),
+        address_digest: jchtools_file_core::rules::path_digest(ctx.push_url, 64),
         remote: "origin".into(),
         branch: "main".into(),
         path: "a.txt".into(),
@@ -185,6 +187,8 @@ fn retry_does_not_replace_another_pending_record_or_accept_another_destination()
         if line.starts_with("第 1 次失败") {
             Pending {
                 head: "b2".into(),
+                local_branch: "main".into(),
+                address_digest: jchtools_file_core::rules::path_digest(crate::git_tools::testing::URL, 64),
                 remote: "origin".into(),
                 branch: "main".into(),
                 path: "b.txt".into(),

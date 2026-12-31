@@ -135,9 +135,9 @@ impl Pool {
         };
         tracing::info!(event = "codeagent_recovery_started", node = %id, model, round, %request,
             probe_timeouts, timeout_ms = %timeout.as_millis(), "开始恢复试探");
-        let mut text = false;
+        let mut answer = crate::sharing::gateway::ProbeAnswer::default();
         let mut collect = |chunk: Value| {
-            text |= crate::sharing::gateway::probe_text(&chunk);
+            answer.observe(&chunk);
             true
         };
         let mut output = Output::new(ClientResponse::new(&body), None, &mut collect);
@@ -157,7 +157,7 @@ impl Pool {
             return;
         }
         let result = match attempt {
-            Ok(()) if text => Ok(()),
+            Ok(()) if answer.valid() => Ok(()),
             Ok(()) => Err(Fault::Broken),
             Err(AttemptFault::Node(fault)) => Err(fault),
             Err(AttemptFault::Accounting) => {
@@ -184,6 +184,8 @@ impl Pool {
             Err(Fault::Limited) => node.limit(),
             Err(Fault::Quota(wait)) => node.quota(wait, end, model),
             Err(Fault::Deadline) => node.fail(Fault::Timeout, end, model),
+            // 被拒绝的是中心内置短请求，不能将其参数错误归给后续客户。
+            Err(Fault::Invalid | Fault::TooLarge(_)) => node.cool(Fault::Broken, end, model),
             Err(fault) => node.cool(fault, end, model),
         }
     }

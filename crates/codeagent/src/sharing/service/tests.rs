@@ -72,6 +72,48 @@ fn until<T>(mut read: impl FnMut() -> Option<T>) -> T {
 }
 
 #[test]
+fn offline_receipts_recover_during_maintenance_or_final_drain_without_reconnecting() {
+    for during_drain in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let roles = make_roles(root.path(), Config::default(), MemoryNetwork::default());
+        let rt = roles.rt.clone();
+        let db = rusqlite::Connection::open(root.path().join("sharing-pending.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_receipt BEFORE INSERT ON pending
+             BEGIN SELECT RAISE(ABORT, '暂停保存远端回执'); END;",
+        ).unwrap();
+        let attempt = Uuid::new_v4();
+        let totals = crate::sharing::Totals { input: 3, output: 4, total: 7 };
+        let reopen = || crate::sharing::ledger::pending::Pending::open(root.path(), true).unwrap();
+        let receive = || {
+            rt.receipts.save(attempt, totals);
+            assert!(reopen().entries.is_empty());
+            db.execute_batch("DROP TRIGGER reject_receipt").unwrap();
+        };
+        if during_drain {
+            let work = rt.node.intake.start(Task::Node).unwrap();
+            rt.node.intake.phase(Phase::Stop);
+            let shutdown = thread::spawn(move || drop(roles));
+            until(|| rt.stopped.load(Ordering::Acquire).then_some(()));
+            receive();
+            drop(work);
+            shutdown.join().unwrap();
+        } else {
+            receive();
+            roles.report();
+            assert_eq!(reopen().entries.front().map(|entry| entry.attempt), Some(attempt));
+            drop(roles);
+        }
+        drop(db);
+        drop(rt);
+        let recovered = reopen();
+        assert_eq!(recovered.entries.len(), 1);
+        assert_eq!(recovered.entries[0].attempt, attempt);
+        assert_eq!(recovered.entries[0].totals, totals);
+    }
+}
+
+#[test]
 fn periodic_maintenance_repairs_local_usage_without_another_call() {
     let root = tempfile::tempdir().unwrap();
     let roles = make_roles(root.path(), Config::default(), MemoryNetwork::default());
@@ -229,11 +271,15 @@ fn background_overview_preserves_connected_cooldown_and_reconnect_reasons() {
     let cooling_text = cooling.text();
     assert_eq!(cooling.runtime(&cooling_text), (Status::Ready, Some("冷却剩余 7 秒")));
     assert!(cooling.catalog_online());
+    let connecting = NodeStatus::Connecting;
+    assert_eq!(connecting.runtime(&connecting.text()), (Status::Starting, Some("正在连接中心…")));
+    let occupied = NodeStatus::Occupied;
+    assert_eq!(occupied.runtime(&occupied.text()), (Status::Failed, Some(wire::IP_OCCUPIED)));
     let reconnect = NodeStatus::Retrying("连接中心断开：中心节点协议无效或不兼容；正在等待重连".into());
     let reconnect_text = reconnect.text();
     assert_eq!(
         reconnect.runtime(&reconnect_text),
-        (Status::Starting, Some(reconnect_text.as_ref()))
+        (Status::Failed, Some(reconnect_text.as_ref()))
     );
     assert!(!reconnect.catalog_online());
     assert_eq!(NodeStatus::Connected { cooldown: 0, catalog_online: false }.runtime("已连接中心"),

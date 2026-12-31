@@ -415,6 +415,30 @@ fn service_names_separate_identity_and_installation_but_not_executable_name() {
     fs::create_dir(&a).expect("安装一");
     fs::create_dir(&b).expect("安装二");
     let name = pipe_at("synthetic-session:1", &a.join("main.exe")).expect("计算管道名");
+    let properties = |session: &str, executable: &std::path::Path| {
+        super::readiness::RecorderProperties::for_pipe(&pipe_at(session, executable).unwrap())
+    };
+    let gui = properties("synthetic-session:1", &a.join("main.exe"));
+    let background = properties("synthetic-session:1", &a.join("worker.exe"));
+    let foreign = [
+        properties("synthetic-session:2", &a.join("worker.exe")),
+        properties("synthetic-session:1", &b.join("worker.exe")),
+    ];
+    let mut window = std::collections::HashMap::new();
+    window.insert(gui.recording.as_slice(), 2usize);
+    assert_eq!(window.get(background.recording.as_slice()), Some(&2));
+    for other in &foreign {
+        assert!(!window.contains_key(other.recording.as_slice()));
+        window.insert(other.recorded.as_slice(), 3);
+    }
+    assert!(!window.contains_key(gui.recorded.as_slice()));
+    window.insert(background.recorded.as_slice(), 2);
+    assert_eq!(window.get(gui.recorded.as_slice()), Some(&2));
+    assert_ne!(gui.recording, gui.recorded);
+    for property in [&gui.recording, &gui.recorded] {
+        assert_eq!(property.last(), Some(&0));
+        assert!(!property[..property.len() - 1].contains(&0));
+    }
     assert!(name
         .strip_prefix(r"\\.\pipe\jchtools-snap-ocr-")
         .is_some_and(|hash| hash.len() == 16

@@ -573,6 +573,7 @@ export component RuleBar inherits HorizontalLayout {
         clicked => { root.selected(index); }
     }
     Rectangle { horizontal-stretch: 1; }
+    @children
     AppButton {
         text: root.expanded ? "隐藏高级选项" : "显示高级选项";
         small: true; icon: root.expanded ? 23 : 9; inset: 8px;
@@ -855,7 +856,7 @@ export component LogCard inherits Surface {
 }
 
 // 规则行：目录整理与递归解压共用同一套行布局（44px 行高，默认 1120×720 同屏 9 行完整可见）。
-// 说明文字单行省略；完整说明由标准 Tooltip 悬浮弹出（输入透明浮层，不撑行高、不重建模型）。
+// 只为被省略的说明弹出全文，避免重复提示遮挡相邻规则。
 export component RuleRowItem inherits Rectangle {
     in property <RuleRow> rule;
     // 门禁表达式由 AppWindow 计算后传入，与目录输入保持同一口径。
@@ -871,9 +872,11 @@ export component RuleRowItem inherits Rectangle {
         Rectangle { horizontal-stretch: 1;
             VerticalLayout { alignment: center;
                 Label { text: root.rule.title; emphasized: true; overflow: elide; }
-                Muted { text: root.rule.hint; wrap: no-wrap; overflow: elide; }
+                hint := Muted { text: root.rule.hint; wrap: no-wrap; overflow: elide; }
             }
-            if root.show-hint: Tooltip { HintTip { body: root.rule.hint; } }
+            if root.show-hint && hint.preferred-width > hint.width: Tooltip {
+                HintTip { body: root.rule.hint; }
+            }
         }
         // 规则控件直接写 config，模态确认期间必须与目录输入同口径禁用：
         // 否则键盘可穿透确认框改删除策略，确认文案与实际执行不符。

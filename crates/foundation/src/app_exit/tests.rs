@@ -10,8 +10,27 @@ use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::ExitPause;
+use std::sync::atomic::Ordering;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_DATA};
+
+#[test]
+fn cancellation_tracks_only_the_current_process_preparation_window() {
+    let pause = ExitPause::new(false);
+    assert_eq!(pause.cancelled(), None);
+    assert!(!pause.begin(100));
+    assert!(pause.begin(130));
+    assert_eq!(pause.cancelled(), None);
+    pause.cancel(150);
+    assert_eq!(pause.cancelled(), Some((100, 150)));
+    assert!(!pause.begin(200));
+    assert_eq!(pause.cancelled(), None);
+    pause.cancel(230);
+    assert_eq!(pause.cancelled(), Some((200, 230)));
+    assert!(!pause.begin(300));
+    pause.cancel(280);
+    assert_eq!(pause.cancelled(), None);
+}
 
 #[derive(Default)]
 pub(super) struct PipeBytes<'a> {
@@ -152,7 +171,7 @@ fn broker_reports_role_and_only_treats_disconnect_as_normal() {
             read_error: kind,
             ..PipeBytes::default()
         };
-        let paused = AtomicBool::new(false);
+        let paused = ExitPause::new(false);
         let result = respond(&mut pipe, true, &paused, &|_| {
             panic!("代理不应调用业务 handler")
         });
@@ -169,7 +188,7 @@ fn broker_reports_role_and_only_treats_disconnect_as_normal() {
 #[test]
 fn prepare_then_disconnect_cancels_only_a_pause_owned_by_this_request() {
     for was_paused in [false, true] {
-        let paused = AtomicBool::new(was_paused);
+        let paused = ExitPause::new(was_paused);
         let mut pipe = PipeBytes::default();
         let phases = RefCell::new(Vec::new());
         let result = respond(&mut pipe, false, &paused, &|phase| {
@@ -201,7 +220,7 @@ fn failed_preflight_reports_a_single_line_and_never_honors_stop() {
             "E活动任务清单过长，请先结束部分任务再退出\nC\n",
         ),
     ] {
-        let paused = AtomicBool::new(false);
+        let paused = ExitPause::new(false);
         let mut pipe = PipeBytes::new(b"S");
         let phases = RefCell::new(Vec::new());
         respond(&mut pipe, false, &paused, &|phase| {
@@ -221,7 +240,7 @@ fn failed_preflight_reports_a_single_line_and_never_honors_stop() {
 
 #[test]
 fn invalid_decision_cancels_even_if_business_cancellation_reports_an_error() {
-    let paused = AtomicBool::new(false);
+    let paused = ExitPause::new(false);
     let mut pipe = PipeBytes::new(b"?");
     let cancelled = Cell::new(false);
     respond(&mut pipe, false, &paused, &|phase| match phase {
@@ -240,7 +259,7 @@ fn invalid_decision_cancels_even_if_business_cancellation_reports_an_error() {
 
 #[test]
 fn lost_preflight_reply_cannot_leave_a_module_paused_or_allow_stop() {
-    let paused = AtomicBool::new(false);
+    let paused = ExitPause::new(false);
     let mut pipe = PipeBytes {
         write_error: Some(io::ErrorKind::BrokenPipe),
         ..PipeBytes::new(b"S")
@@ -265,7 +284,7 @@ fn stop_result_is_returned_in_one_frame_without_resuming_jobs() {
             &b"Pjob\nEcleanup failed retry required\n"[..],
         ),
     ] {
-        let paused = AtomicBool::new(false);
+        let paused = ExitPause::new(false);
         let phases = RefCell::new(Vec::new());
         let mut pipe = PipeBytes::new(b"S");
         respond(&mut pipe, false, &paused, &|phase| {
@@ -428,7 +447,7 @@ fn exit_listener_resets_after_failed_accept_and_only_dispatches_verified_workers
         disconnected: 0,
         last_error: 0,
     };
-    let paused = AtomicBool::new(false);
+    let paused = ExitPause::new(false);
     let phases = RefCell::new(Vec::new());
     let error = system
         .serve(&mut listener, |state, pid| {

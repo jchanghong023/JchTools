@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
@@ -17,6 +18,7 @@ from scripts.release_record import (
     RELEASE_ID,
     ROOT,
     SHA256_PATTERN,
+    XBERG_SOURCE,
     Digest,
     digest,
     load_record,
@@ -158,7 +160,14 @@ def _note_channels(row: dict[str, object], stage: object, channels: set[str]) ->
         if stage == "发布尝试" or stage.startswith("CNB "):
             channels.add("cnb")
         elif stage == "GitHub" or stage.startswith("GitHub "):
-            channels.add("github")
+            # 两个渠道都可用 gh 获取构建依赖，旧日志也要能离线重算。
+            endpoint = row.get("endpoint")
+            dependency = stage == "GitHub API" and isinstance(endpoint, str) and (
+                endpoint == XBERG_SOURCE.removeprefix("https://api.github.com/")
+                or re.fullmatch(r"repos/ip7z/7zip/releases/tags/[0-9]{2}\.[0-9]{2}", endpoint) is not None
+            )
+            if not dependency:
+                channels.add("github")
 
 
 def _note_identity(row: dict[str, object], channels: set[str], identities: dict[str, object]) -> None:

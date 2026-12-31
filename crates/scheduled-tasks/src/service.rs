@@ -434,12 +434,21 @@ fn run(
     let stop = root.join("scheduled-tasks-service.stop");
     let mut check_update = Instant::now();
     while !shutdown.load(Ordering::Relaxed) && !stop.exists() {
+        // 预检前先接管已结束的线程；未接管的即使刚结束也不能当作空闲。
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].handle.is_finished() {
+                pending.extend(workers.swap_remove(index).join());
+            } else {
+                index += 1;
+            }
+        }
         #[cfg(windows)]
         if let Ok(reply) = prepare.try_recv() {
             let labels = workers
                 .iter()
-                .filter(|worker| !worker.handle.is_finished())
                 .map(|worker| format!("定时任务：{}（执行 #{}）", worker.name, worker.run_id))
+                .chain(pending.iter().map(runner::Completion::pending_label))
                 .collect();
             let _ = reply.send(labels);
         }
@@ -453,8 +462,7 @@ fn run(
         if Instant::now() >= check_update {
             check_update = Instant::now() + Duration::from_millis(500);
             if update.exists() {
-                let busy = workers.iter().any(|worker| !worker.handle.is_finished());
-                if !busy {
+                if workers.is_empty() && pending.is_empty() {
                     break;
                 }
                 if remove_if_present(update).is_err() {
@@ -493,15 +501,6 @@ fn run(
                 }
             }
         }
-        let mut index = 0;
-        while index < workers.len() {
-            if workers[index].handle.is_finished() {
-                let worker = workers.swap_remove(index);
-                pending.extend(worker.join());
-            } else {
-                index += 1;
-            }
-        }
         #[cfg(windows)]
         {
             use jchtools_foundation::background_runtime::Status;
@@ -526,7 +525,27 @@ fn run(
     for worker in workers {
         pending.extend(worker.join());
     }
-    retry_completions(&mut pending);
+    let mut reported = false;
+    while !pending.is_empty() {
+        retry_completions(&mut pending);
+        if pending.is_empty() || storage::save_pending_results(&pending).is_ok() {
+            break;
+        }
+        // 两个落点都不可写时保留模块租约，由统一退出协调器有界等待并提示重试。
+        if !reported {
+            tracing::error!(
+                event = "scheduled_results_stage_failed", count = pending.len(),
+                "数据库和暂存文件均不可写，暂停退出并重试保存结果"
+            );
+            #[cfg(windows)]
+            publish_status(
+                jchtools_foundation::background_runtime::Status::Failed,
+                Some("执行结果无法保存，请检查状态目录权限和磁盘空间后重试退出"),
+            );
+            reported = true;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
     if storage::discard_manual().is_err() {
         tracing::warn!(event = "scheduled_discard_manual_failed", "未能清除待执行请求；下次恢复时作废");
     }

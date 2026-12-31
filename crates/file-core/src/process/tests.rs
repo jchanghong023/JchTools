@@ -1558,6 +1558,40 @@ fn stream_pre_cancelled_never_spawns_or_callbacks() {
     assert!(!events.contains(&"attach"), "{events:?}");
 }
 
+#[cfg(windows)]
+#[test]
+fn stream_job_failure_before_resume_is_startup_failure_unless_cancelled() {
+    for cancelled in [false, true] {
+        let shared = Arc::new(FakeShared::default());
+        let child = FakeChild::new(shared.clone(), vec![], vec![]);
+        let control = Control::default();
+        let error = run_stream_core(
+            || Ok(child),
+            |child| {
+                super::job::attach_or_reap(child, false, |_| {
+                    if cancelled {
+                        control.cancel();
+                    }
+                    Err::<FakeGuard, _>(io::Error::from_raw_os_error(5).into())
+                })
+            },
+            &control,
+            Duration::from_secs(5),
+            TEST_DRAIN_GRACE,
+            |_, _| panic!("未恢复执行，不应处理输出"),
+            || panic!("未恢复执行，不应报告进度"),
+        )
+        .unwrap_err();
+        assert_eq!(shared.snapshot(), ["kill", "wait"]);
+        assert_eq!(error.is::<super::SpawnFailure>(), !cancelled, "{error:#}");
+        if cancelled {
+            assert!(error.to_string().contains("取消"), "{error}");
+        } else {
+            assert_eq!(error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error), Some(5));
+        }
+    }
+}
+
 /// spawn 后检查点取消：不挂接守卫、不启动泵线程，直接 reap 返回取消错误。
 #[test]
 fn stream_cancel_after_spawn_reaps_without_attach() {

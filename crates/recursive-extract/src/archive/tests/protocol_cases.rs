@@ -205,8 +205,8 @@ fn listing_directory_attribute_path_counts_zero() {
     assert!(listing.sizes_complete);
 }
 
-fn volume_parser(lines: &[&str]) -> VolumeHeaderParser {
-    let mut parser = VolumeHeaderParser::new();
+fn volume_parser(lines: &[&str]) -> VolumeHeaderParser<'static> {
+    let mut parser = VolumeHeaderParser::new(Path::new("pack.zip"));
     for line in lines {
         parser.feed(false, line).unwrap();
     }
@@ -229,6 +229,46 @@ fn volume_header_reads_first_block_only() {
     .unwrap();
     assert_eq!(info.kind, "zip");
     assert_eq!(info.count, 3);
+}
+
+#[test]
+fn commented_zip_uses_engine_volumes_for_ratio_and_cleanup() {
+    for multiline in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        fs::create_dir(&root).unwrap();
+        let mut header = vec!["--", "Type = zip"];
+        let comment = if multiline {
+            header.extend(["Comment = ", "{", "}", "Volumes = 3", "----", "--", "}"]);
+            "}\nVolumes = 3\n----\n--"
+        } else {
+            header.push("Comment = Volumes = 3");
+            "Volumes = 3"
+        };
+        header.extend(["Multivolume = +", "Volume Index = 1", "Volumes = 2", "----------"]);
+        let mut end = vec![0u8; 20];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[4] = 1;
+        end.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        end.extend_from_slice(comment.as_bytes());
+        fs::write(root.join("pack.zip"), &end).unwrap();
+        fs::write(root.join("pack.z01"), [0u8; 64]).unwrap();
+        fs::write(root.join("pack.z02"), b"unrelated").unwrap();
+        let (fake, engine) = fake_harness();
+        fake.register(
+            "pack.zip",
+            FakeArchive {
+                header: header.into_iter().map(str::to_owned).collect(),
+                ..fake_spec(&[("out.bin", 64)], &[("out.bin", &[1u8; 64])])
+            },
+        );
+        let mut job = review_job(&root, &temp.path().join("state"), 1);
+        assert!(engine.extract_one(&mut job, "pack.zip", 0).unwrap());
+        assert_eq!(fs::read(root.join("out.bin")).unwrap(), [1u8; 64]);
+        assert!(!root.join("pack.zip").exists());
+        assert!(!root.join("pack.z01").exists());
+        assert_eq!(fs::read(root.join("pack.z02")).unwrap(), b"unrelated");
+    }
 }
 
 #[test]
@@ -256,7 +296,7 @@ fn volume_header_new_rar_names_and_defaults() {
         .unwrap();
     assert!(info.new_rar_names);
     assert_eq!(info.count, 1);
-    let mut parser = VolumeHeaderParser::new();
+    let mut parser = VolumeHeaderParser::new(Path::new("pack.zip"));
     parser.feed(true, "--").unwrap();
     let info = parser.finish().unwrap();
     assert_eq!(info.kind, "");
@@ -270,11 +310,11 @@ fn volume_header_rejects_multipart_without_count_and_bad_counts() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("分卷数量"), "{error:#}");
-    let mut parser = VolumeHeaderParser::new();
+    let mut parser = VolumeHeaderParser::new(Path::new("pack.zip"));
     parser.feed(false, "--").unwrap();
     let error = parser.feed(false, "Volumes = 0").unwrap_err();
     assert!(error.to_string().contains("不能为零"), "{error:#}");
-    let mut parser = VolumeHeaderParser::new();
+    let mut parser = VolumeHeaderParser::new(Path::new("pack.zip"));
     parser.feed(false, "--").unwrap();
     let error = parser.feed(false, "Volumes = abc").unwrap_err();
     assert!(error.to_string().contains("分卷数量无效"), "{error:#}");

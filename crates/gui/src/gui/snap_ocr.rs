@@ -894,15 +894,113 @@ fn apply_recorded_hotkey(
     let Some(combination) = recorded_hotkey(key, control, alt, shift, meta) else {
         return;
     };
-    if ui.get_snap_copy_recording() {
-        ui.set_snap_copy_hotkey_draft(combination.into());
-        ui.set_snap_copy_recording(false);
-        ui.set_snap_copy_settings_error("".into());
+    finish_recording(ui, combination.into());
+}
+
+#[cfg(any(windows, test))]
+fn receive_registered_shortcut(ui: &AppWindow, session: usize, copy: bool, reply: usize) {
+    if reply & !1 != session || copy != ui.get_snap_copy_recording() {
+        return;
+    }
+    let key = if reply & 1 == 0 {
+        ui.get_snap_hotkey()
     } else {
-        ui.set_snap_hotkey_draft(combination.into());
+        ui.get_snap_copy_hotkey()
+    };
+    finish_recording(ui, key);
+}
+
+fn finish_recording(ui: &AppWindow, combination: slint::SharedString) {
+    if ui.get_snap_copy_recording() {
+        ui.set_snap_copy_recording(false);
+        if combination == ui.get_snap_hotkey() {
+            ui.set_snap_copy_settings_error("与截图识别热键冲突，请录制其他组合。".into());
+            return;
+        }
+        ui.set_snap_copy_hotkey_draft(combination);
+        ui.set_snap_copy_settings_error("".into());
+    } else if ui.get_snap_recording() {
         ui.set_snap_recording(false);
+        if combination == ui.get_snap_copy_hotkey() {
+            ui.set_snap_record_error("与截图复制热键冲突，请录制其他组合。".into());
+            return;
+        }
+        ui.set_snap_hotkey_draft(combination);
+        ui.set_snap_record_error("".into());
+    } else {
+        return;
     }
     ui.set_snap_error("".into());
+}
+
+#[cfg(windows)]
+fn wire_registered_shortcuts(ui: &AppWindow) {
+    use slint::winit_030::{
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+        WinitWindowAccessor,
+    };
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{RemovePropW, SetPropW},
+    };
+
+    let timer = slint::Timer::default();
+    let generation = std::cell::Cell::new(0usize);
+    let weak = ui.as_weak();
+    ui.on_snap_recorder_changed(move || {
+        timer.stop();
+        let Some(ui) = weak.upgrade() else { return };
+        let window = ui.window().with_winit_window(|window| match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+            _ => None,
+        }).flatten();
+        let copy = ui.get_snap_copy_recording();
+        let fail = || {
+            ui.set_snap_recording(false);
+            ui.set_snap_copy_recording(false);
+            let error = "无法开启热键录制，请重新打开窗口后再试。";
+            if copy {
+                ui.set_snap_copy_settings_error(error.into());
+            } else {
+                ui.set_snap_record_error(error.into());
+            }
+        };
+        let Ok(names) = snap_ocr_assets::RecorderProperties::current() else {
+            if copy || ui.get_snap_recording() {
+                tracing::error!(event = "snap_recording_identity_failed", "无法确定本安装录制窗口标识");
+                fail();
+            }
+            return;
+        };
+        if let Some(hwnd) = window {
+            // SAFETY: 属性只存整数，移除时无需释放对象；窗口销毁后属性也随之失效。
+            unsafe {
+                RemovePropW(hwnd, names.recording.as_ptr());
+                RemovePropW(hwnd, names.recorded.as_ptr());
+            }
+        }
+        if !copy && !ui.get_snap_recording() {
+            return;
+        }
+        // 偶数标识本次录制，返回值最低位区分复制和识别，丢弃上次取消后的迟到消息。
+        let session = generation.get().wrapping_add(2).max(2);
+        generation.set(session);
+        let Some(hwnd) = window.filter(|&hwnd| {
+            // SAFETY: 窗口属于本 UI 线程，静态属性名以 NUL 结尾，值不作为指针解引用。
+            unsafe { SetPropW(hwnd, names.recording.as_ptr(), session as _) != 0 }
+        }) else {
+            tracing::error!(event = "snap_recording_start_failed", window = window.is_some(),
+                error = %std::io::Error::last_os_error(), "无法开启截图热键录制");
+            return fail();
+        };
+        let target = ui.as_weak();
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(40), move || {
+            let Some(ui) = target.upgrade() else { return };
+            // SAFETY: 仅从录制窗口取走一次性整数回执，未收到时返回空值。
+            let reply = unsafe { RemovePropW(hwnd, names.recorded.as_ptr()) } as usize;
+            receive_registered_shortcut(&ui, session, copy, reply);
+        });
+    });
 }
 
 pub(super) enum SnapPreferenceChange<'a> {
@@ -961,6 +1059,8 @@ fn prepare_snap_copy_settings(ui: &AppWindow) -> Option<serde_json::Value> {
 }
 
 pub(super) fn wire_snap_ocr(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    #[cfg(windows)]
+    wire_registered_shortcuts(ui);
     wire_snap_ocr_with(ui, state, spawn_snap_assets);
 }
 
@@ -1229,6 +1329,53 @@ mod tests {
         fixture.pump.apply_snap_messages(ui);
         assert!(!ui.get_snap_initializing());
         assert_eq!(ui.get_snap_error(), "组件校验失败");
+    }
+
+    #[test]
+    fn recording_the_other_screenshot_shortcut_rejects_both_conflicts_without_changing_drafts() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        ui.set_snap_hotkey("Ctrl+Alt+O".into());
+        ui.set_snap_copy_hotkey("Ctrl+Alt+C".into());
+        ui.set_snap_hotkey_draft("Alt+T".into());
+        ui.set_snap_copy_hotkey_draft("Alt+P".into());
+        ui.set_snap_copy_recording(true);
+        ui.invoke_snap_record_key("o".into(), true, true, false, false);
+        assert!(!ui.get_snap_copy_recording());
+        assert_eq!(ui.get_snap_copy_hotkey_draft(), "Alt+P");
+        assert!(ui.get_snap_copy_settings_error().contains("冲突"));
+        ui.set_snap_recording(true);
+        ui.invoke_snap_record_key("c".into(), true, true, false, false);
+        assert!(!ui.get_snap_recording());
+        assert_eq!(ui.get_snap_hotkey_draft(), "Alt+T");
+        assert!(ui.get_snap_record_error().contains("冲突"));
+        assert_eq!(ui.get_snap_hotkey(), "Ctrl+Alt+O");
+        assert_eq!(ui.get_snap_copy_hotkey(), "Ctrl+Alt+C");
+    }
+
+    #[test]
+    fn registered_shortcut_reply_respects_cancellation_and_the_current_recording() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        ui.set_snap_hotkey("Alt+F2".into());
+        ui.set_snap_copy_hotkey("Alt+F3".into());
+        ui.set_snap_hotkey_draft("Alt+T".into());
+        ui.set_snap_recording(true);
+        receive_registered_shortcut(ui, 4, false, 3);
+        assert!(ui.get_snap_recording());
+        receive_registered_shortcut(ui, 4, false, 5);
+        assert!(!ui.get_snap_recording());
+        assert!(ui.get_snap_record_error().contains("冲突"));
+        receive_registered_shortcut(ui, 4, false, 4);
+        assert_eq!(ui.get_snap_hotkey_draft(), "Alt+T");
+        ui.set_snap_copy_recording(true);
+        receive_registered_shortcut(ui, 6, true, 6);
+        assert!(!ui.get_snap_copy_recording());
+        assert!(ui.get_snap_copy_settings_error().contains("冲突"));
+        ui.set_snap_recording(true);
+        receive_registered_shortcut(ui, 8, false, 8);
+        assert_eq!(ui.get_snap_hotkey_draft(), "Alt+F2");
+        assert!(ui.get_snap_record_error().is_empty());
     }
 
     #[test]

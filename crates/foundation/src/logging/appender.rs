@@ -9,32 +9,62 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-// tracing-appender 在队列排空时 flush；按级别聚合，单批不超过一条记录上限。
+// 队列排空时 flush。争锁时各级别最多暂存两批，供下一次刷盘重试。
 pub(super) struct ObservedWriter {
     appender: BoundedAppender,
     pending: [Vec<u8>; 4],
+    contended: bool,
     failure_reported: AtomicBool,
 }
 
 impl io::Write for ObservedWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut accepted = 0;
         for line in bytes.split_inclusive(|b| *b == b'\n') {
             let index = usize::from(line[0].wrapping_sub(b'0'));
             let record = &line[1..];
             if index >= LOG_FILES.len() || record.len() > RECORD_LIMIT || !record.ends_with(b"\n") {
-                return Err(io::Error::other("无效的诊断日志记录"));
+                return if accepted == 0 {
+                    Err(io::Error::other("无效的诊断日志记录"))
+                } else {
+                    Ok(accepted)
+                };
             }
-            if self.pending[index].len() + record.len() > RECORD_LIMIT {
-                self.drain(index)?;
+            let size = self.pending[index].len() + record.len();
+            if size > RECORD_LIMIT {
+                // 争锁后不让排队的每一条记录再等 40 ms；只在刷盘时继续有界等待。
+                if let Err(error) = self.drain(index, self.contended) {
+                    if !self.contended || size > 2 * RECORD_LIMIT {
+                        if accepted != 0 {
+                            return Ok(accepted);
+                        }
+                        self.report(&error, "write");
+                        return Err(error);
+                    }
+                }
             }
             self.pending[index].extend_from_slice(record);
+            accepted += line.len();
         }
-        Ok(bytes.len())
+        Ok(accepted)
     }
     fn flush(&mut self) -> io::Result<()> {
         let mut result = Ok(());
         for index in 0..LOG_FILES.len() {
-            result = result.and(self.drain(index));
+            if self.pending[index].is_empty() {
+                continue;
+            }
+            let retry = !self.contended;
+            let mut attempt = self.drain(index, false);
+            if retry && self.contended {
+                // 队列排空后可能长时间没有下一条消息，本轮再等一次。
+                attempt = self.drain(index, false);
+            }
+            result = result.and(attempt);
+            if self.contended {
+                // 所有级别共用一把锁，不为每个级别重复等待。
+                break;
+            }
         }
         result
     }
@@ -45,30 +75,51 @@ impl ObservedWriter {
         Self {
             appender,
             pending: Default::default(),
+            contended: false,
             failure_reported: AtomicBool::new(false),
         }
     }
 
-    fn drain(&mut self, index: usize) -> io::Result<()> {
+    fn drain(&mut self, index: usize, immediate: bool) -> io::Result<()> {
         let batch = &mut self.pending[index];
-        if batch.is_empty() {
-            return Ok(());
+        let result = if immediate {
+            self.appender
+                .append_with_wait(index, batch, RetentionWait::Immediate)
+        } else {
+            self.appender.append(index, batch)
+        };
+        self.contended = matches!(result, Err(AppendError::Busy(_)));
+        if !self.contended {
+            // 追加或解锁失败时不能重放可能已落盘的字节。
+            batch.clear();
         }
-        let result = self.appender.append(index, batch);
-        batch.clear();
-        if let Err(error) = &result {
-            self.report(error);
+        match result {
+            Ok(()) => Ok(()),
+            Err(AppendError::Busy(error)) => Err(error),
+            Err(AppendError::Failed(error)) => {
+                self.report(&error, "append");
+                Err(error)
+            }
         }
-        result
     }
 
-    fn report(&self, error: &io::Error) {
+    fn report(&self, error: &io::Error, stage: &str) {
         if !self.failure_reported.swap(true, Ordering::Relaxed) {
             report_stderr(format_args!(
-                "event=diagnostic_write_failed error_type={:?} error_code={:?}",
+                "event=diagnostic_write_failed stage={stage} error_type={:?} error_code={:?}",
                 error.kind(),
                 error.raw_os_error()
             ));
+        }
+    }
+}
+
+impl Drop for ObservedWriter {
+    fn drop(&mut self) {
+        if matches!(self.appender.wait, RetentionWait::Bounded) {
+            if let Err(error) = io::Write::flush(self) {
+                self.report(&error, "final_flush");
+            }
         }
     }
 }
@@ -120,6 +171,7 @@ pub(super) fn fallback_directory(_state_dir: Option<&Path>) -> Option<PathBuf> {
 pub(super) enum RetentionWait {
     Blocking,
     Bounded,
+    Immediate,
 }
 
 impl RetentionWait {
@@ -136,6 +188,9 @@ impl RetentionWait {
                 Ok(()) => return Ok(()),
                 Err(TryLockError::Error(error)) => return Err(error),
                 Err(TryLockError::WouldBlock) => {
+                    if matches!(self, Self::Immediate) {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
                     let now = Instant::now();
                     let remaining = deadline
                         .get_or_insert(now + LIMIT)
@@ -259,10 +314,33 @@ pub(super) struct BoundedAppender {
     last_cleanup: Instant,
 }
 
+#[derive(Debug)]
+pub(super) enum AppendError {
+    Busy(io::Error),
+    Failed(io::Error),
+}
+
 impl BoundedAppender {
     // 锁覆盖重新打开、容量检查、替换和追加；跨批次不持有可能失效的文件句柄。
-    pub(super) fn append(&mut self, index: usize, bytes: &[u8]) -> io::Result<()> {
-        self.wait.lock(&self.lock)?;
+    pub(super) fn append(&mut self, index: usize, bytes: &[u8]) -> Result<(), AppendError> {
+        self.append_with_wait(index, bytes, self.wait)
+    }
+
+    fn append_with_wait(
+        &mut self,
+        index: usize,
+        bytes: &[u8],
+        wait: RetentionWait,
+    ) -> Result<(), AppendError> {
+        if let Err(error) = wait.lock(&self.lock) {
+            return Err(if !matches!(wait, RetentionWait::Blocking)
+                && error.kind() == io::ErrorKind::TimedOut
+            {
+                AppendError::Busy(error)
+            } else {
+                AppendError::Failed(error)
+            });
+        }
         let result = (|| {
             if self.last_cleanup.elapsed() >= Duration::from_secs(3600) {
                 self.maintain()?;
@@ -282,7 +360,7 @@ impl BoundedAppender {
             }
         })();
         let unlock = self.lock.unlock();
-        result.and(unlock)
+        result.and(unlock).map_err(AppendError::Failed)
     }
 
     fn maintain(&mut self) -> io::Result<u64> {

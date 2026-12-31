@@ -113,7 +113,16 @@ fn load_plan_events(
         return;
     };
     match read_plan(&path, directory, query.summary, |db| {
-        db.actions_page_filtered(request.start, 101, request.filter.as_deref())
+        let mut rows = db.actions_page_filtered(request.start, 101, request.filter.as_deref())?;
+        let requested = db.requested_selections()?;
+        for row in &mut rows {
+            if !row.selected && row.state == "pending" && requested.contains(&row.id) {
+                row.selected = true;
+                row.state = "等待依赖".into();
+                row.reason.push_str("；已勾选，依赖未满足时不执行，可取消勾选");
+            }
+        }
+        Ok(rows)
     }) {
         Ok((snapshot, actions)) => emit(Event::PlanPage(
             path,
@@ -276,7 +285,7 @@ fn readiness_update(
             Some(error) => rule_error_status(error),
             None => outcome.status_text().to_string(),
         });
-    (draft_matches && outcome.editable(), ready, status)
+    (draft_matches && !state.plan_recompute_failed && outcome.editable(), ready, status)
 }
 
 /// 附录 D：仅当前工具实际启用的数字字段参与门禁。
@@ -406,9 +415,10 @@ pub(super) fn count_selected_pending(task: &Path) -> Result<u64> {
 /// 「已取消勾选」，重新勾选恢复「待执行」（勾选即时生效，不必等执行阶段）。
 /// 任务库存英文状态（done/skipped/failed，engine 执行后回写），读取链在此翻译成中文；
 /// 旧任务库可能已存中文，别名一并保留。终态行不会落入「待执行/已取消勾选」，
-/// 与 ui/app.slint 的勾选门禁（只认这两种状态可勾选）保持一致。
+/// 等待依赖的显式选择也允许用户撤回。
 pub(super) fn plan_row_state(selected: bool, stored: &str) -> &str {
     match stored {
+        "等待依赖" if !selected => "已取消勾选",
         "pending" | "待执行" | "unselected" | "已取消勾选" => {
             if selected {
                 "待执行"

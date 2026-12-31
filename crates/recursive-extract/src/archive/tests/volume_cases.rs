@@ -23,6 +23,56 @@ fn rar_part_numbers_grow_without_losing_the_original_name() {
 }
 
 #[test]
+fn part_rar_requires_new_naming_even_when_both_possible_tails_exist() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("a.part1.rar");
+    let second = temp.path().join("a.part2.rar");
+    let old = temp.path().join("a.part1.r00");
+    for path in [&first, &second, &old] {
+        fs::write(path, b"volume").unwrap();
+    }
+    let mut info = ArchiveVolumes {
+        kind: "Rar".into(),
+        count: 2,
+        new_rar_names: false,
+    };
+    let paths = |info: &ArchiveVolumes| VolumeScheme::RarParts.actual_paths(&first, info);
+    assert!(paths(&info).is_err(), "老式卷号不能授权删除独立的 part2");
+    info.new_rar_names = true;
+    assert_eq!(paths(&info).unwrap(), [first.clone(), second.clone()]);
+    info.kind = "Rar5".into();
+    info.new_rar_names = false;
+    assert_eq!(paths(&info).unwrap(), [first.clone(), second]);
+    assert!(VolumeScheme::OldRar.actual_paths(&first, &info).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn published_family_is_visible_through_every_directory_spelling() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("Dir");
+    let alias = temp.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    let mut index = VolumeIndex::default();
+    let control = Control::default();
+    let key = volume_family_key("a.zip").unwrap();
+    assert!(!index.occupied(&dir, &control).unwrap().contains_key(&key));
+    assert!(!index.occupied(&alias, &control).unwrap().contains_key(&key));
+    let tail = alias.join("a.z01");
+    fs::write(&tail, b"volume").unwrap();
+    index.published(&tail);
+    assert!(index.occupied(&dir, &control).unwrap().contains_key(&key));
+    let main = dir.join("a.zip");
+    fs::write(&main, b"main").unwrap();
+    index.published(&main);
+    let entry = alias.join("a.zip");
+    assert_eq!(index.resolve(&entry, &control).unwrap().paths, [entry, tail.clone()]);
+    fs::remove_file(&tail).unwrap();
+    index.removed(&dir.join("A.Z01"));
+    assert_eq!(index.resolve(&main, &control).unwrap().paths, [main]);
+}
+
+#[test]
 fn corroborated_volume_count_cannot_claim_directories_or_incompatible_tails() {
     let temp = tempfile::tempdir().unwrap();
     let archive = temp.path().join("data.rar");

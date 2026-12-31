@@ -26,6 +26,20 @@ fn test_job(attempt: Uuid, remaining_ms: u64) -> Job {
 }
 
 #[test]
+fn remote_allows_one_date_correction_before_output_without_repeating_start() {
+    let endpoint = RemoteEndpoint::default();
+    let attempt = Uuid::new_v4();
+    let received = endpoint.submit(test_job(attempt, 1000)).unwrap();
+    assert!(matches!(endpoint.next_command(), Some(ToNode::Dispatch(_))));
+    for day in [20_261_231, 20_261_231, 20_270_101, 20_270_102] {
+        endpoint.reply(attempt, Ok(Event::StartedOn(day))).unwrap();
+    }
+    assert!(matches!(received.try_recv(), Ok(Ok(Event::StartedOn(20_261_231)))));
+    assert!(matches!(received.try_recv(), Ok(Ok(Event::StartedOn(20_270_101)))));
+    assert_eq!(received.try_recv().err(), Some(TryRecvError::Empty));
+}
+
+#[test]
 fn remote_calls_are_bounded_and_replies_respect_start_and_credit() {
     let endpoint = RemoteEndpoint::default();
     let cancelled = Uuid::new_v4();
@@ -173,8 +187,15 @@ fn downstream_cancellation_drops_buffered_text_without_losing_usage() {
     assert!(matches!(endpoint.next_command(), Some(ToNode::Cancel(id)) if id == attempt));
 }
 
+impl Default for Receipts {
+    fn default() -> Self {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        Self(Mutex::new(Pending::read(db, true).unwrap()))
+    }
+}
+
 #[test]
-fn usage_receipts_retry_only_when_due_and_discard_stale_or_acked_attempts() {
+fn usage_receipts_retry_only_when_due_until_acknowledged() {
     let receipts = Receipts::default();
     let oldest = Uuid::new_v4();
     receipts.save(oldest, Totals::default());
@@ -183,7 +204,10 @@ fn usage_receipts_retry_only_when_due_and_discard_stale_or_acked_attempts() {
     assert!(matches!(receipts.next(generation, start), Some(ToCenter::LateUsage { attempt, .. }) if attempt == oldest));
     assert!(receipts.next(generation, start + RECEIPT_RETRY - POLL).is_none());
     assert!(matches!(receipts.next(generation, start + RECEIPT_RETRY), Some(ToCenter::LateUsage { attempt, .. }) if attempt == oldest));
-    assert!(receipts.next(generation, start + RECEIPT_TTL).is_none());
+    assert!(matches!(receipts.next(generation, start + Duration::from_secs(601)),
+        Some(ToCenter::LateUsage { attempt, .. }) if attempt == oldest));
+    receipts.ack(oldest);
+    assert!(receipts.next(generation, start + Duration::from_secs(610)).is_none());
 
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
@@ -195,6 +219,39 @@ fn usage_receipts_retry_only_when_due_and_discard_stale_or_acked_attempts() {
     assert!(matches!(receipts.next(generation, now), Some(ToCenter::LateUsage { attempt, totals: sent }) if attempt == first && sent == totals));
     receipts.ack(first);
     assert!(matches!(receipts.next(Uuid::new_v4(), now), Some(ToCenter::LateUsage { attempt, .. }) if attempt == second));
+}
+
+#[test]
+fn remote_usage_survives_restart_until_center_confirms() {
+    let root = tempfile::tempdir().unwrap();
+    let attempt = Uuid::new_v4();
+    let totals = Totals { input: 2, output: 3, total: 5 };
+    let receipts = Receipts::open(root.path()).unwrap();
+    receipts.save(attempt, totals);
+    receipts.save(attempt, Totals::default());
+    drop(receipts);
+    let receipts = Receipts::open(root.path()).unwrap();
+    assert!(matches!(receipts.next(Uuid::new_v4(), Instant::now()),
+        Some(ToCenter::LateUsage { attempt: id, totals: sent }) if id == attempt && sent == totals));
+    receipts.ack(attempt);
+    drop(receipts);
+    let receipts = Receipts::open(root.path()).unwrap();
+    assert!(receipts.next(Uuid::new_v4(), Instant::now()).is_none());
+}
+
+#[test]
+fn unconfirmed_usage_does_not_evict_or_starve_older_attempts() {
+    let receipts = Receipts::default();
+    let generation = Uuid::new_v4();
+    for n in 1..=4097 {
+        receipts.save(Uuid::from_u128(n), Totals::default());
+    }
+    let start = Instant::now();
+    for n in 1..=4097 {
+        let now = start + Duration::from_millis(n * 5);
+        assert!(matches!(receipts.next(generation, now),
+            Some(ToCenter::LateUsage { attempt, .. }) if attempt == Uuid::from_u128(n.into())));
+    }
 }
 
 #[test]
@@ -743,7 +800,7 @@ fn node_session_replays_unacknowledged_usage_after_reconnect() {
     };
     rt.receipts.save(attempt, totals);
     let (stop, node, server) = start(&rt);
-    wait_for(|| lock(&rt.receipts.0).is_empty());
+    wait_for(|| lock(&rt.receipts.0).entries.is_empty());
     active.store(false, Relaxed);
     assert_eq!(node.join().unwrap(), Err(Fault::Offline));
     stop.store(true, Relaxed);
@@ -1428,9 +1485,9 @@ fn ws_backpressure_cancel_and_rejoin() {
         Arc::clone(&active),
         Arc::clone(&receipts),
     );
-    wait_for(|| lock(&receipts.0).iter().all(|entry| entry.attempt != late));
+    wait_for(|| lock(&receipts.0).entries.iter().all(|entry| entry.attempt != late));
     receipts.save(late, late_usage);
-    wait_for(|| lock(&receipts.0).iter().all(|entry| entry.attempt != late));
+    wait_for(|| lock(&receipts.0).entries.iter().all(|entry| entry.attempt != late));
     let stats = rt.ledger.snapshot(day()).unwrap();
     let employees = &stats.ranges[2].employees;
     assert_eq!(

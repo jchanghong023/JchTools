@@ -18,6 +18,26 @@ fn gray(pixels: &[u8]) -> Image<'_> {
 }
 
 #[test]
+fn receives_full_frame_after_fractional_nearest_neighbor_scaling() {
+    let payload = vec![0x1b; PAYLOAD_BYTES];
+    let matrix = Sender::new(b"scaled.bin", payload).unwrap().frame(0).unwrap();
+    for (width, height, left, top) in [(241, 241, 0, 0), (237, 241, 9, 13)] {
+        let stride = left + width;
+        let mut pixels = vec![22; stride * (top + height)];
+        for y in 0..height {
+            for x in 0..width {
+                pixels[(top + y) * stride + left + x] =
+                    matrix[(y * MATRIX_SIZE / height) * MATRIX_SIZE + x * MATRIX_SIZE / width];
+            }
+        }
+        let image = Image::gray(stride, top + height, stride, &pixels).unwrap();
+        let mut rx = Receiver::new();
+        assert_eq!(rx.ingest(image, Instant::now()).unwrap(), Update::Complete);
+        rx.verify(&Cancellation::new()).unwrap();
+    }
+}
+
+#[test]
 fn consumes_scaled_tinted_and_blurred_pixels_with_local_corruption() {
     let payload = fixture(PAYLOAD_BYTES);
     let matrix = Sender::new("照片.bin".as_bytes(), payload.clone()).unwrap().frame(0).unwrap();

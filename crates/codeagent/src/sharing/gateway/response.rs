@@ -258,7 +258,11 @@ impl Tool {
             .name
             .filter(|name| !name.is_empty())
             .ok_or(Fault::Broken)?;
-        Ok(json!({"id":id,"type":"function","function":{"name":name,"arguments":self.arguments}}))
+        let mut call = json!({"type":"function","function":{}});
+        call["id"] = Value::String(id);
+        call["function"]["name"] = Value::String(name);
+        call["function"]["arguments"] = Value::String(self.arguments);
+        Ok(call)
     }
 }
 
@@ -288,24 +292,40 @@ impl Choice {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value, Fault> {
-        let finish = self.finish.ok_or(Fault::Broken)?;
-        let mut message = json!({"role":"assistant", "content":self.text});
-        if let Some(reasoning) = self.reasoning {
-            message["reasoning_content"] = json!(reasoning);
+    fn into_value(self, delta: bool) -> Result<Value, Fault> {
+        let mut choice = json!({"index":0});
+        if let Some(reason) = self.finish {
+            choice["finish_reason"] = Value::String(reason);
+        } else if !delta {
+            return Err(Fault::Broken);
         }
-        if let Some(refusal) = self.refusal {
-            message["refusal"] = json!(refusal);
+        let mut message = if delta {
+            json!({})
+        } else {
+            json!({"role":"assistant", "content":null})
+        };
+        for (field, text) in [
+            ("content", self.text),
+            ("reasoning_content", self.reasoning),
+            ("refusal", self.refusal),
+        ] {
+            if let Some(text) = text {
+                message[field] = Value::String(text);
+            }
         }
         if !self.calls.is_empty() {
-            let tools = self
-                .calls
-                .into_values()
-                .map(Tool::finish)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut tools = Vec::with_capacity(self.calls.len());
+            for (index, tool) in self.calls {
+                let mut call = tool.finish()?;
+                if delta {
+                    call["index"] = Value::from(index);
+                }
+                tools.push(call);
+            }
             message["tool_calls"] = Value::Array(tools);
         }
-        Ok(json!({"index":0,"message":message,"finish_reason":finish}))
+        choice[if delta { "delta" } else { "message" }] = message;
+        Ok(choice)
     }
 }
 
@@ -321,16 +341,26 @@ impl Aggregator {
         Ok(())
     }
 
-    pub(in crate::sharing) fn finish(self, request: Uuid, model: &str) -> Result<Value, Fault> {
+    // 调度器只交付胜出尝试的合并增量；保留工具索引，最终消息再去掉索引。
+    pub(in crate::sharing) fn into_chunk(self) -> Result<Value, Fault> {
+        self.fields(true).map(Value::Object)
+    }
+
+    fn fields(self, delta: bool) -> Result<Map<String, Value>, Fault> {
         let mut fields = Map::new();
         if let Some(created) = self.created {
             fields.insert("created".into(), json!(created));
         }
-        response_fields(&mut fields, request, model, "chat.completion");
-        fields.insert("choices".into(), json!([self.choice.finish()?]));
+        fields.insert("choices".into(), Value::Array(vec![self.choice.into_value(delta)?]));
         if let Some(usage) = self.usage {
             fields.insert("usage".into(), usage);
         }
+        Ok(fields)
+    }
+
+    pub(in crate::sharing) fn finish(self, request: Uuid, model: &str) -> Result<Value, Fault> {
+        let mut fields = self.fields(false)?;
+        response_fields(&mut fields, request, model, "chat.completion");
         Ok(Value::Object(fields))
     }
 }

@@ -136,7 +136,7 @@ def build(
     version = app_version()
     gh.check_repository(commit)
     check_pending(gh, prior, version, supersede)
-    previous = before_publish(gh, version, supersede)
+    previous, supersede = before_publish(gh, version, supersede, prior)
     metadata = gh.dependency_metadata()
     identity = uuid.uuid4().hex
     original = work / "original"
@@ -148,6 +148,8 @@ def build(
         "github_previous": previous,
         "supersede": supersede or "",
     }
+    if prior is not None:
+        entry["previous_reservation"] = prior
     options = [
         "-GithubOfficial",
         "-GithubReleaseId",

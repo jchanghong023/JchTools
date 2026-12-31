@@ -7,6 +7,7 @@ pub(super) mod websocket;
 use super::{
     settings::Cache, transport, Advert, Catalog, Endpoint, Event, Fault, Job, Report, Runtime, Totals,
 };
+use super::ledger::pending::Pending;
 use crate::service_exit::{Intake, Task, Work};
 use jchtools_foundation::background_runtime::Status;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -60,11 +61,11 @@ impl NodeStatus {
     pub(super) fn runtime<'a>(&self, text: &'a str) -> (Status, Option<&'a str>) {
         match self {
             Self::Disabled => (Status::Disabled, Some("未开启共享节点")),
-            Self::Connecting | Self::Occupied | Self::Retrying(_) => (Status::Starting, Some(text)),
+            Self::Connecting => (Status::Starting, Some(text)),
             Self::Connected { cooldown, .. } | Self::Local { cooldown } => {
                 (Status::Ready, (*cooldown > 0).then_some(text))
             }
-            Self::Failed(_) => (Status::Failed, Some(text)),
+            Self::Occupied | Self::Retrying(_) | Self::Failed(_) => (Status::Failed, Some(text)),
         }
     }
 
@@ -88,8 +89,6 @@ const CHECK: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(5);
 const WINDOW: usize = 4;
 const MAX_CALLS: usize = 64;
-const MAX_RECEIPTS: usize = 4096;
-const RECEIPT_TTL: Duration = Duration::from_secs(600);
 const RECEIPT_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
@@ -271,6 +270,7 @@ struct RemoteRun {
     used: usize,
     cancelled: bool,
     started: bool,
+    correctable_day: Option<i32>,
 }
 
 #[derive(Default)]
@@ -299,6 +299,7 @@ impl RemoteEndpoint {
                 used: 0,
                 cancelled: false,
                 started: false,
+                correctable_day: None,
             },
         );
         state.pending.push_back(attempt);
@@ -391,15 +392,22 @@ impl RemoteEndpoint {
             return Ok(());
         };
         match &reply {
-            Ok(Event::Started | Event::StartedOn(_)) if !run.started => {
+            Ok(event @ (Event::Started | Event::StartedOn(_))) if !run.started => {
                 run.started = true;
+                if let Event::StartedOn(day) = event {
+                    run.correctable_day = Some(*day);
+                }
+            }
+            Ok(Event::StartedOn(day)) if run.correctable_day.is_some_and(|old| old != *day) => {
+                // 仍走原有流控确认；只放行一次跨日更正，中心负责核准日期。
+                run.correctable_day = None;
             }
             Ok(Event::Started | Event::StartedOn(_)) => return Ok(()),
             Ok(Event::Chunk(_) | Event::Usage(_) | Event::Refreshing) if !run.started => {
                 return Err(Fault::Broken)
             }
             Err(_) if run.started => return Err(Fault::Broken),
-            _ => (),
+            _ => run.correctable_day = None,
         }
         if run.used == WINDOW {
             return Err(Fault::Broken);
@@ -449,6 +457,8 @@ impl Endpoint for RemoteEndpoint {
                     | Event::Usage(_)
                     | Event::Finished(_, Some(Fault::TooLarge(_) | Fault::Rate(_) | Fault::Quota(_)))
                     | Event::Finished(super::Sample { retry_after: Some(_), .. }, _)
+                    | Event::Finished(super::Sample { not_sent: true, .. }, Some(Fault::Offline))
+                    | Event::Finished(_, Some(Fault::Limited))
                 )) = message {
                     let _ = emit(event);
                 }
@@ -685,51 +695,39 @@ fn center_session<S: ConnStream>(
     })
 }
 
-struct Receipt {
-    attempt: Uuid,
-    totals: Totals,
-    created: Instant,
-    sent: Option<(Uuid, Instant)>,
-}
-
-#[derive(Default)]
-pub(super) struct Receipts(Mutex<VecDeque<Receipt>>);
+pub(super) struct Receipts(Mutex<Pending>);
 
 impl Receipts {
-    fn save(&self, attempt: Uuid, totals: Totals) {
-        let mut entries = lock(&self.0);
-        if entries.iter().any(|receipt| receipt.attempt == attempt) {
-            return;
-        }
-        if entries.len() == MAX_RECEIPTS {
-            entries.pop_front();
-        }
-        entries.push_back(Receipt {
-            attempt,
-            totals,
-            created: Instant::now(),
-            sent: None,
-        });
+    pub(super) fn open(root: &std::path::Path) -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self(Mutex::new(Pending::open(root, true)?))))
+    }
+
+    pub(super) fn flush(&self) {
+        lock(&self.0).flush();
+    }
+
+    pub(super) fn save(&self, attempt: Uuid, totals: Totals) {
+        // 接收端依据当前注册的稳定节点身份校验尝试归属。
+        lock(&self.0).save(attempt, Uuid::nil(), totals);
     }
 
     fn ack(&self, attempt: Uuid) {
-        lock(&self.0).retain(|receipt| receipt.attempt != attempt);
+        lock(&self.0).ack(attempt);
     }
 
     fn next(&self, generation: Uuid, now: Instant) -> Option<ToCenter<'static>> {
-        let mut entries = lock(&self.0);
-        while entries
-            .front()
-            .is_some_and(|entry| now.saturating_duration_since(entry.created) >= RECEIPT_TTL)
-        {
-            entries.pop_front();
-        }
-        let receipt = entries.iter_mut().find(|receipt| {
+        let mut pending = lock(&self.0);
+        let index = pending.entries.iter().position(|receipt| {
             receipt.sent.is_none_or(|(sent_gen, sent_at)| {
                 sent_gen != generation || now.saturating_duration_since(sent_at) >= RECEIPT_RETRY
             })
         })?;
+        pending.persist(index);
+        // 已发项轮转到队尾，防止排在重试周期之后的用量一直无法发出。
+        let mut receipt = pending.entries.remove(index)?;
         receipt.sent = Some((generation, now));
+        pending.entries.push_back(receipt);
+        let receipt = pending.entries.back()?;
         Some(ToCenter::LateUsage {
             attempt: receipt.attempt,
             totals: receipt.totals,
@@ -1142,7 +1140,9 @@ fn join_with<S: ConnStream>(
         let generation = link.generation;
         let started = Instant::now();
         let connected = Cell::new(false);
-        *lock(status) = NodeStatus::Connecting;
+        if attempt == 1 {
+            *lock(status) = NodeStatus::Connecting;
+        }
         tracing::info!(event = "sharing_node_connection_started", host, port, protocol = "ws", path = "/internal/nodes", attempt, %generation, handshake_timeout_secs = HANDSHAKE.as_secs(), "连接共享中心");
         let result = connect(host, port, HANDSHAKE, &|| !active()).and_then(|socket| {
             if !active() {

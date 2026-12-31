@@ -1067,6 +1067,28 @@ impl Observer {
         self.rev.invalidate_interactive_requests();
     }
 
+    fn observe(&self, ui: &AppWindow) {
+        schedule(
+            &self.poll,
+            ui,
+            &self.rev,
+            TimerMode::Repeated,
+            Duration::from_secs(1),
+            |v, rev| Job::poll(v, rev),
+        );
+    }
+
+    #[cfg(windows)]
+    pub(super) fn resume_after_close(&self, ui: &AppWindow) {
+        let view = ui.global::<Meeting<'_>>();
+        view.set_testing(false);
+        view.set_querying(false);
+        self.rev.invalidate_status();
+        if matches!(ui.get_active_page(), PageKey::Meeting | PageKey::Settings) {
+            self.observe(ui);
+        }
+    }
+
     fn action(
         &self,
         ui: &AppWindow,
@@ -1092,14 +1114,7 @@ impl Observer {
                     submit(job);
                 }
                 if repeat {
-                    schedule(
-                        &self.poll,
-                        ui,
-                        rev,
-                        TimerMode::Repeated,
-                        Duration::from_secs(1),
-                        |v, rev| Job::poll(v, rev),
-                    );
+                    self.observe(ui);
                 }
             }
             Some(Effect::Search(version)) => {

@@ -45,6 +45,12 @@ pub struct DownloadCancellation {
 }
 
 impl DownloadCancellation {
+    /// 与调用方共享停止标志；在途连接仍需调用 cancel 主动关闭。
+    #[must_use]
+    pub fn from_flag(cancelled: Arc<AtomicBool>) -> Self {
+        Self { cancelled, agent: Mutex::new(None) }
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         let agent = self
@@ -104,10 +110,10 @@ impl<'a> Download<'a> {
 
     /// 注册关闭在途连接的取消开关；其生命周期须覆盖响应体读取。
     #[must_use]
-    pub fn with_cancellation(mut self, cancellation: &'a DownloadCancellation) -> Self {
-        self.cancelled = Some(Arc::clone(&cancellation.cancelled));
-        self.cancellation = Some(cancellation);
-        self
+    pub fn with_cancellation(self, cancellation: &'a DownloadCancellation) -> Self {
+        let mut request = self.with_cancel_flag(Arc::clone(&cancellation.cancelled));
+        request.cancellation = Some(cancellation);
+        request
     }
 
     /// 纯 HTTP 转发可能由代理直接返回 407；隧道建立后收到的状态属于目标。

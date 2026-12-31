@@ -367,6 +367,7 @@ pub(super) struct StagedError {
 
 trait Runtime<P: EngineProcess> {
     fn paused(&self) -> bool;
+    fn exit_committed(&self) -> bool;
     fn saved_root(&self) -> Result<PathBuf, String>;
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
     fn spawn(&self, root: &Path) -> Result<Engine<P>, String>;
@@ -383,6 +384,10 @@ struct WindowsRuntime;
 impl Runtime<std::process::Child> for WindowsRuntime {
     fn paused(&self) -> bool {
         HOST.get().is_some() && jchtools_foundation::app_exit::paused()
+    }
+
+    fn exit_committed(&self) -> bool {
+        HOST.get().is_some() && jchtools_foundation::app_exit::stopping()
     }
 
     fn saved_root(&self) -> Result<PathBuf, String> {
@@ -684,7 +689,13 @@ fn dispatch<P: EngineProcess>(
         error: "共享引擎状态异常".into(),
     })?;
     stage = "stopping_gate";
-    if (stopping.load(Ordering::Acquire) || runtime.paused()) && request["command"] != "cancel" {
+    // 预检只拦独立入口和配置切换；已受理的截图、批次和收发仍会提交后续请求。
+    let new_work = cli || request["command"] == "broker-activate-bundled";
+    if request["command"] != "cancel"
+        && (stopping.load(Ordering::Acquire)
+            || runtime.exit_committed()
+            || (new_work && runtime.paused()))
+    {
         return Err(StagedError {
             stage,
             error: "后台正在退出，不接受新请求".into(),

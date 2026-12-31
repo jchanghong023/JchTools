@@ -195,6 +195,12 @@ fn cs12_cs13_settlement_failure_keeps_both_views_and_deduplication_unchanged() {
     assert!(reopened.ranges[2].employees.is_empty());
     assert_eq!(reopened.ranges[2].nodes[0].tokens, Totals::default());
 
+    ledger.retry_local(JAN);
+    let replayed = ledger.snapshot(JAN).unwrap();
+    reconcile(&replayed);
+    assert!(!replayed.incomplete);
+    assert_eq!(replayed.ranges[2].employees[0].tokens, tokens);
+    assert_eq!(replayed.ranges[2].nodes[0].tokens, tokens);
     ledger.settle(attempt, A, tokens).unwrap();
     ledger.settle(attempt, A, tokens).unwrap();
     drop(ledger);

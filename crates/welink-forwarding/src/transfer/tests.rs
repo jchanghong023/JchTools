@@ -1025,6 +1025,97 @@ fn invoke_with_fake_child_classifies_strict_clipboard_receipts() {
 }
 
 #[test]
+fn clipboard_overwrite_confirms_only_the_upload_after_a_complete_listing() {
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(CLIPBOARD_ZIP);
+    write(&zip, b"synthetic clipboard bytes");
+    let own = "2026-12-29 16:12:13 7904 1 ";
+    let (child, _stopped) = FakeChild::exiting(0);
+    let result = transfer.invoke_with(
+        &zip,
+        UploadKind::Clipboard,
+        (Duration::from_secs(1), Duration::from_secs(2)),
+        |_| {
+            append(
+                &transfer.log,
+                format!(
+                    "{own}命令: MLSD\r\n\
+                     {own}响应: 150 File status okay; about to open data connection.\r\n\
+                     {own}响应: 226 Closing data connection.\r\n\
+                     {own}命令: PASV\r\n\
+                     {own}响应: 227 Entering Passive Mode (10,116,156,104,31,157)\r\n\
+                     {own}命令: STOR {CLIPBOARD_ZIP}\r\n\
+                     {own}响应: 150 Opening data connection.\r\n{own}响应: {DONE}"
+                ),
+            );
+            Ok(child)
+        },
+    );
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn clipboard_never_joins_data_replies_across_processes_or_connections() {
+    let own = "2026-12-29 16:12:13 7904 1 ";
+    for other in ["2026-12-29 16:12:13 7904 2 ", "2026-12-29 16:12:13 7905 1 ", ""] {
+        for (opening, completion) in [(own, other), (other, own), (other, other)] {
+            let temp = tempdir().unwrap();
+            let transfer = fake_transfer(temp.path());
+            let zip = temp.path().join(CLIPBOARD_ZIP);
+            write(&zip, b"synthetic clipboard bytes");
+            let (child, _stopped) = FakeChild::exiting(0);
+            let result = transfer.invoke_with(
+                &zip,
+                UploadKind::Clipboard,
+                (Duration::from_secs(1), Duration::from_secs(2)),
+                |_| {
+                    append(
+                        &transfer.log,
+                        format!(
+                            "{own}命令: STOR {CLIPBOARD_ZIP}\r\n\
+                             {opening}响应: 150 Opening data connection.\r\n\
+                             {completion}响应: {DONE}"
+                        ),
+                    );
+                    Ok(child)
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(UploadFailure(Cause::Upload, ClipboardFailure::Unconfirmed(_)))
+            ));
+        }
+    }
+}
+
+#[test]
+fn clipboard_listing_cannot_supply_the_upload_data_connection() {
+    let own = "2026-12-29 16:12:13 7904 1 ";
+    let other = "2026-12-29 16:12:13 7904 2 ";
+    let opening = format!("{own}响应: 150 Opening data connection.\r\n");
+    for (end, upload_opening) in [
+        (String::new(), ""),
+        (format!("{other}响应: {DONE}"), ""),
+        (format!("{own}响应: {DONE}"), ""),
+        (String::new(), opening.as_str()),
+        (format!("{other}响应: {DONE}"), opening.as_str()),
+    ] {
+        let temp = tempdir().unwrap();
+        let log = temp.path().join("log.txt");
+        let mut receipt = UploadConfirmation::at_boundary(&log, CLIPBOARD_ZIP, true).unwrap();
+        append(
+            &log,
+            format!(
+                "{own}命令: MLSD\r\n{own}响应: 150 Listing.\r\n{end}\
+                 {own}命令: STOR {CLIPBOARD_ZIP}\r\n{upload_opening}{own}响应: {DONE}"
+            ),
+        );
+        assert!(not_confirmed(&mut receipt, &log));
+    }
+}
+
+#[test]
 fn clipboard_protocol_records_start_at_the_first_protocol_field() {
     assert_eq!(
         clipboard_protocol_record(b"  <MASK> STOR x.zip\r\n"),
@@ -1111,6 +1202,11 @@ fn log_boundary_rejects_visible_open_transactions_only() {
     assert!(check(b"451 Local error.\r\n"));
     assert!(check(b"unrelated log line\r\n"));
     assert!(!check(b"STOR x.zip\r\n"));
+    assert!(!check(
+        "2026-12-29 16:12:13 7904 1 命令: STOR x.zip\r\n\
+         2026-12-29 16:12:13 7904 2 响应: 226 Transfer complete.\r\n"
+            .as_bytes()
+    ));
     assert!(!check(b"150 Opening data connection.\r\n"));
     assert!(!check(
         b"125 Data connection already open; transfer starting.\r\n"

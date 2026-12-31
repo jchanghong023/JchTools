@@ -42,6 +42,9 @@ fn classify_missing_code_does_not_imply_success() {
         (400, json!({"code":0})),
         (200, json!({"code":0,"errors":[1]})),
         (200, json!({"code":0,"errorCode":"E1"})),
+        (200, json!({"code":0,"message":"预约失败"})),
+        (201, json!({"code":"0","success":true,"errorMessage":"预约冲突"})),
+        (200, json!({"code":0,"msg":"未受理"})),
         (200, json!({"code":0,"status":"done"})),
         (200, json!({"code":0,"ok":false})),
         (200, json!({"code":0,"data":{"success":false,"error":"未受理"}})),
@@ -1269,6 +1272,30 @@ fn booked_span_matching_rules() {
         &calls,
     );
     assert_eq!(client.booked(&t, &|| false), Err(Error::Protocol));
+}
+
+#[test]
+fn span_with_unrecognized_state_cannot_confirm_or_rule_out_booking() {
+    let t = Task {
+        account: "sample".into(),
+        room_id: "17".into(),
+        start: 1_000_000,
+        duration: 60,
+        ..Task::default()
+    };
+    for extra in [
+        json!({"state":"unknown"}),
+        json!({"state":false}),
+        json!({"state":null}),
+        json!({"state":"unknown","approveState":"approved"}),
+        json!({"cancelled":"true"}),
+    ] {
+        let span = complete_span(&t, extra);
+        let calls = Calls::default();
+        let page = response(200, json!({"spans":[span],"totalSize":1}));
+        let mut client = session(vec![page], &calls);
+        assert_eq!(client.booked(&t, &|| false), Err(Error::Protocol), "{span}");
+    }
 }
 
 #[test]

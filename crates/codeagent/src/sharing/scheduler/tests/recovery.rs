@@ -30,10 +30,14 @@ fn assert_probe(job: &Job, model: &str) {
     );
 }
 
+pub(super) fn probe_answer() -> Event {
+    Event::Chunk(json!({"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}))
+}
+
 fn probe_ok(job: &Job, model: &str, emit: &mut Emit<'_>, total: u64) {
     assert_probe(job, model);
     start(emit);
-    assert!(emit(chunk("OK")));
+    assert!(emit(probe_answer()));
     assert!(emit(Event::Usage(tokens(total))));
     finish(emit, None);
 }
@@ -76,6 +80,37 @@ fn advance_both(f: &Fixture, a: Uuid, b: Uuid, seconds: u64) {
         assert!(f.pool.heartbeat(a, advert(A, 2)));
         assert!(f.pool.heartbeat(b, advert(B, 2)));
         left -= step;
+    }
+}
+
+#[test]
+fn internal_probe_rejection_or_truncation_keeps_customer_requests_unavailable() {
+    for fault in [
+        Some(Fault::Invalid),
+        Some(Fault::TooLarge(crate::sharing::InputLimit::Unknown)),
+        None,
+    ] {
+        let f = Fixture::new();
+        let generation = f.register(
+            advert(A, 1),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                start(emit);
+                if is_probe(&job) {
+                    if fault.is_none() {
+                        assert!(emit(Event::Chunk(json!({"choices":[{"index":0,"delta":{"content":"O"},"finish_reason":"length"}]}))));
+                    }
+                    finish(emit, fault);
+                } else {
+                    finish(emit, Some(Fault::Broken));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
+        advance_with(&f, generation, &advert(A, 1), 5);
+        assert_eq!(recover(&f.pool, &stop_flag()), 1);
+        assert_eq!(f.pool.cooldown(A), 10);
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
     }
 }
 
@@ -217,7 +252,7 @@ fn probe_failures_back_off_cap_and_reset() {
                     assert!(emit(Event::Usage(tokens(2))));
                     finish(emit, Some(Fault::Broken));
                 } else {
-                    assert!(emit(chunk("OK")));
+                    assert!(emit(probe_answer()));
                     assert!(emit(Event::Usage(tokens(2))));
                     finish(emit, None);
                 }
@@ -300,7 +335,7 @@ fn empty_or_interrupted_probe_never_restores() {
                 }
                 _ => {
                     start(emit);
-                    assert!(emit(chunk("OK")));
+                    assert!(emit(probe_answer()));
                     finish(emit, None);
                 }
             }
@@ -351,7 +386,7 @@ fn consecutive_probe_timeouts_extend_budget_until_other_failure_or_success() {
                 3 => finish(emit, Some(Fault::Broken)),
                 6 => {
                     clock.seconds.fetch_add(11, Ordering::Relaxed);
-                    assert!(emit(chunk("OK")));
+                    assert!(emit(probe_answer()));
                     finish(emit, None);
                 }
                 _ => finish(emit, Some(Fault::Timeout)),
@@ -595,7 +630,7 @@ fn recovery_probes_run_parallel_one_per_node() {
                     start(emit);
                     entered_tx.send(id).unwrap();
                     recv(&release_rx.lock().unwrap());
-                    assert!(emit(chunk("OK")));
+                    assert!(emit(probe_answer()));
                     assert!(emit(Event::Usage(tokens(5))));
                     finish(emit, None);
                 } else {
@@ -715,7 +750,7 @@ fn late_probe_result_is_discarded_after_regrant_and_reconnect() {
                 start(emit);
                 entered_tx.send(()).unwrap();
                 recv(&release_rx.lock().unwrap());
-                assert!(emit(chunk("OK")));
+                assert!(emit(probe_answer()));
                 finish(emit, None);
                 return Ok(());
             }
@@ -1042,7 +1077,7 @@ fn successful_probe_at_daily_limit_does_not_restart_outage_acceleration() {
                 _ => {
                     assert_probe(&job, MODEL);
                     start(emit);
-                    assert!(emit(chunk("OK")));
+                    assert!(emit(probe_answer()));
                     assert!(emit(Event::Usage(tokens(5))));
                     let mut advert = advert(B, 1);
                     advert.limited = true;
@@ -1148,7 +1183,7 @@ fn global_outage_accelerates_once_and_resets_after_available() {
                     assert_probe(&job, MODEL);
                     start(emit);
                     if ok.load(Ordering::Relaxed) {
-                        assert!(emit(chunk("OK")));
+                        assert!(emit(probe_answer()));
                         assert!(emit(Event::Usage(tokens(2))));
                         finish(emit, None);
                     } else {
@@ -1173,7 +1208,7 @@ fn global_outage_accelerates_once_and_resets_after_available() {
                     assert_probe(&job, MODEL);
                     start(emit);
                     if ok.load(Ordering::Relaxed) {
-                        assert!(emit(chunk("OK")));
+                        assert!(emit(probe_answer()));
                         assert!(emit(Event::Usage(tokens(2))));
                         finish(emit, None);
                     } else {

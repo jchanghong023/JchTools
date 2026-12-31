@@ -2,6 +2,7 @@
 use super::fail_list::notify_extract_task;
 use super::rules::validate_tool_config;
 use super::ui_pump::PumpView;
+use super::ComponentHandle;
 use super::{
     control, count_selected_pending, extract_engine, invalid_number_error, mpsc, organizer_engine,
     reset_fail_list, AppWindow, Arc, Config, Context, Control, Event, EventSender, FailChannelMsg,
@@ -163,7 +164,7 @@ fn organizer_preflight(
 
 fn reset_organizer_progress(state: &mut State, apply: bool) {
     state.plan_recompute_inflight = 0;
-    state.plan_recompute_failed = false;
+    // 重算失败属于旧任务库；只有新分析结果接管时才可解除。
     state.plan_page_pending = true;
     state.readiness_status_pending.set(false);
     state.page = 0;
@@ -394,6 +395,7 @@ fn prepare_extract_start(
         }
     };
     let directory = PathBuf::from(ui.get_directory().as_str());
+    super::wiring::revoke_plan_for_write(ui, &mut state.borrow_mut(), &directory);
     let control = begin_task_run(ui, state, RuntimeMode::Extract);
     reset_extract_progress(&mut state.borrow_mut());
     ui.set_ready(false);
@@ -460,35 +462,111 @@ pub(super) fn directory_dialog_start(entered: &str) -> Option<PathBuf> {
     entered.is_dir().then_some(entered)
 }
 
+pub(super) struct DirectoryChoice {
+    current: Box<dyn Fn(&AppWindow) -> bool>,
+    apply: Box<dyn FnOnce(&AppWindow, PathBuf)>,
+}
+
+impl DirectoryChoice {
+    pub(super) fn new(
+        current: impl Fn(&AppWindow) -> bool + 'static,
+        apply: impl FnOnce(&AppWindow, PathBuf) + 'static,
+    ) -> Self {
+        Self { current: Box::new(current), apply: Box::new(apply) }
+    }
+
+    pub(super) fn commit(self, ui: &AppWindow, path: PathBuf) {
+        if (self.current)(ui) {
+            (self.apply)(ui, path);
+        }
+    }
+}
+
+thread_local! {
+    // 同一界面只接受最后一次浏览请求，避免慢盘恢复后连续弹窗。
+    static DIRECTORY_REQUEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) async fn probe_directory(
+    entered: String,
+    probe: impl FnOnce(&str) -> Option<PathBuf> + Send + 'static,
+    ready: impl FnOnce(Option<PathBuf>),
+) -> Result<(), String> {
+    if entered.is_empty() {
+        ready(None);
+        return Ok(());
+    }
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("directory-probe".into())
+        .spawn(move || {
+            let _ = sender.send(probe(&entered));
+        })
+        .map_err(|error| format!("无法启动目录检查：{error}"))?;
+    ready(receiver.await.map_err(|_| "目录检查意外退出".to_owned())?);
+    Ok(())
+}
+
 pub(super) fn pick_directory(
     ui: &AppWindow,
-    title: &str,
+    title: &'static str,
     entered: &str,
-    apply: impl FnOnce(&AppWindow, PathBuf),
+    choice: DirectoryChoice,
 ) {
-    pick_directory_with(
-        title,
-        entered,
-        |title, start| {
-            let mut dialog = rfd::FileDialog::new().set_title(title);
-            if let Some(start) = start {
-                dialog = dialog.set_directory(start);
+    let request = DIRECTORY_REQUEST.get().wrapping_add(1);
+    DIRECTORY_REQUEST.set(request);
+    let page = ui.get_active_page();
+    let busy = ui.get_busy();
+    let weak = ui.as_weak();
+    let entered = entered.to_owned();
+    let current = move |ui: &AppWindow| {
+        DIRECTORY_REQUEST.get() == request
+            && ui.get_active_page() == page
+            && (busy || !ui.get_busy())
+            && !super::exit_paused()
+            && !super::exit_stopping()
+    };
+    if let Err(error) = slint::spawn_local(async move {
+        let result = probe_directory(entered, directory_dialog_start, |start| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !current(&ui) || !(choice.current)(&ui) {
+                return;
             }
-            dialog.pick_folder()
-        },
-        |path| apply(ui, path),
-    );
+            pick_directory_with(title, start, open_directory, |path| {
+                if current(&ui) {
+                    choice.commit(&ui, path);
+                }
+            });
+        }).await;
+        if let Err(error) = result {
+            tracing::error!(component = "gui", event = "directory_probe_failed", title, %error, "无法检查目录选择起点");
+            if let Some(ui) = weak.upgrade().filter(current) {
+                show_error(&ui, error);
+            }
+        }
+    }) {
+        tracing::error!(component = "gui", event = "directory_picker_schedule_failed", title, %error, "无法调度目录选择器");
+        show_error(ui, format!("无法打开目录选择器：{error}"));
+    }
+}
+
+fn open_directory(title: &str, start: Option<PathBuf>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    dialog.pick_folder()
 }
 
 fn pick_directory_with(
     title: &str,
-    entered: &str,
+    start: Option<PathBuf>,
     pick: impl FnOnce(&str, Option<PathBuf>) -> Option<PathBuf>,
     apply: impl FnOnce(PathBuf),
 ) {
     let request_id = jchtools_foundation::logging::new_operation_id();
-    tracing::info!(component = "gui", event = "directory_picker_started", operation_id = %request_id, request_id = %request_id, attempt = 1, title, entered, "打开目录选择器");
-    if let Some(path) = pick(title, directory_dialog_start(entered)) {
+    tracing::info!(component = "gui", event = "directory_picker_started", operation_id = %request_id, request_id = %request_id, attempt = 1, title, ?start, "打开目录选择器");
+    if let Some(path) = pick(title, start) {
         tracing::info!(component = "gui", event = "directory_picker_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, path = %path.display(), "已选择目录");
         apply(path);
     } else {
@@ -651,6 +729,36 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_reanalysis_cannot_reauthorize_a_failed_recompute() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let ui = model();
+        ui.set_directory("data".into());
+        state.borrow_mut().task = Some("old".into());
+        state.borrow_mut().plan_recompute_failed = true;
+        let (_, control) = prepare_organizer_start(&ui, &state, false, false).unwrap();
+        control.cancel();
+        // 取消后即便旧页和就绪快照再次到达，也不能放行旧库。
+        state.borrow_mut().plan_page_pending = false;
+        assert!(organizer_preflight(&state.borrow(), true, true, "data").is_err());
+    }
+
+    #[test]
+    fn extract_start_revokes_overlapping_plan_even_before_cancel() {
+        for (directory, overlaps) in [("data", true), ("data/A/in", true), ("data/AB", false)] {
+            let state = Rc::new(RefCell::new(initial_state()));
+            state.borrow_mut().task = Some("old".into());
+            let ui = model();
+            ui.set_directory(directory.into());
+            ui.set_organizer_directory_draft("data/A".into());
+            ui.set_plan_editable(true);
+            let job = prepare_extract_start(&ui, &state, false).unwrap();
+            job.control.cancel();
+            assert_eq!(ui.get_plan_editable(), !overlaps);
+            assert_eq!(organizer_preflight(&state.borrow(), true, true, "data/A").is_err(), overlaps);
+        }
+    }
+
+    #[test]
     fn starting_new_work_discards_previous_cancellation_and_page_state() {
         let mut state = initial_state();
         let previous = reset_task_run(&mut state, RuntimeMode::Organizer);
@@ -665,7 +773,7 @@ mod tests {
         reset_organizer_progress(&mut state, true);
         assert!(!current.is_cancelled() && state.close_after && state.logs.is_empty());
         assert!(state.plan_page_pending && !state.readiness_status_pending.get());
-        assert!(!state.plan_recompute_failed);
+        assert!(state.plan_recompute_failed);
         assert_eq!((state.page, state.page_starts.as_slice()), (0, &[0][..]));
 
         state.planned = 253;
@@ -1001,7 +1109,7 @@ mod tests {
         let entered = selection.to_str().unwrap().to_owned();
         pick_directory_with(
             "选择目录",
-            &entered,
+            directory_dialog_start(&entered),
             |_, start| {
                 assert_eq!(start.as_deref(), Some(first.path()));
                 None
@@ -1011,7 +1119,7 @@ mod tests {
         assert_eq!(selection, first.path());
         pick_directory_with(
             "选择目录",
-            &entered,
+            directory_dialog_start(&entered),
             |_, _| Some(second.path().to_path_buf()),
             |path| selection = path,
         );

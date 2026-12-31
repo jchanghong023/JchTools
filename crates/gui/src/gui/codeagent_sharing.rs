@@ -220,6 +220,7 @@ struct SharingOps {
     is_center: fn() -> bool,
     save_catalog: fn(&Config) -> GuiResult<()>,
     save_preferences: fn(&Config) -> GuiResult<()>,
+     save_limits: fn(&Config) -> GuiResult<()>,
     save_selection: fn(&Config) -> GuiResult<()>,
     nodes: fn(&Config, &dyn Fn() -> bool) -> GuiResult<NodeReport>,
     usage: fn(&Config) -> GuiResult<Snapshot>,
@@ -235,7 +236,8 @@ const SHARING_OPS: SharingOps = SharingOps {
     monitor: sharing::monitor,
     is_center: sharing::is_center,
     save_catalog: sharing::save_catalog,
-    save_preferences: sharing::save_preferences,
+     save_preferences: |config| sharing::save_preferences(config, super::background::start_resident),
+     save_limits: Config::save_limits,
     save_selection: sharing::save_selected_model,
     nodes: sharing::node_report,
     usage: sharing::usage,
@@ -291,7 +293,7 @@ fn execute(command: Command, ops: &SharingOps) -> Reply {
         Command::Save(config, kind) => {
             let saved = match kind {
                 SaveKind::Models => (ops.save_catalog)(&config),
-                SaveKind::Limits => (ops.save_preferences)(&config),
+                 SaveKind::Limits => (ops.save_limits)(&config),
                 SaveKind::Selection => (ops.save_selection)(&config),
             };
             match saved {
@@ -426,9 +428,10 @@ impl SharingUi {
         if !view.get_ready() || view.get_busy() {
             return;
         }
-        self.monitor_revision += 1;
-        view.set_busy(true);
-        set_status(view, note, false);
+         self.monitor_revision += 1;
+         view.set_busy(true);
+         view.set_toast("".into());
+         set_status(view, note, false);
         self.send(command);
     }
 
@@ -1290,6 +1293,7 @@ mod tests {
         is_center: || panic!("测试没有提供节点角色"),
         save_catalog: |_| panic!("测试没有提供目录保存结果"),
         save_preferences: |_| panic!("测试没有提供设置保存结果"),
+         save_limits: |_| panic!("测试没有提供限制保存结果"),
         save_selection: |_| panic!("测试没有提供选择保存结果"),
         nodes: |_, _| panic!("测试没有提供节点列表"),
         usage: |_| panic!("测试没有提供用量数据"),
@@ -1549,6 +1553,13 @@ mod tests {
                     Ok(())
                 }
             },
+            save_limits: |candidate| {
+                if candidate.sharing {
+                    Err("设置不可写".into())
+                } else {
+                    Ok(())
+                }
+            },
             save_catalog: |_| Err("目录不允许写入".into()),
             ..ISOLATED_OPS
         };
@@ -1589,8 +1600,9 @@ mod tests {
     #[test]
     fn committed_settings_block_writes_until_a_full_reload_succeeds() {
         let ops = SharingOps {
-            save_preferences: |_| Ok(()),
-            load: || Err("文件暂时不可读".into()),
+             save_preferences: |_| Ok(()),
+             save_limits: |_| Ok(()),
+             load: || Err("文件暂时不可读".into()),
             ..ISOLATED_OPS
         };
         for command in [
@@ -2260,6 +2272,19 @@ mod tests {
         state.sync_tab(&view);
         assert!(cancelled.load(Ordering::Acquire));
     }
+
+     #[test]
+     fn failed_activation_keeps_sharing_off_without_stale_success_feedback() {
+         let (mut state, view) = isolated();
+         state.active = true;
+         state.saved(&view, Ok(Config { sharing: false, ..config() }), None, true);
+         state.toggle(&view);
+         state.apply(&view, Reply::Shared(Err("共享后台尚未就绪".into())));
+         assert!(!view.get_busy());
+         assert!(!*view.sharing.borrow());
+         assert_eq!(view.status.borrow().as_str(), "共享后台尚未就绪");
+         assert!(view.toast.borrow().is_empty());
+     }
 
     #[test]
     fn save_feedback_keeps_last_settings_when_saving_fails() {

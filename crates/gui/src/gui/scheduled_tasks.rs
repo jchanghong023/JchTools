@@ -2,6 +2,7 @@
 #[cfg(windows)]
 mod exceed;
 use super::{mpsc, AppWindow, Cell, ComponentHandle, Duration, Rc, VecModel};
+use super::task_flow::DirectoryChoice;
 use jchtools_scheduled_tasks::{
     self as scheduled, IntervalUnit, RunLog, RunRecord, Snapshot, Task,
 };
@@ -803,17 +804,13 @@ enum Input {
 }
 
 trait Dialogs {
-    fn directory(&self, ui: &AppWindow, entered: &str) -> Option<PathBuf>;
+    fn directory(&self, ui: &AppWindow, entered: &str, choice: DirectoryChoice);
     fn export_path(&self, entered: &str) -> Option<PathBuf>;
 }
 
 impl Dialogs for Desktop {
-    fn directory(&self, ui: &AppWindow, entered: &str) -> Option<PathBuf> {
-        let mut selected = None;
-        super::task_flow::pick_directory(ui, "选择任务工作目录", entered, |_, path| {
-            selected = Some(path)
-        });
-        selected
+    fn directory(&self, ui: &AppWindow, entered: &str, choice: DirectoryChoice) {
+        super::pick_directory(ui, "选择任务工作目录", entered, choice);
     }
 
     fn export_path(&self, entered: &str) -> Option<PathBuf> {
@@ -829,6 +826,7 @@ impl Dialogs for Desktop {
 struct Page {
     data: Arc<Mutex<PageData>>,
     editor: Cell<(i64, bool)>,
+    draft_revision: Rc<Cell<u64>>,
 }
 
 impl Page {
@@ -841,15 +839,22 @@ impl Page {
         revision: &AtomicU64,
     ) -> Option<Command> {
         let data = self.data.as_ref();
+        if matches!(&input, Input::New | Input::Edit(_) | Input::Save) {
+            self.draft_revision.set(self.draft_revision.get().wrapping_add(1));
+        }
         match input {
             Input::New => new_draft(ui, data, &self.editor),
             Input::Edit(id) => edit_draft(ui, data, &self.editor, id.as_str()),
             Input::Save => return prepare_save(ui, data, &self.editor),
             Input::Browse => {
                 let entered = ui.get_scheduled_directory();
-                if let Some(path) = dialogs.directory(ui, entered.as_str()) {
-                    ui.set_scheduled_directory(path.to_string_lossy().as_ref().into());
-                }
+                let revision = self.draft_revision.clone();
+                let draft = revision.get();
+                dialogs.directory(ui, entered.clone().as_str(), DirectoryChoice::new(
+                    move |ui| revision.get() == draft && ui.get_scheduled_editor_open()
+                        && ui.get_scheduled_directory() == entered,
+                    |ui, path| ui.set_scheduled_directory(path.to_string_lossy().as_ref().into()),
+                ));
             }
             Input::Delete(id) => {
                 return task_command(ui, data, id.as_str(), |id| lock(data).delete(id))
@@ -1381,8 +1386,10 @@ mod tests {
     }
 
     impl Dialogs for PickPaths {
-        fn directory(&self, _: &AppWindow, _: &str) -> Option<PathBuf> {
-            self.directory.borrow_mut().take()
+        fn directory(&self, ui: &AppWindow, _: &str, choice: DirectoryChoice) {
+            if let Some(path) = self.directory.borrow_mut().take() {
+                choice.commit(ui, path);
+            }
         }
 
         fn export_path(&self, entered: &str) -> Option<PathBuf> {
@@ -1414,8 +1421,8 @@ mod tests {
     }
 
     impl Dialogs for Rc<ControlledRuntime> {
-        fn directory(&self, ui: &AppWindow, entered: &str) -> Option<PathBuf> {
-            self.paths.directory(ui, entered)
+        fn directory(&self, ui: &AppWindow, entered: &str, choice: DirectoryChoice) {
+            self.paths.directory(ui, entered, choice)
         }
 
         fn export_path(&self, entered: &str) -> Option<PathBuf> {

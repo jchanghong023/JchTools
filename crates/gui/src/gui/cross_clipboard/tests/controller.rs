@@ -557,6 +557,33 @@ fn unavailable_configuration_does_not_publish_unsaved_repository() {
 
 #[cfg(windows)]
 #[test]
+fn first_save_keeps_window_busy_until_receiver_acknowledges_even_during_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, c) = controller(Ok(dir.path().to_path_buf()));
+    c.runtime.io.lock().unwrap().attach.extend([
+        Err("接收器未回执".into()),
+        Ok(String::new()),
+    ]);
+    ui.clip().invoke_save_repository("git@host:repo".into());
+    assert!(c.runtime.run());
+    assert!(c.active(), "配置落盘不等于后台已应用");
+    c.stop_for_exit();
+    assert!(c.active());
+    assert!(c.runtime.run());
+    assert!(!c.active());
+    assert!(ui.clip().get_error().contains("接收器未回执"));
+    assert_eq!(ui.clip().get_repository(), "git@host:repo");
+    assert!(ui.clip().get_can_configure());
+    ui.clip().invoke_save_repository("git@host:repo".into());
+    assert!(c.runtime.run());
+    assert!(c.active());
+    assert!(c.runtime.run());
+    assert!(!c.active());
+    assert!(ui.clip().get_error().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
 fn receiver_does_not_observe_hidden_pages_and_never_applies_an_old_generation() {
     let dir = tempfile::tempdir().unwrap();
     let (ui, c) = controller(Ok(dir.path().to_path_buf()));

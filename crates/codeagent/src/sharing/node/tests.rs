@@ -177,6 +177,84 @@ fn run(
 }
 
 #[test]
+fn cs06_maintenance_refresh_pauses_new_work_without_revoking_inflight_proof() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let fake = Fake::new();
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+        Intake::default(),
+    ));
+    node.catalog(catalog(&[&config.model, "pending"]));
+    node.manual_with(&config.model, &fake).unwrap();
+    let generation = Uuid::new_v4();
+    let mut request = job(&config, TODAY, false);
+    request.proof = node.report_with(generation, &fake).proofs[&config.model];
+    let (held, _) = node.acquire(generation, TODAY, &request, &config.model, &fake).unwrap();
+    let round = node.intake.refresh();
+    let report = node.report_with(generation, &fake);
+    assert!(report.advert.refreshing && !report.advert.ready && node.refreshing());
+    assert_eq!(run(&node, generation, &request, &fake, &|| false), Err(Fault::Busy));
+    assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+    assert_eq!(node.active(), 1);
+    node.intake.finish_refresh(&round, true, Instant::now());
+    assert!(!node.refreshing());
+    assert_eq!(node.report_with(generation, &fake).proofs[&config.model], request.proof);
+    assert_eq!(run(&node, generation, &request, &fake, &|| false), Ok(None));
+    drop(held);
+    assert!(node.prepare_probe(Instant::now(), &fake).is_some());
+}
+
+#[test]
+fn cs17_midnight_during_center_ack_rechecks_before_single_post() {
+    for exhausted in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+        let config = config(Some(10));
+        let node = Arc::new(Node::new(
+            Uuid::new_v4(), Arc::clone(&ledger), config.clone(), Intake::default(),
+        ));
+        let mut fake = Fake::new();
+        fake.now += TimeDelta::hours(12) - TimeDelta::seconds(1);
+        verify(&node, &config, &fake);
+        let usage = Totals { input: 6, output: 4, total: 10 };
+        if exhausted {
+            ledger.local(Uuid::new_v4(), TOMORROW, Some(usage)).unwrap();
+        }
+        let posts = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::clone(&posts);
+        let elapsed = Arc::clone(&fake.elapsed);
+        fake.call = Arc::new(move |_, emit, _| {
+            if !emit(Event::Started) {
+                return (Sample::default(), Some(Fault::Cancelled));
+            }
+            sent.fetch_add(1, Ordering::Relaxed);
+            *lock(&elapsed) += TimeDelta::days(1);
+            assert!(emit(Event::Usage(usage)));
+            (Sample::default(), None)
+        });
+        let generation = Uuid::new_v4();
+        let mut request = job(&config, TODAY, false);
+        request.proof = node.report_with(generation, &fake).proofs[&config.model];
+        let mut days = Vec::new();
+        let result = node.execute(generation, &request, &mut |event| {
+            if let Event::StartedOn(day) = event {
+                days.push(day);
+                *lock(&fake.elapsed) += TimeDelta::seconds(2);
+            }
+            true
+        }, &|| false, &fake);
+        assert_eq!(posts.load(Ordering::Relaxed), usize::from(!exhausted));
+        assert_eq!(result, if exhausted { Err(Fault::Limited) } else { Ok(()) });
+        assert_eq!(days, if exhausted { vec![TODAY] } else { vec![TODAY, TOMORROW] });
+        assert_eq!(ledger.today(TODAY).unwrap(), (0, false));
+        assert_eq!(ledger.today(TOMORROW).unwrap(), (10, false));
+    }
+}
+
+#[test]
 fn cs04_cs10_startup_with_credentials_only_validates_when_sharing_is_enabled() {
     let root = tempfile::tempdir().unwrap();
     let disabled = Config::default();
@@ -1688,6 +1766,43 @@ fn cs17_only_outstanding_failed_writes_pause_quota_admission() {
     );
     assert!(ready());
     assert_eq!(ledger.today(TODAY).unwrap(), (16, true));
+}
+
+#[test]
+fn cs17_local_ledger_failure_during_ack_explicitly_withdraws_before_post() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+    let config = config(Some(100));
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(), Arc::clone(&ledger), config.clone(), Intake::default(),
+    ));
+    let mut fake = Fake::new();
+    verify(&node, &config, &fake);
+    let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_local BEFORE INSERT ON local_attempts
+         BEGIN SELECT RAISE(FAIL, '拒绝写入'); END;",
+    ).unwrap();
+    fake.call = Arc::new(|_, emit, _| {
+        assert!(!emit(Event::Started), "本机账务已不可用，不得发出 POST");
+        (Sample::default(), Some(Fault::Cancelled))
+    });
+    let generation = Uuid::new_v4();
+    let mut request = job(&config, TODAY, false);
+    request.proof = node.report_with(generation, &fake).proofs[&config.model];
+    let mut withdrawn = false;
+    let result = node.execute(generation, &request, &mut |event| {
+        match event {
+            Event::StartedOn(_) => node.settle(Uuid::new_v4(), TODAY, None),
+            Event::Finished(sample, Some(Fault::Offline)) => {
+                withdrawn = serde_json::to_value(sample).unwrap()["not_sent"] == true;
+            }
+            _ => panic!("拒发只应回报发送前离线"),
+        }
+        true
+    }, &|| false, &fake);
+    assert!(withdrawn, "应明确通知中心撤销登记");
+    assert_eq!(result, Ok(()));
 }
 
 #[test]

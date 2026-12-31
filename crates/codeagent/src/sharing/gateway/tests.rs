@@ -459,6 +459,38 @@ fn explicit_upstream_model_missing_code_is_not_a_retryable_stream_fault() {
     }
 }
 
+#[test]
+fn structured_stream_rejections_keep_request_and_rate_classification() {
+    for (error, expected) in [
+        (json!({"type":"invalid_request_error"}), Fault::Invalid),
+        (json!({"code":"invalid_request"}), Fault::Invalid),
+        (json!({"code":"global_rate_limit"}), Fault::Rate(Some(17))),
+        (json!({"code":"rate_limit_exceeded"}), Fault::Rate(Some(17))),
+        (json!({"code":"permission_denied"}), Fault::Forbidden),
+        (json!({"message":"global_rate_limit"}), Fault::Broken),
+    ] {
+        let reply = json_response(
+            200,
+            "Content-Type: text/event-stream\r\nRetry-After: 17\r\n",
+            &format!("data: {}\n\n", json!({"error":error})),
+        );
+        let ((_, fault, events), _) = run_script(&input(), reply);
+        assert_eq!(fault, Some(expected));
+        assert!(matches!(events.as_slice(), [Event::Started]));
+    }
+}
+
+#[test]
+fn short_probe_rejects_partial_text_but_regular_chat_preserves_finish() {
+    for reason in ["length", "content_filter"] {
+        let reply = COMPLETE.replace("stop", reason);
+        let ((_, fault, _), _) = run_script(&input(), sse(&reply));
+        assert_eq!(fault, None);
+        let (status, _) = run_probe(sse(&reply), false, "flash", deadline(), &mut |_| true);
+        assert_eq!(status, Err(Fault::Broken));
+    }
+}
+
 fn run_probe(
     response: Vec<u8>,
     stall: bool,

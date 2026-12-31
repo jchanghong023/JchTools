@@ -1,6 +1,5 @@
 //! MD 整理与 Git 工具的运行流程与回调接线（自 gui.rs 拆分）。
-use super::convert::pick_tool_directory;
-use super::task_flow::reset_task_run;
+use super::task_flow::{pick_directory, reset_task_run, DirectoryChoice};
 use jchtools_file_core::control::TaskCancelled;
 use super::{
     git_tools, md_tools, normalize_output_name, parse_size_bytes, AppWindow, Arc, ComponentHandle,
@@ -407,6 +406,11 @@ fn start_md(
             return None;
         }
     };
+    let output = match &pending {
+        MdPending::Merge { output, .. } => output,
+        MdPending::Split { out_dir, .. } => out_dir,
+    };
+    super::wiring::revoke_plan_for_write(ui, &mut state.borrow_mut(), output);
     let control = reset_task_view(ui, state, RuntimeMode::Md);
     ui.set_runtime_tool(PageKey::Md);
     let confirmation = MdConfirmation::new(split);
@@ -466,6 +470,11 @@ fn resume_md_after_confirm(ui: &AppWindow, state: &RefCell<State>) -> Option<MdJ
     }
     let confirmation = state.md_pending.as_ref()?.clone();
     let prepared = confirmation.take_prepared()?;
+    let output = match &prepared {
+        MdPrepared::Merge { output, .. } => output,
+        MdPrepared::Split { out_dir, .. } => out_dir,
+    };
+    super::wiring::revoke_plan_for_write(ui, &mut state, output);
     confirmation.log_decision("overwrite_confirmed");
     let control = Arc::new(Control::default());
     control.set_planned(u64::try_from(prepared.total()).unwrap_or(u64::MAX));
@@ -705,6 +714,7 @@ fn pick_split_input(ui: &AppWindow, pick: impl FnOnce(Option<&Path>) -> Option<P
     }
 }
 
+#[derive(Clone, Copy)]
 enum ToolDirectory {
     MergeInput,
     MergeOutput,
@@ -715,23 +725,21 @@ enum ToolDirectory {
 fn choose_tool_directory(
     ui: &AppWindow,
     field: ToolDirectory,
-    pick: impl FnOnce(&str, &str) -> Option<PathBuf>,
+    pick: impl FnOnce(&AppWindow, &'static str, &str, DirectoryChoice),
 ) {
-    let (title, current) = match field {
-        ToolDirectory::MergeInput => ("选择要合并的目录", ui.get_md_input_dir()),
-        ToolDirectory::MergeOutput => ("选择合并输出目录", ui.get_md_output_dir()),
-        ToolDirectory::SplitOutput => ("选择拆分输出目录", ui.get_md_split_dir()),
-        ToolDirectory::Repository => ("选择 Git 项目目录", ui.get_git_repo()),
-    };
-    if let Some(path) = pick(title, current.as_str()) {
-        let value = path.display().to_string().into();
+    let (title, get, set): (_, fn(&AppWindow) -> SharedString, fn(&AppWindow, SharedString)) =
         match field {
-            ToolDirectory::MergeInput => ui.set_md_input_dir(value),
-            ToolDirectory::MergeOutput => ui.set_md_output_dir(value),
-            ToolDirectory::SplitOutput => ui.set_md_split_dir(value),
-            ToolDirectory::Repository => ui.set_git_repo(value),
-        }
-    }
+            ToolDirectory::MergeInput => ("选择要合并的目录", AppWindow::get_md_input_dir, AppWindow::set_md_input_dir),
+            ToolDirectory::MergeOutput => ("选择合并输出目录", AppWindow::get_md_output_dir, AppWindow::set_md_output_dir),
+            ToolDirectory::SplitOutput => ("选择拆分输出目录", AppWindow::get_md_split_dir, AppWindow::set_md_split_dir),
+            ToolDirectory::Repository => ("选择 Git 项目目录", AppWindow::get_git_repo, AppWindow::set_git_repo),
+        };
+    let original = get(ui);
+    let page = ui.get_md_subpage();
+    pick(ui, title, original.clone().as_str(), DirectoryChoice::new(
+        move |ui| get(ui) == original && (matches!(field, ToolDirectory::Repository) || ui.get_md_subpage() == page),
+        move |ui, path| set(ui, path.display().to_string().into()),
+    ));
 }
 
 fn stop_git(ui: Option<&AppWindow>, state: &RefCell<State>) {
@@ -753,7 +761,7 @@ pub(super) fn wire_md_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &Even
     wire_md_git_with(
         ui,
         state,
-        pick_tool_directory,
+        pick_directory,
         open_split_file_dialog,
         super::exit_paused,
         move |job| submit_md(&md_out, job),
@@ -774,7 +782,7 @@ fn open_split_file_dialog(start: Option<&Path>) -> Option<PathBuf> {
 fn wire_md_git_with(
     ui: &AppWindow,
     state: &Rc<RefCell<State>>,
-    pick_folder: impl Fn(&AppWindow, &str, &str) -> Option<PathBuf> + Clone + 'static,
+    pick_folder: impl Fn(&AppWindow, &'static str, &str, DirectoryChoice) + Clone + 'static,
     pick_file: impl Fn(Option<&Path>) -> Option<PathBuf> + 'static,
     exit_paused: impl Fn() -> bool + Clone + 'static,
     submit_md: impl Fn(MdJob) + Clone + 'static,
@@ -793,9 +801,7 @@ fn wire_md_git_with(
         let pick_folder = pick_folder.clone();
         ui.on_md_choose_input(move || {
             if let Some(ui) = weak.upgrade() {
-                choose_tool_directory(&ui, ToolDirectory::MergeInput, |title, entered| {
-                    pick_folder(&ui, title, entered)
-                });
+                choose_tool_directory(&ui, ToolDirectory::MergeInput, &pick_folder);
             }
         });
     }
@@ -804,9 +810,7 @@ fn wire_md_git_with(
         let pick_folder = pick_folder.clone();
         ui.on_md_choose_output(move || {
             if let Some(ui) = weak.upgrade() {
-                choose_tool_directory(&ui, ToolDirectory::MergeOutput, |title, entered| {
-                    pick_folder(&ui, title, entered)
-                });
+                choose_tool_directory(&ui, ToolDirectory::MergeOutput, &pick_folder);
             }
         });
     }
@@ -815,9 +819,7 @@ fn wire_md_git_with(
         let pick_folder = pick_folder.clone();
         ui.on_md_split_choose_dir(move || {
             if let Some(ui) = weak.upgrade() {
-                choose_tool_directory(&ui, ToolDirectory::SplitOutput, |title, entered| {
-                    pick_folder(&ui, title, entered)
-                });
+                choose_tool_directory(&ui, ToolDirectory::SplitOutput, &pick_folder);
             }
         });
     }
@@ -833,9 +835,7 @@ fn wire_md_git_with(
         let weak = ui.as_weak();
         ui.on_git_choose_repo(move || {
             if let Some(ui) = weak.upgrade() {
-                choose_tool_directory(&ui, ToolDirectory::Repository, |title, entered| {
-                    pick_folder(&ui, title, entered)
-                });
+                choose_tool_directory(&ui, ToolDirectory::Repository, &pick_folder);
             }
         });
     }
@@ -912,7 +912,11 @@ mod tests {
         wire_md_git_with(
             ui,
             state,
-            pick_folder,
+            move |ui, title, entered, choice| {
+                if let Some(path) = pick_folder(ui, title, entered) {
+                    choice.commit(ui, path);
+                }
+            },
             pick_file,
             exit_paused,
             move |job| md.md.borrow_mut().push(job),
@@ -1082,6 +1086,22 @@ mod tests {
             matches!(events.try_recv().unwrap(), Event::GitDone(text) if text == "Git 任务已取消")
         );
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn merge_output_under_plan_revokes_execution_before_worker_runs() {
+        let ui = model();
+        let state = RefCell::new(super::super::run::initial_state());
+        state.borrow_mut().task = Some("plan".into());
+        ui.set_organizer_directory_draft("reports".into());
+        ui.set_md_input_dir("sources".into());
+        ui.set_md_output_dir("reports/A".into());
+        ui.set_md_output_name("report.md".into());
+        ui.set_ready(true);
+        ui.set_plan_editable(true);
+        let _job = start_md(&ui, &state, false, false).unwrap();
+        assert!(!ui.get_ready() && !ui.get_plan_editable());
+        assert!(!super::super::ui_state::organizer_plan_matches_draft(&state.borrow()));
     }
 
     #[test]

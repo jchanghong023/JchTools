@@ -1470,6 +1470,65 @@ fn displayed_metrics_use_attempt_day_and_weighted_speed() {
 }
 
 #[test]
+fn offline_after_admission_withdraws_only_with_explicit_pre_send_notice() {
+    for not_sent in [false, true] {
+        let f = Fixture::new();
+        f.register(advert(A, 1), move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            assert!(emit(Event::StartedOn(DAY)));
+            let mut payload = serde_json::to_value(Sample::default()).unwrap();
+            if not_sent {
+                payload["not_sent"] = serde_json::Value::Bool(true);
+            }
+            let sample = serde_json::from_value(payload).unwrap();
+            assert!(emit(Event::Finished(sample, Some(Fault::Offline))));
+            Ok(())
+        });
+        assert!(f.dispatch(false, 300, &mut |_| true).is_err());
+        let snapshot = f.pool.ledger.snapshot(DAY).unwrap();
+        assert_eq!(snapshot.incomplete, !not_sent);
+        assert_eq!(snapshot.ranges[2].missing, if not_sent { 0 } else { 1 });
+    }
+}
+
+#[test]
+fn midnight_ack_corrects_the_open_attempt_once_or_withdraws_it_before_send() {
+    let next = 20_270_101;
+    for limited in [false, true] {
+        let f = Fixture::new();
+        let clock = Arc::clone(&f.clock);
+        f.register(advert(A, 1), move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            assert!(emit(Event::StartedOn(DAY)));
+            clock.day.store(next, Relaxed);
+            if limited {
+                finish(emit, Some(Fault::Limited));
+            } else {
+                assert!(emit(Event::StartedOn(next)));
+                assert!(emit(Event::Usage(tokens(10))));
+                assert!(emit(Event::StartedOn(DAY)));
+                finish(emit, None);
+            }
+            Ok(())
+        });
+        assert_eq!(f.dispatch(false, 300, &mut |_| true).is_ok(), !limited);
+        let old = f.pool.ledger.snapshot(DAY).unwrap();
+        assert!(old.ranges[1].employees.is_empty());
+        assert!(!old.incomplete);
+        let current = f.pool.ledger.snapshot(next).unwrap();
+        if limited {
+            // 节点登记独立于调用：拒发不能产生贡献、客户用量或缺失提示。
+            let all = &current.ranges[2];
+            assert_eq!(all.nodes.len(), 1);
+            assert_eq!(all.nodes[0].tokens, Totals::default());
+            assert!(all.employees.is_empty());
+            assert_eq!(all.missing, 0);
+        } else {
+            assert_eq!(current.ranges[0].employees[0].tokens, tokens(10));
+            assert_eq!(current.ranges[2].nodes[0].tokens, tokens(10));
+        }
+    }
+}
+
+#[test]
 fn midnight_queue_and_late_usage_keep_the_actual_start_month() {
     let f = Fixture::new();
     let next = 20_270_101;
@@ -1570,7 +1629,7 @@ fn failed_attempt_admission_never_releases_node_to_call_upstream() {
                     return Err(Fault::Cancelled);
                 }
                 observed.fetch_add(1, Relaxed);
-                assert!(emit(chunk("answer")));
+                assert!(emit(if recovery { recovery::probe_answer() } else { chunk("answer") }));
                 assert!(emit(Event::Usage(tokens(8))));
                 finish(emit, None);
                 Ok(())
@@ -1861,6 +1920,35 @@ fn finished_frame_is_judged_at_arrival_but_disconnected_inflight_output_is_disca
 }
 
 #[test]
+fn many_small_deltas_complete_without_replaying_on_another_node() {
+    let f = Fixture::new();
+    f.register(advert(A, 1), |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+        start(emit);
+        for _ in 0..32_769 {
+            if !emit(chunk("文")) {
+                return Ok(());
+            }
+        }
+        assert!(emit(Event::Chunk(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}))));
+        assert!(emit(Event::Chunk(json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":32769}}))));
+        finish(emit, None);
+        Ok(())
+    });
+    f.register(advert(B, 1), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+        panic!("完整回答不能换机重放")
+    });
+    let mut answer = crate::sharing::gateway::Aggregator::default();
+    assert_eq!(f.dispatch(false, 300, &mut |value| {
+        answer.push(&value).unwrap();
+        true
+    }), Ok(()));
+    let result = answer.finish(Uuid::new_v4(), MODEL).unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], "文".repeat(32_769));
+    assert_eq!(result["choices"][0]["finish_reason"], "stop");
+    assert_eq!(result["usage"]["total_tokens"], 32_771);
+}
+
+#[test]
 fn cancellation_while_flushing_buffered_output_never_counts_a_success() {
     for deadline_during_flush in [false, true] {
         let f = Fixture::new();
@@ -1884,7 +1972,7 @@ fn cancellation_while_flushing_buffered_output_never_counts_a_success() {
             Err(if deadline_during_flush { Fault::Deadline } else { Fault::Cancelled })
         );
         assert_eq!(forwarded.len(), 1);
-        assert_eq!(forwarded[0]["choices"][0]["delta"]["content"], "first");
+        assert_eq!(forwarded[0]["choices"][0]["delta"]["content"], "firstsecond");
         assert!(f.pool.rows().0.ends_with("换机 0｜成功 0"));
         assert_eq!(f.pool.available(MODEL), 1);
     }

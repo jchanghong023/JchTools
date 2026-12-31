@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Command, LoadFailure, OcrError, Work};
 use crate::capture_win::BgrImage;
-use crate::shared_xberg::{ClientError, SharedXbergClient, SnapshotState};
+use crate::shared_xberg::{ClientError, SharedXbergClient, SnapshotImage, SnapshotState};
 
 pub(super) const WORKER_STOP_ATTEMPTS: usize = 3;
 
@@ -87,18 +87,26 @@ fn finish_worker_stop_with(runtime: &impl Runtime, events: &mpsc::Sender<Command
 }
 
 trait Scene {
-    fn recognize(&mut self, png: &[u8], cancel: &AtomicBool)
-        -> Result<Option<String>, ClientError>;
+    fn directory(&self) -> &Path;
+    fn recognize(
+        &mut self,
+        image: SnapshotImage,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, ClientError>;
     fn snapshot_state(&mut self) -> Result<SnapshotState, ClientError>;
 }
 
 impl Scene for SharedXbergClient {
+    fn directory(&self) -> &Path {
+        SharedXbergClient::directory(self)
+    }
+
     fn recognize(
         &mut self,
-        png: &[u8],
+        image: SnapshotImage,
         cancel: &AtomicBool,
     ) -> Result<Option<String>, ClientError> {
-        SharedXbergClient::recognize(self, png, cancel)
+        SharedXbergClient::recognize(self, image, cancel)
     }
 
     fn snapshot_state(&mut self) -> Result<SnapshotState, ClientError> {
@@ -108,6 +116,9 @@ impl Scene for SharedXbergClient {
 
 trait Runtime {
     type Client: Scene;
+    type WorkLease;
+
+    fn work_lease(&self) -> Result<Self::WorkLease, String>;
 
     fn configured(&self) -> Result<PathBuf, String>;
     fn validate(&self, directory: &Path, scene: &str) -> Result<(), String>;
@@ -120,6 +131,11 @@ struct NativeRuntime;
 
 impl Runtime for NativeRuntime {
     type Client = SharedXbergClient;
+    type WorkLease = std::fs::File;
+
+    fn work_lease(&self) -> Result<Self::WorkLease, String> {
+        jchtools_foundation::xberg_settings::runtime_work_lease()
+    }
 
     // 截图服务使用应用级 SQLite 保存的共享 Xberg 目录，不提供环境变量覆盖。
     fn configured(&self) -> Result<PathBuf, String> {
@@ -366,7 +382,7 @@ fn warm_up_inner(client: &mut impl Scene) -> Result<(), LoadFailure> {
         .map_err(|_| LoadFailure::Failed("预热图像无效".into()))?;
     let png = white.png_bytes().map_err(LoadFailure::Failed)?;
     let cancel = AtomicBool::new(false);
-    match client.recognize(&png, &cancel) {
+    match client.recognize(SnapshotImage::encode(&png), &cancel) {
         Ok(_) => {}
         Err(ClientError::Backend { message, kind }) => {
             return Err(LoadFailure::Failed(warm_up_failure(
@@ -416,8 +432,9 @@ pub(super) fn ocr_error(error: ClientError) -> OcrError {
 }
 
 /// 识别一张裁剪图：内存 PNG 编码后交给 Xberg 子进程，取回布局文本。
-fn recognize(
-    client: &mut impl Scene,
+fn recognize<R: Runtime>(
+    runtime: &R,
+    client: &mut R::Client,
     image: &BgrImage,
     cancel: &AtomicBool,
 ) -> Result<Option<String>, OcrError> {
@@ -442,7 +459,41 @@ fn recognize(
         elapsed_ms = crate::logging::elapsed_ms(encode_started),
         "内存截图编码完成"
     );
-    match client.recognize(&png, cancel) {
+    let image = SnapshotImage::encode(&png);
+    drop(png);
+    // 框选、PNG 和 Base64 编码不占用引擎槽，期间 XB-21 可能已提交迁移。
+    // 只在首次发送前刷新；发送后即使通信失败也不能据此认定未提交。
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(OcrError::Cancelled);
+    }
+    // 选目录到原请求终态期间排斥迁移；空闲客户端不持锁。
+    let _lease = runtime.work_lease().map_err(|reason| {
+        tracing::warn!(
+            event = "ocr_infer_lease_failed",
+            stage = "before_submit",
+            error_type = "runtime_work_lease",
+            "无法取得共享目录使用锁，截图未提交"
+        );
+        OcrError::Busy(reason)
+    })?;
+    let directory = runtime.configured().map_err(|reason| {
+        tracing::warn!(
+            event = "ocr_infer_directory_failed",
+            stage = "before_submit",
+            error_type = "not_configured",
+            "提交截图前无法读取生效共享目录"
+        );
+        OcrError::Communication(reason)
+    })?;
+    if client.directory() != directory {
+        tracing::info!(
+            event = "ocr_infer_directory_changed",
+            stage = "before_submit",
+            "共享目录已切换，截图改用当前生效目录"
+        );
+        *client = runtime.connect(&directory);
+    }
+    match client.recognize(image, cancel) {
         Ok(Some(text)) if text.trim().is_empty() => Ok(None),
         Ok(text) => Ok(text),
         Err(error) => Err(ocr_error(error)),
@@ -658,7 +709,7 @@ fn worker_with<R: Runtime>(
                 let started = Instant::now();
                 tracing::info!(event = "ocr_infer_started", "开始截图识别");
                 let outcome = if let Some(model) = client.as_mut() {
-                    recognize(model, &image, cancel)
+                    recognize(runtime, model, &image, cancel)
                 } else {
                     Err(OcrError::Backend("模型未就绪".into()))
                 };
@@ -773,6 +824,12 @@ mod tests {
     #[derive(Default)]
     struct Engine {
         directory: PathBuf,
+        migrated: RefCell<Option<PathBuf>>,
+        switching: Cell<bool>,
+        leased: Cell<bool>,
+        selection_leases: RefCell<Vec<bool>>,
+        submission_leases: RefCell<Vec<bool>>,
+        destinations: RefCell<Vec<PathBuf>>,
         states: RefCell<VecDeque<Result<SnapshotState, ClientError>>>,
         inference: RefCell<VecDeque<Result<Option<String>, ClientError>>>,
         heartbeat: RefCell<VecDeque<Result<Value, String>>>,
@@ -784,15 +841,22 @@ mod tests {
         stops: RefCell<VecDeque<Result<(), String>>>,
     }
 
-    struct Peer<'a>(&'a Engine);
+    struct Peer<'a>(&'a Engine, PathBuf);
 
     impl Scene for Peer<'_> {
+        fn directory(&self) -> &Path {
+            &self.1
+        }
+
         fn recognize(
             &mut self,
-            png: &[u8],
+            image: SnapshotImage,
             cancel: &AtomicBool,
         ) -> Result<Option<String>, ClientError> {
-            let pixels = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            self.0.destinations.borrow_mut().push(self.1.clone());
+            self.0.submission_leases.borrow_mut().push(self.0.leased.get());
+            let png = image.decode().expect("引擎应收到有效的 Base64");
+            let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
                 .expect("引擎应收到可解码的 PNG")
                 .into_rgb8();
             self.0
@@ -815,16 +879,34 @@ mod tests {
         }
     }
 
+    struct WorkLease<'a>(&'a Cell<bool>);
+
+    impl Drop for WorkLease<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
     impl<'a> Runtime for &'a Engine {
         type Client = Peer<'a>;
+        type WorkLease = WorkLease<'a>;
+
+        fn work_lease(&self) -> Result<Self::WorkLease, String> {
+            if self.switching.get() {
+                return Err("正在切换目录".into());
+            }
+            assert!(!self.leased.replace(true));
+            Ok(WorkLease(&self.leased))
+        }
 
         fn configured(&self) -> Result<PathBuf, String> {
+            self.selection_leases.borrow_mut().push(self.leased.get());
             let reads = self.reads.get();
             self.reads.set(reads + 1);
             if self.missing_after.is_some_and(|n| reads >= n) {
                 return Err("未配置共享引擎".into());
             }
-            Ok(self.directory.clone())
+            Ok(self.migrated.borrow().as_ref().unwrap_or(&self.directory).clone())
         }
 
         fn validate(&self, _: &Path, scene: &str) -> Result<(), String> {
@@ -832,8 +914,8 @@ mod tests {
             self.validation_error.clone().map_or(Ok(()), Err)
         }
 
-        fn connect(&self, _: &Path) -> Self::Client {
-            Peer(self)
+        fn connect(&self, directory: &Path) -> Self::Client {
+            Peer(self, directory.to_owned())
         }
 
         fn keepalive(&self, _: &Path) -> Result<Value, String> {
@@ -900,6 +982,91 @@ mod tests {
             },
         );
         receive.try_iter().collect()
+    }
+
+    #[test]
+    fn migration_before_heartbeat_routes_first_capture_once_even_on_transport_failure(
+    ) -> std::io::Result<()> {
+        let old = tempfile::tempdir()?;
+        let new = tempfile::tempdir()?;
+        model_files(old.path())?;
+        model_files(new.path())?;
+        let engine = Engine {
+            directory: old.path().to_owned(),
+            states: RefCell::new(VecDeque::from([
+                Ok(SnapshotState::Uninitialized),
+                Ok(SnapshotState::Ready),
+            ])),
+            inference: RefCell::new(VecDeque::from([
+                Ok(None),
+                Err(ClientError::Io("提交后断开".into())),
+            ])),
+            ..Engine::default()
+        };
+        let work = [Ok(Work::Load(tracing::Span::none())), Ok(image_work())];
+        let events = process(&engine, work.into_iter().inspect(|work| {
+            if matches!(work, Ok(Work::Recognize(..))) {
+                engine.migrated.replace(Some(new.path().to_owned()));
+            }
+        }));
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Ok(())),
+            Command::OcrFinished(Err(OcrError::Communication(reason)), _),
+        ] if reason == "提交后断开"));
+        assert_eq!(*engine.destinations.borrow(), [old.path(), new.path()]);
+        assert_eq!(engine.pixels.borrow()[1].0, [91, 43, 17]);
+        Ok(())
+    }
+
+    #[test]
+    fn switch_blocks_capture_without_submission_and_lease_ends_before_idle() {
+        let engine = Engine {
+            states: RefCell::new(VecDeque::from([Ok(SnapshotState::Ready)])),
+            inference: RefCell::new(VecDeque::from([
+                Ok(Some("成功".into())),
+                Err(ClientError::Timeout),
+            ])),
+            ..Engine::default()
+        };
+        let work = [
+            Ok(Work::Load(tracing::Span::none())),
+            Ok(image_work()),
+            Ok(image_work()),
+            Ok(image_work()),
+            Ok(Work::PauseKeepalive),
+        ];
+        let events = process(&engine, work.into_iter().enumerate().map(|(index, item)| {
+            assert!(!engine.leased.get(), "等待下次工作时不得阻塞迁移");
+            engine.switching.set(index == 1);
+            if index == 1 {
+                engine.selection_leases.borrow_mut().clear();
+            }
+            item
+        }));
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Ok(())),
+            Command::OcrFinished(Err(OcrError::Busy(reason)), _),
+            Command::OcrFinished(Ok(Some(text)), _),
+            Command::OcrFinished(Err(OcrError::TimedOut(_)), _),
+        ] if reason == "正在切换目录" && text == "成功"));
+        assert_eq!(*engine.selection_leases.borrow(), [true, true]);
+        assert_eq!(*engine.submission_leases.borrow(), [true, true]);
+    }
+
+    #[test]
+    fn missing_configuration_before_capture_never_falls_back_to_warm_client() {
+        let engine = Engine {
+            missing_after: Some(2),
+            states: RefCell::new(VecDeque::from([Ok(SnapshotState::Ready)])),
+            inference: RefCell::new(VecDeque::from([Ok(Some("旧目录".into()))])),
+            ..Engine::default()
+        };
+        let events = process(&engine, [Ok(Work::Load(tracing::Span::none())), Ok(image_work())]);
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Ok(())),
+            Command::OcrFinished(Err(OcrError::Communication(_)), _),
+        ]));
+        assert!(engine.destinations.borrow().is_empty());
     }
 
     #[test]
@@ -1214,7 +1381,7 @@ mod tests {
             })])),
             ..Engine::default()
         };
-        let (result, logs) = crate::service::record_test_logs(|| warm_up(&mut Peer(&engine)));
+        let (result, logs) = crate::service::record_test_logs(|| warm_up(&mut Peer(&engine, PathBuf::new())));
         assert!(
             matches!(result, Err(LoadFailure::Failed(message)) if message.contains("推理模型加载失败"))
         );
@@ -1239,7 +1406,7 @@ mod tests {
                 inference: RefCell::new(VecDeque::from([Ok(None)])),
                 ..Engine::default()
             };
-            let error = warm_up(&mut Peer(&engine)).unwrap_err();
+            let error = warm_up(&mut Peer(&engine, PathBuf::new())).unwrap_err();
             assert!(matches!(error, LoadFailure::Failed(message) if message.contains(reason)));
         }
         for (error, reason) in [
@@ -1257,7 +1424,7 @@ mod tests {
                 ..Engine::default()
             };
             assert!(matches!(
-                warm_up(&mut Peer(&engine)),
+                warm_up(&mut Peer(&engine, PathBuf::new())),
                 Err(LoadFailure::Failed(message)) if message.contains(reason)
             ));
         }

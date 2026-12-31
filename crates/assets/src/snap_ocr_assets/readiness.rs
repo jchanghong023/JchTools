@@ -36,6 +36,34 @@ pub fn pipe_name() -> Result<String, String> {
     pipe_at(identity, &executable)
 }
 
+/// 两端窗口属性与截图控制管道使用同一用户、会话及安装身份，名称含 UTF-16 结束符。
+pub struct RecorderProperties {
+    pub recording: Vec<u16>,
+    pub recorded: Vec<u16>,
+}
+
+impl RecorderProperties {
+    pub fn current() -> Result<&'static Self, String> {
+        // 只缓存运行时已核实的身份；安装目录暂时不可读时，下一次仍可重新确定。
+        static NAMES: std::sync::OnceLock<RecorderProperties> = std::sync::OnceLock::new();
+        if let Some(names) = NAMES.get() {
+            return Ok(names);
+        }
+        let pipe = pipe_name()?;
+        Ok(NAMES.get_or_init(|| Self::for_pipe(&pipe)))
+    }
+
+    pub(super) fn for_pipe(pipe: &str) -> Self {
+        let name = |suffix: &str| {
+            pipe.encode_utf16()
+                .chain(suffix.encode_utf16())
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        Self { recording: name(".Recording"), recorded: name(".Recorded") }
+    }
+}
+
 pub(super) fn pipe_at(identity: &str, executable: &Path) -> Result<String, String> {
     let install = executable
         .parent()

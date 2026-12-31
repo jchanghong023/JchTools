@@ -560,6 +560,8 @@ fn convert_one_item(
             // 转换错误可能来自引擎正文；只保留本地定义的分类和阶段。
             let category = if file_stage == "output_write" {
                 "write_rejected"
+            } else if message.starts_with("Xberg scene_busy：") {
+                "scene_busy"
             } else if message.starts_with("Xberg 输出协议异常") {
                 "invalid_document_response"
             } else if message.starts_with("Xberg 转录响应的 markdown 为空") {
@@ -597,9 +599,12 @@ fn convert_one_item(
     true
 }
 
-/// T-29/XB-08：判断错误是否表示“同场景上一个请求尚未确认结束”。
-/// 单文件超时本身不算：只有拿不到原请求终态或同场景仍被占用，才停批次。
+/// T-29/XB-08：仅在原请求终态不明时停止批次。代理明确拒绝受理时，
+/// 诊断中提到的“上一个请求”属于其他工作，当前文件按 T-24 计失败。
 pub(super) fn scene_unconfirmed(message: &str) -> bool {
+    if message.starts_with("Xberg scene_busy：") {
+        return false;
+    }
     message.starts_with("Xberg terminal_unknown：")
         || message.contains("该场景的上一个请求尚未确认结束")
         || message.contains("未返回请求终态")

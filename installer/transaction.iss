@@ -483,11 +483,21 @@ var
 begin
   SourceDir := PreviousDir;
   SourceRoot := PreviousRoot;
+  if (Mode = 'check-uninstall') or (Mode = 'uninstall') then
+  begin
+    // 活动宿主由实际映像核实；迁移失败的旧命令仍按切换前保存的根和目录核对。
+    SourceRoot := InstallRoot;
+    if EntryDir <> '' then
+    begin
+      SourceRoot := EntryRoot;
+      SourceDir := EntryDir;
+    end;
+  end;
   if SourceDir = '' then SourceDir := '-';
   if SourceRoot = '' then SourceRoot := '-';
   Params := '--maintenance-autostart ' + Mode + ' ' + AddQuotes(InstallRoot) + ' ' +
     AddQuotes(SourceDir) + ' ' + Attempt;
-  if Mode = 'upgrade' then Params := Params + ' ' + AddQuotes(SourceRoot);
+  if Mode <> 'fresh' then Params := Params + ' ' + AddQuotes(SourceRoot);
 #ifdef ReviewRemediationRoot
   Params := Params + ' ' + AddQuotes('{#SnapRunKey}') + ' ' + AddQuotes('{#SnapApprovalKey}');
 #endif

@@ -1,6 +1,7 @@
 //! GUI 运行入口的装配主体：initial_state 与 run_gui（自 gui.rs 拆分）。
 #[cfg(windows)]
 use super::background::ForegroundBackground;
+use super::task_flow::DirectoryChoice;
 use jchtools_foundation::tool_catalog::tools;
 use super::{
     center_window, control, mpsc, reset_tool_list,
@@ -742,21 +743,12 @@ impl<C, O> FirstFrameServices<C, O> {
     }
 }
 
-fn choose_tool_directory(
-    tool: Tool,
-    entered: &std::path::Path,
-    exists: impl FnOnce(&std::path::Path) -> bool,
-    select: impl FnOnce(&str, Option<&std::path::Path>) -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    // 两个工具页共用此回调：标题不得把「整理」文案带到解压页。
-    let title = if tool == Tool::Extract {
+fn directory_title(tool: Tool) -> &'static str {
+    if tool == Tool::Extract {
         "选择需要解压的目录"
     } else {
         "选择需要整理的目录"
-    };
-    // 已经输入过目录时从这里开始，省掉用户重新导航一遍。
-    let start = exists(entered).then_some(entered);
-    super::logged_file_dialog("选择工具目录", start, || select(title, start))
+    }
 }
 
 fn initialize_session<W>(
@@ -778,22 +770,12 @@ fn initialize_session<W>(
     Ok((ui, theme_root, state))
 }
 
-fn pick_native_tool_directory(tool: Tool, entered: &std::path::Path) -> Option<PathBuf> {
-    choose_tool_directory(tool, entered, std::path::Path::is_dir, |title, start| {
-        let mut dialog = rfd::FileDialog::new().set_title(title);
-        if let Some(start) = start {
-            dialog = dialog.set_directory(start);
-        }
-        dialog.pick_folder()
-    })
-}
-
 fn prepare_startup_pages(
     ui: &AppWindow,
     state: &Rc<RefCell<State>>,
     out: &EventSender,
     theme_root: Result<PathBuf, String>,
-    pick_directory: impl Fn(Tool, &std::path::Path) -> Option<PathBuf> + 'static,
+    pick_directory: impl Fn(&AppWindow, &'static str, &str, DirectoryChoice) + 'static,
 ) -> Rc<super::theme::ThemeSession> {
     {
         let weak = ui.as_weak();
@@ -801,14 +783,21 @@ fn prepare_startup_pages(
         let out = out.clone();
         ui.on_choose_directory(move || {
             if let Some(ui) = weak.upgrade() {
-                let entered = PathBuf::from(ui.get_directory().as_str());
+                let entered = ui.get_directory();
+                let original = entered.clone();
                 let tool = state.borrow().tool;
-                if let Some(path) = pick_directory(tool, &entered) {
-                    ui.set_directory(path.display().to_string().into());
-                    super::wiring::revoke_organizer_on_directory_edit(&ui, &mut state.borrow_mut());
-                    // 立即撤销旧执行权，再由后台快照恢复仍匹配的计划。
-                    sync_ready_after_directory(&ui, &state.borrow(), &out);
-                }
+                let check = state.clone();
+                let state = state.clone();
+                let out = out.clone();
+                pick_directory(&ui, directory_title(tool), entered.as_str(), DirectoryChoice::new(
+                    move |ui| check.borrow().tool == tool && ui.get_directory() == original,
+                    move |ui, path| {
+                        ui.set_directory(path.display().to_string().into());
+                        super::wiring::revoke_organizer_on_directory_edit(ui, &mut state.borrow_mut());
+                        // 立即撤销旧执行权，再由后台快照恢复仍匹配的计划。
+                        sync_ready_after_directory(ui, &state.borrow(), &out);
+                    },
+                ));
             }
         });
     }
@@ -846,7 +835,7 @@ pub(super) fn run_gui(
         &state,
         &out,
         theme_root.clone(),
-        pick_native_tool_directory,
+        super::pick_directory,
     );
     let meeting = super::meeting::wire(&ui);
     #[cfg(windows)]
@@ -1163,7 +1152,7 @@ mod tests {
             &state,
             &output,
             Err("测试没有用户目录".into()),
-            |_, _| panic!("打开页面不应弹出系统目录选择器"),
+            |_, _, _, _| panic!("打开页面不应弹出系统目录选择器"),
         );
         let args = || [std::ffi::OsString::from("--snap-ocr-settings")].into_iter();
         show_startup_page(&ui, None, std::iter::empty());
@@ -1600,7 +1589,7 @@ mod tests {
             &state,
             &EventSender::new(channel),
             Err("测试没有用户目录".into()),
-            |_, _| panic!("唤起通知不打开目录选择器"),
+            |_, _, _, _| panic!("唤起通知不打开目录选择器"),
         );
         ui.set_active_page(PageKey::Extract);
         let installed = RefCell::new(None);
@@ -1721,7 +1710,7 @@ mod tests {
             &state,
             &EventSender::new(channel),
             Err("测试没有用户目录".into()),
-            |_, _| panic!("唤起通知不打开目录选择器"),
+            |_, _, _, _| panic!("唤起通知不打开目录选择器"),
         );
         ui.set_active_page(PageKey::About);
         let result = receive_activation(
@@ -1807,6 +1796,68 @@ mod tests {
     }
 
     #[test]
+    fn directory_probe_runs_off_ui_but_dialog_stays_on_ui() {
+        use std::future::Future;
+        use std::task::{Context, Wake, Waker};
+
+        struct Signal(mpsc::Sender<()>);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.send(()).unwrap();
+            }
+        }
+
+        let ui_thread = std::thread::current().id();
+        let (release, gate) = mpsc::channel();
+        let (signal, resumed) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Signal(signal)));
+        let mut context = Context::from_waker(&waker);
+        let selected = Cell::new(false);
+        let mut request = std::pin::pin!(super::super::task_flow::probe_directory(
+            "待检查目录".into(),
+            move |entered| {
+                assert_ne!(std::thread::current().id(), ui_thread, "慢目录不可阻塞界面");
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                Some(entered.into())
+            },
+            |start| {
+                assert_eq!(std::thread::current().id(), ui_thread);
+                assert_eq!(directory_title(Tool::Organizer), "选择需要整理的目录");
+                assert_eq!(start, Some(PathBuf::from("待检查目录")));
+                selected.set(true);
+            },
+        ));
+        assert!(request.as_mut().poll(&mut context).is_pending());
+        assert!(!selected.get());
+        release.send(()).unwrap();
+        resumed.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(request.as_mut().poll(&mut context), std::task::Poll::Ready(Ok(())));
+        assert!(selected.get());
+    }
+
+    #[test]
+    fn delayed_choice_cannot_replace_a_new_directory_draft() {
+        let ui = super::super::model_fixture::model();
+        let (output, _input) = control::event_channel();
+        let state = Rc::new(RefCell::new(initial_state()));
+        ui.set_directory("原目录".into());
+        prepare_startup_pages(
+            &ui,
+            &state,
+            &EventSender::new(output),
+            Err("测试没有用户目录".into()),
+            |ui, _, _, choice| {
+                ui.set_directory("新输入".into());
+                choice.commit(ui, PathBuf::from("迟到的选择"));
+            },
+        );
+        let generation = state.borrow().idle_directory_generation.get();
+        ui.invoke_choose_directory();
+        assert_eq!(ui.get_directory().as_str(), "新输入");
+        assert_eq!(state.borrow().idle_directory_generation.get(), generation);
+    }
+
+    #[test]
     fn choosing_a_directory_is_cancel_safe_and_does_not_overwrite_running_task_feedback() {
         let ui = super::super::model_fixture::model();
         let (output, _input) = control::event_channel();
@@ -1822,17 +1873,12 @@ mod tests {
             &state,
             &EventSender::new(output),
             Err("测试没有用户目录".into()),
-            move |tool, entered| {
-                choose_tool_directory(
-                    tool,
-                    entered,
-                    |_| true,
-                    |title, start| {
-                        assert_eq!(title, "选择需要解压的目录");
-                        assert_eq!(start, Some(std::path::Path::new("current")));
-                        choices.borrow_mut().next().unwrap()
-                    },
-                )
+            move |ui, title, entered, choice| {
+                assert_eq!(title, "选择需要解压的目录");
+                assert_eq!(entered, "current");
+                if let Some(path) = choices.borrow_mut().next().unwrap() {
+                    choice.commit(ui, path);
+                }
             },
         );
         let generation = state.borrow().idle_directory_generation.get();

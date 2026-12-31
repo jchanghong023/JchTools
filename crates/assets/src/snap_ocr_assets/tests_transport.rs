@@ -558,6 +558,101 @@ fn pinned_release_only_follows_github_release_distribution() {
 }
 
 #[test]
+fn audio_origin_and_distribution_each_recover_once_from_proxy_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("asset.zip");
+    let origin = "https://github.com/owner/project/releases/download/v1/audio.zip";
+    let cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/123/id?sig=fixture";
+    for body_failure in [false, true] {
+        let mut requests = [
+            (origin, "proxy", Err(ureq::Error::ConnectProxyFailed("503".into()))),
+            (origin, "direct_fallback", Ok(response(302, Some(cdn), b""))),
+            (cdn, "proxy", if body_failure {
+                Ok(broken_body())
+            } else {
+                Err(ureq::Error::ConnectionFailed)
+            }),
+            (cdn, "direct_fallback", Ok(response(200, None, b"new"))),
+        ].into_iter();
+        super::download_asset_scoped(
+            origin, &target, 3, &super::tests_support::sha256_bytes(b"new"),
+            &AtomicBool::new(false), &mut |_| {}, proxy_with_mirror_bypass,
+            &mut |request, _| {
+                let (url, route, reply) = requests.next().expect("不能重复回退");
+                assert_eq!((request.url(), request.route()), (url, route));
+                reply
+            },
+            super::download::RequestPolicy::github_release(None),
+        ).unwrap();
+        assert!(requests.next().is_none());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::remove_file(&target).unwrap();
+    }
+}
+
+#[test]
+fn interrupted_audio_read_after_cancellation_does_not_announce_direct_retry() {
+    use std::sync::{atomic::Ordering, mpsc, Arc, Mutex};
+    struct Interrupted {
+        cancel: Arc<AtomicBool>,
+        wake: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Read for Interrupted {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.cancel.store(true, Ordering::Release);
+            self.wake.get_mut().unwrap().recv_timeout(Duration::from_secs(2))
+                .expect("阻塞的响应体应由取消监视主动唤醒");
+            Err(io::ErrorKind::ConnectionAborted.into())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("asset.zip");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut messages = Vec::new();
+    let (interrupt, wake) = mpsc::channel();
+    let mut reader = Some(Interrupted { cancel: Arc::clone(&cancel), wake: Mutex::new(wake) });
+    let cancellation = jchtools_foundation::download_http::DownloadCancellation::from_flag(Arc::clone(&cancel));
+    let error = super::download::with_audio_interrupt(&cancel, || interrupt.send(()).unwrap(), || {
+        super::download_asset_scoped(
+            SOURCE, &target, 3, "unused", &cancel, &mut |message| messages.push(message),
+            proxy_with_mirror_bypass,
+            &mut |request, _| {
+                assert_eq!(request.route(), "proxy");
+                Ok(Response::new(Body::builder().reader(reader.take().expect("取消不得重发"))))
+            },
+            super::download::RequestPolicy::github_release(Some(&cancellation)),
+        )
+    }).unwrap_err();
+    assert!(error.contains("取消"));
+    assert!(!messages.iter().any(|message| message.contains("重试")), "{messages:?}");
+    assert!(!target.exists() && !target.with_extension("zip.part").exists());
+}
+
+#[test]
+fn malformed_proxy_body_does_not_trigger_direct_retry() {
+    struct Malformed;
+    impl Read for Malformed {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut routes = Vec::new();
+    let error = super::download_asset_scoped(
+        SOURCE, &root.path().join("asset.zip"), 3, "unused",
+        &AtomicBool::new(false), &mut |_| {}, proxy_with_mirror_bypass,
+        &mut |request, _| {
+            routes.push(request.route());
+            Ok(Response::new(Body::builder().reader(Malformed)))
+        },
+        super::download::RequestPolicy::default(),
+    ).unwrap_err();
+    assert!(error.contains("读取下载数据失败"));
+    assert_eq!(routes, ["proxy"; 3]);
+}
+
+#[test]
 fn routed_download_never_falls_back_on_https_target_407() {
     let root = tempfile::tempdir().unwrap();
     let mut routes = Vec::new();

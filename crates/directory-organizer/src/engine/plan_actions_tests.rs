@@ -108,6 +108,41 @@ fn mandatory_empty_directory_preview_tracks_selection_and_execution() {
     assert_eq!(fs::read(fixture.root.join("文档/a.pdf")).unwrap(), b"report");
 }
 
+#[test]
+fn dependent_move_and_deletion_require_both_explicit_choices_in_either_order() {
+    for deletion_first in [true, false] {
+        let f = Fixture::new();
+        f.write("文档/report.pdf", b"same", 10);
+        f.write("下载/report.pdf", b"same", 20);
+        let task = f.plan(base());
+        let db = Database::open_existing(&task.directory).unwrap();
+        let actions = db.actions_page(0, 100).unwrap();
+        let id = |kind| actions.iter().find(|row| row.kind == kind).unwrap().id;
+        let delete = id(ActionKind::Delete);
+        let movement = id(ActionKind::Move);
+        let (first, second) = if deletion_first { (delete, movement) } else { (movement, delete) };
+        let choose = |id, selected| {
+            db.set_selected(id, selected).unwrap();
+            recompute_plan(&task.directory).unwrap();
+        };
+        choose(first, false);
+        assert!(!db.action(second).unwrap().selected);
+        choose(first, true);
+        assert!(!db.action(first).unwrap().selected && !db.action(second).unwrap().selected);
+        choose(first, false);
+        choose(second, true);
+        assert!(!db.action(first).unwrap().selected && !db.action(second).unwrap().selected);
+        choose(first, true);
+        assert!(db.action(first).unwrap().selected && db.action(second).unwrap().selected);
+        drop(db);
+        let result = Fixture::apply(&task);
+        // 删除原副本后移动保留件，收尾还会删除已空的下载目录。
+        assert_eq!((result.summary.deleted, result.summary.moved), (2, 1));
+        assert!(!f.root.join("下载").exists());
+        assert_eq!(fs::read(f.root.join("文档/report.pdf")).unwrap(), b"same");
+    }
+}
+
 // C-01/C-17：撤销占位副本的删除，也撤销依赖它腾名的移动。
 #[test]
 fn unselecting_duplicate_deletion_keeps_destination_occupied() {
