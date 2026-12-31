@@ -47,6 +47,7 @@ BLOCKED_REASONS = {
     "local_desktop_busy": "当前桌面被占用或无法安全操作",
     "local_process_mismatch": "无法确认目标进程属于本轮启动的工具箱",
     "local_cleanup_failed": "未能确认本轮主窗口已关闭或临时资料已清理",
+    "pressure_cleanup_failed": "未能确认本轮压力采集已停止或本轮 CSV 已清理，请人工核实",
 }
 _MESSAGES = {
     "invalid-specs": "批准规格损坏或编码错误",

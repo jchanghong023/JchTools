@@ -28,7 +28,7 @@ def test_clipboard_draft(toolbox: Toolbox, evidence: Evidence) -> None:
     window.set_text(draft, placeholder=_EDITOR)
     before = window.wait_text(("合计 ",))
     window.invoke("Button", name="MD 整理")
-    _ = window.wait_text(("请选择要合并或拆分的目录",))
+    _ = window.wait_text((toolbox.MD_IDLE,))
     window.invoke("Button", name="跨机剪贴板")
     retained = window.value(_EDITOR)
     after = window.wait_text(("合计 ",))

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import os
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import groupby
 from math import isfinite
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from e2e.isolation import local, require
-from e2e.model import BlockedError, UnknownResultError
+from e2e.model import BlockedError, DriverError, UnknownResultError
 from e2e.windows.native import load_module
 
 if TYPE_CHECKING:
@@ -119,18 +120,23 @@ def _measured(sample: list[list[str]], disks: set[str]) -> bool:
     return True
 
 
-def _observe(path: Path) -> tuple[bytes, bytes]:
-    # 观察两版实际文件，不用打开的文件句柄妨碍后台替换 CSV。
-    first = _read(path)
-    until = monotonic() + 3 * _PERIOD
-    while monotonic() < until:
-        sleep(0.1)
-        latest = _read(path)
-        if latest and latest != first:
-            if first:
-                return first, latest
-            first = latest
-    return first, b""
+@dataclass
+class _Observation:
+    first: bytes = b""
+    latest: bytes = b""
+
+    def observe(self, path: Path) -> None:
+        # 保存已观察的版本，即使第二次采样中断也不靠收尾时的文件认领。
+        self.first = _read(path)
+        until = monotonic() + 3 * _PERIOD
+        while monotonic() < until:
+            sleep(0.1)
+            latest = _read(path)
+            if latest and latest != self.first:
+                if self.first:
+                    self.latest = latest
+                    return
+                self.first = latest
 
 
 def _retained(window: Window, path: Path, latest: bytes) -> os.stat_result | None:
@@ -147,23 +153,36 @@ def _retained(window: Window, path: Path, latest: bytes) -> os.stat_result | Non
         and before.st_mtime_ns == info.st_mtime_ns
         and stopped == after
     )
-    idle = _IDLE in window.texts() and not window.enabled("Button", name="停止记录")
+    idle = window.has_text(_IDLE) and not window.enabled("Button", name="停止记录")
     if not after:
         message = "未能观察到本轮采样文件"
         raise UnknownResultError(message)
     return info if latest and idle and stable and after.startswith(latest) else None
 
 
+def _stop(
+    session: Session, window: Window, host: tuple[int, float], path: Path, observed: bytes
+) -> os.stat_result | None:
+    # 启动操作被中断时，仅观察原请求；处理中按钮暂时禁用，不代表采集已停止。
+    terminal = window.wait_text((_RUNNING, _WARNING, _ERROR, _IDLE), timeout=30.0)
+    require(session.background_identity() == host and window.has_text(str(path)))
+    if terminal in {_RUNNING, _WARNING}:
+        result = window.submit("停止记录", (_IDLE, _ERROR))
+        if result != _IDLE:
+            message = "无法确认本轮压力采集已正常停止"
+            raise UnknownResultError(message)
+    if terminal != _RUNNING or not observed:
+        message = "没有本轮正常采集期间的文件证据，不能认领 CSV"
+        raise UnknownResultError(message)
+    return _retained(window, path, observed)
+
+
 def _cleanup(path: Path, info: os.stat_result | None, started: datetime) -> None:
     if info is None or not _samples(_read(path), started):
-        message = "local_cleanup_failed"
+        message = "无法确认本轮采样文件归属"
         raise BlockedError(message)
-    try:
-        require(os.path.samestat(local(path).lstat(), info) and path.stat().st_mtime_ns == info.st_mtime_ns)
-        path.unlink()
-    except OSError as error:
-        message = "local_cleanup_failed"
-        raise BlockedError(message) from error
+    require(os.path.samestat(local(path).lstat(), info) and path.stat().st_mtime_ns == info.st_mtime_ns)
+    path.unlink()
 
 
 @pytest.mark.acceptance(
@@ -191,29 +210,33 @@ def test_pressure(session: Session, toolbox: Toolbox, evidence: Evidence) -> Non
     window.wait_for(lambda: session.background_identity() is not None)
     host = session.background_identity()
     require(host is not None and _unused_output() == path)
+    assert host is not None
     started = datetime.now(UTC)
+    observation = _Observation()
+    completed = False
     try:
         status = window.submit("开始记录", (_RUNNING, _WARNING, _ERROR))
         recording = status == _RUNNING
-        if status == _ERROR:
+        if not recording:
             evidence.check("system-pressure-logging/live-csv", matched=recording)
             message = "压力采集没有正常启动"
             raise UnknownResultError(message)
-        first, latest = _observe(path)
-        running = recording and {_RUNNING, str(path)}.issubset(window.texts())
+        observation.observe(path)
+        running = {_RUNNING, str(path)}.issubset(window.texts())
+        completed = True
     finally:
-        # 启动操作被中断时，仅观察原请求；处理中按钮暂时禁用，不代表采集已停止。
-        terminal = window.wait_text((_RUNNING, _WARNING, _ERROR, _IDLE), timeout=30.0)
-        require(session.background_identity() == host)
-        if terminal in {_RUNNING, _WARNING}:
-            require(str(path) in window.texts())
-            result = window.submit("停止记录", (_IDLE, _ERROR))
-            if result != _IDLE:
-                message = "无法确认本轮压力采集已正常停止"
-                raise UnknownResultError(message)
-    info = _retained(window, path, latest or first)
-    evidence.check("system-pressure-logging/stopped-records-preserved", matched=info is not None)
-    _cleanup(path, info, started)
+        try:
+            info = _stop(session, window, host, path, observation.latest or observation.first)
+            if completed:
+                evidence.check("system-pressure-logging/stopped-records-preserved", matched=info is not None)
+            require(session.background_identity() == host and window.has_text(str(path)))
+            _cleanup(path, info, started)
+        except (BlockedError, DriverError, UnknownResultError, OSError, KeyboardInterrupt):
+            # 收尾失败单列，不能覆盖采样中断的原始判定和位置。
+            evidence.report.issues.append("pressure_cleanup_failed")
+            if completed:
+                raise
+    first, latest = observation.first, observation.latest
     if not latest:
         message = "未确认本轮 CSV 的连续两次更新"
         raise UnknownResultError(message)

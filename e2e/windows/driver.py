@@ -172,6 +172,10 @@ class Window:
     def texts(self) -> list[str]:
         return [item.element_info.name for item in self._controls("Text")]
 
+    def has_text(self, text: str) -> bool:
+        # 仅重读失效的控件；成功读取后即使不匹配也立即返回。
+        return self._desktop.wait(_deadline(10.0), lambda: text in self.texts())
+
     def enabled(self, role: str, *, name: str, timeout: float = 10.0) -> bool:
         def state() -> bool | None:
             item = self._find(role, lambda info: info.name == name)

@@ -344,6 +344,8 @@ def sql_syntax() -> str:
     legacy = sqlite3.connect(":memory:")
     migration = sqlite3.connect(":memory:")
     ledger_dir = sharing / "ledger"
+    pending = sqlite3.connect(":memory:")
+    _ = pending.executescript(read_text(ledger_dir / "pending.sql"))
     legacy_schema = read_text(ledger_dir / "legacy.sql")
     _ = legacy.executescript(legacy_schema)
     _ = migration.executescript(legacy_schema)
@@ -399,6 +401,8 @@ def sql_syntax() -> str:
                 target = settings
             if re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+software_usage_attempts\b", raw):
                 target = attempts
+            if re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+pending\b", raw):
+                target = pending
             try:
                 _ = target.execute("EXPLAIN " + raw, [None] * params)
             except sqlite3.Error as exc:

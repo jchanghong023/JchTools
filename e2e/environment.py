@@ -292,9 +292,20 @@ class Session:
         if root.poll() is None:
             require(self.started)
             window = Desktop(self.owns).window(root.pid, "秒启工具箱")
-            # 关闭可能已送达，只等待原句柄退出，不重发。
+            # 不接管已有确认。只处理本轮关窗后同一前台出现的停止提示。
+            prompt = "停止任务并关闭"
+            require(not window.has_text(prompt))
             with suppress(UnknownResultError):
                 window.invoke("Button", name="关闭")
+            try:
+                window.wait_for(lambda: root.poll() is not None or prompt in window.texts())
+            except (BlockedError, DriverError):
+                # 窗口可能先于进程消失；此后只等待原句柄，不再投递输入。
+                require(root.wait(timeout=10) == 0)
+                return
+            if root.poll() is None:
+                with suppress(UnknownResultError):
+                    window.invoke("Button", name="停止并关闭")
         require(root.wait(timeout=10) == 0)
 
     def close_main(self) -> None:

@@ -17,6 +17,8 @@ _TERMINAL = (_COMPLETED, "MD 整理失败：", "MD 整理已取消；", "所选�
 
 
 class Toolbox:
+    MD_IDLE = "合并请选择输入目录，拆分请选择 .md 文件"
+
     def __init__(self, session: Session) -> None:
         self._session: Session = session
         self._main: Window | None = None
@@ -44,8 +46,7 @@ class Toolbox:
             message = "无法确认本轮合并目录"
             raise BlockedError(message) from None
 
-        idle = "请选择要合并或拆分的目录"
-        if window.wait_text_prefix((idle, *_TERMINAL), timeout=10.0) != idle:
+        if window.wait_text_prefix((self.MD_IDLE, *_TERMINAL), timeout=10.0) != self.MD_IDLE:
             message = "合并页已有任务结果，不能确认本轮初态"
             raise DriverError(message)
         window.set_text(str(input_dir), placeholder=r"选择或输入包含 Markdown 文件的目录，例如 D:\Docs")

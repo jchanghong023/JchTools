@@ -307,14 +307,16 @@ def run() -> Path | None:
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
         work = Path(scratch)
         if not wrapper.exists():
-            binary = work / "ut_rustc.exe"
-            _ = subprocess.run([rustc, "--edition=2021", source, "-o", binary], check=True)
-            try:
-                _ = binary.rename(wrapper)
-            except FileExistsError:
-                # 另一轮已经发布了相同版本的插桩工具，Windows 不允许覆盖运行中的文件。
-                if not wrapper.is_file():
-                    raise
+            # Cargo 目标目录可能与工作树跨卷，直接在目标卷独占暂存后原子发布。
+            with tempfile.TemporaryDirectory(prefix="ut-wrapper-", dir=target) as staging:
+                binary = Path(staging) / "ut_rustc.exe"
+                _ = subprocess.run([rustc, "--edition=2021", source, "-o", binary], check=True)
+                try:
+                    _ = binary.rename(wrapper)
+                except FileExistsError:
+                    # 另一轮已经发布了相同版本的插桩工具，Windows 不允许覆盖运行中的文件。
+                    if not wrapper.is_file():
+                        raise
         os.environ["RUSTC_WORKSPACE_WRAPPER"] = str(wrapper)
         products, tests = build(cargo, meta["packages"], work)
         product = export(tools, products)
