@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from typing import TYPE_CHECKING
 
@@ -73,18 +72,18 @@ def _modal_guard(expr: str, guards: set[str]) -> bool:
 def modal_page_guards(background: str) -> dict[str, set[str]]:
     # 只沿只读布尔绑定和实际页面传参传播门禁。多处挂载时每处都必须成立。
     guards = {"false"}
-    properties = re.findall(r"(?<![\w-])(?:private|out)\s+property\s*<bool>\s*([\w-]+)\s*:\s*([^;]+);", background)
-    for name, expr in properties:
-        if _modal_guard(expr, guards):
-            guards.add(f"root.{name}")
+    properties = re.finditer(r"(?<![\w-])(?:private|out)\s+property\s*<bool>\s*([\w-]+)\s*:\s*([^;]+);", background)
+    for binding in properties:
+        if _modal_guard(binding[2], guards):
+            guards.add(f"root.{binding[1]}")
     pages: dict[str, set[str]] = {}
     for start, end, component in slint_blocks(background):
         if not component.endswith("Page"):
             continue
         inputs = {
-            f"root.{name}"
-            for name, value in re.findall(r"([\w-]+)\s*:\s*(root\.[\w-]+)\s*;", background[start:end])
-            if value in guards
+            f"root.{binding[1]}"
+            for binding in re.finditer(r"([\w-]+)\s*:\s*(root\.[\w-]+)\s*;", background[start:end])
+            if binding[2] in guards
         }
         if component in pages:
             pages[component] &= inputs
@@ -215,7 +214,7 @@ def _check_brand_assets(ui: str) -> None:
     window_icon = r'\bicon:\s*@image-url\("\.\./resources/app-icon\.png"\)'
     tray = read_text(ROOT / "apps/background/src/service/tray/icon.rs")
     tray_icon = (
-        r'\bstatic\s+ICON_PNG:\s*IconPng\s*=\s*IconPng\(\*include_bytes!\('
+        r"\bstatic\s+ICON_PNG:\s*IconPng\s*=\s*IconPng\(\*include_bytes!\("
         r'"\.\./\.\./\.\./\.\./\.\./resources/app-icon\.png"\)\)'
     )
     executable_brand = read_text(ROOT / "build_support/windows_brand.rs")
@@ -243,20 +242,32 @@ def _check_installer_brand(installer: str) -> None:
 
 def _check_installer_delivery(worker: str) -> None:
     host = ROOT / "installer/host"
-    pin = json.loads(read_text(host / "inno-setup.json"))
-    version = pin.get("version", "")
+    pin = parse_json(read_text(host / "inno-setup.json"))
+    if not is_str_obj_map(pin):
+        detail = "Inno Setup 固定版本清单必须是 JSON 对象"
+        raise AssertionError(detail)
+    version = pin.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"6\.\d+\.\d+", version):
+        detail = "Inno Setup 固定版本必须是 6.x.y"
+        raise AssertionError(detail)
     tag = "is-" + version.replace(".", "_")
     release = f"https://github.com/jrsoftware/issrc/releases/download/{tag}/innosetup-{version}.exe"
     digest = re.compile(r"[0-9a-f]{64}").fullmatch
-    files = pin.get("files", {})
+    commit = pin.get("source_commit")
+    archive = pin.get("sha256")
+    files = pin.get("files")
     components = {"ISCC.exe", "ISCmplr.dll", "ISPP.dll", "Setup.e32", "SetupLdr.e32", "license.txt"}
     if not (
-        re.fullmatch(r"6\.\d+\.\d+", version)
-        and pin.get("url") == release
-        and re.fullmatch(r"[0-9a-f]{40}", pin.get("source_commit", ""))
-        and digest(pin.get("sha256", ""))
+        pin.get("url") == release
+        and isinstance(commit, str)
+        and re.fullmatch(r"[0-9a-f]{40}", commit)
+        and isinstance(archive, str)
+        and digest(archive)
+        and is_str_obj_map(files)
         and components <= files.keys()
-        and all(digest(sha) and re.fullmatch(r"[A-Za-z0-9.]+", name) for name, sha in files.items())
+        and all(
+            isinstance(sha, str) and digest(sha) and re.fullmatch(r"[A-Za-z0-9.]+", name) for name, sha in files.items()
+        )
     ):
         detail = "Inno Setup 来源、固定版本或加载器/引擎摘要缺失"
         raise AssertionError(detail)
@@ -269,7 +280,9 @@ def _check_installer_delivery(worker: str) -> None:
     if (
         "New-PinnedInnoCompiler" not in package
         or not re.search(r"Invoke-InstallerCompiler\s+-CompilerPath \$inno\.path\b", package)
-        or not re.search(r"Invoke-InstallerHostBuild\b[^\n]+-Worker \$worker\b[^\n]+-OutputPath \$pendingSetup\b", package)
+        or not re.search(
+            r"Invoke-InstallerHostBuild\b[^\n]+-Worker \$worker\b[^\n]+-OutputPath \$pendingSetup\b", package
+        )
         or "Get-PinnedInnoArchive" not in ci
         or "choco install innosetup" in ci.lower()
         or "Assert-PinnedInnoFile $archive $pin.sha256" not in tools
@@ -284,10 +297,17 @@ def _check_installer_delivery(worker: str) -> None:
         or r"(Join-Path $RepositoryRoot 'resources\app.ico') -Destination (Join-Path $build 'app.ico')" not in tools
         or 'ID_WORKER RCDATA "worker.exe"' not in resources
         or 'ID_LICENSE RCDATA "LICENSE-Inno-Setup.txt"' not in resources
-        or not all(token in native for token in (
-            "CreateDesktopW(", "startup.lpDesktop", "CREATE_SUSPENDED", "AssignProcessToJobObject(",
-            "EnumDesktopWindows(", "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
-        ))
+        or not all(
+            token in native
+            for token in (
+                "CreateDesktopW(",
+                "startup.lpDesktop",
+                "CREATE_SUSPENDED",
+                "AssignProcessToJobObject(",
+                "EnumDesktopWindows(",
+                "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+            )
+        )
         or re.search(r"\b(?:SwitchDesktop|SetWindowsHookEx[AW]?)\s*\(", native)
     ):
         detail = "安装向导必须自带品牌与许可，无法隔离时不能启动工作进程，也不得由工作进程托管运行选项"
@@ -295,17 +315,19 @@ def _check_installer_delivery(worker: str) -> None:
 
 
 def _check_delivery_names() -> None:
-    names = {
-        "scripts/package-windows.ps1": "秒启工具箱-安装版-x64-$suffix.exe",
-        ".github/workflows/check.yml": "秒启工具箱-安装版-x64-${{ steps.package.outputs.suffix }}.exe",
-        "scripts/release_record.py": 'INSTALLER_PREFIX = "秒启工具箱-安装版-x64-"',
-        "scripts/publish-github.py": "{INSTALLER_PREFIX}{suffix}.exe",
+    names: dict[str, tuple[str, ...]] = {
+        "scripts/package-windows.ps1": ("秒启工具箱-安装版-x64-$suffix.exe",),
+        ".github/workflows/check.yml": ("秒启工具箱-安装版-x64-${{ steps.package.outputs.suffix }}.exe",),
+        "scripts/release_record.py": ('INSTALLER_PREFIX = "秒启工具箱-安装版-x64-"', "{INSTALLER_PREFIX}{suffix}.exe"),
+        "scripts/publish-github.py": ("fresh_windows_output(",),
+        "scripts/publish-cnb.py": ("fresh_windows_output(",),
     }
-    for rel, name in names.items():
+    for rel, required in names.items():
         source = read_text(ROOT / rel)
-        if name not in source:
-            detail = f"{rel} 没有引用交付文件 {name}"
-            raise AssertionError(detail)
+        for name in required:
+            if name not in source:
+                detail = f"{rel} 缺少安装包命名或原件核对要求：{name}"
+                raise AssertionError(detail)
         if "秒启工具箱-便携版-" in source:
             detail = f"{rel} 只能交付安装版"
             raise AssertionError(detail)
